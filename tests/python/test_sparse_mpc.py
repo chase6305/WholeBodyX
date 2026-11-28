@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from wholebodyx import (BackendRegistry, JointLimits, JointMPC, OSQPSolver, QPResult,
+from wholebodyx import (BackendRegistry, JointLimits, JointMPC, OSQPSolver, PlanResult, QPResult,
                         RobotState, SparseJointMPC, SparseQuadraticProgram)
 
 
@@ -112,6 +112,37 @@ def test_stalled_sparse_prefix_spends_one_iteration_budget_before_full_solve():
     assert actual.plan is not None and expected.plan is not None
     assert actual.solver.iterations == expected.solver.iterations + 6000
     np.testing.assert_array_equal(actual.solver.x, expected.solver.x)
+
+
+def test_failed_joint_reduction_retries_the_original_sparse_model(monkeypatch):
+    horizon, dt, joints = 128, .05, 4
+    limits = JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints)
+    state = RobotState(np.zeros(joints), np.zeros(joints))
+    planner = SparseJointMPC(limits, horizon, dt)
+    first = planner.solve(state, [.25, .001, -.001, 0.])
+    assert first.plan is not None and first.solver.detail.startswith("unconstrained axes")
+    subplanner = planner._constrained_planner
+    calls = []
+
+    def exhausted(*args):
+        calls.append(args)
+        return PlanResult(QPResult("iteration_limit", iterations=7))
+
+    monkeypatch.setattr(subplanner, "solve", exhausted)
+    # The soft target outside the box still has a feasible full QP. The long
+    # horizon prefix trial declines it, so this exercises the original solver.
+    target = [1.1, .001, -.001, 0.]
+    actual = planner.solve(state, target)
+    size = horizon * joints
+    solver = OSQPSolver(variable_scaling=np.r_[np.full(size, dt), np.ones(size)],
+                        adaptive_rho_interval=100)
+    expected = SparseJointMPC(limits, horizon, dt, solver=solver).solve(state, target)
+    assert len(calls) == 1
+    assert actual.plan is not None and expected.plan is not None
+    assert planner.solver._solver is not None
+    assert actual.solver.iterations > 7
+    assert not actual.solver.detail.startswith("unconstrained axes")
+    np.testing.assert_allclose(actual.plan.velocities, expected.plan.velocities, atol=1e-5, rtol=0.)
 
 
 @pytest.mark.parametrize("offset", [0., 1000.])
