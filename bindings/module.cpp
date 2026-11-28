@@ -88,5 +88,6 @@ PYBIND11_MODULE(wholebodyx_native, module) {
       .def(py::init<JointLimits, int, double, double, double, double>())
       .def("reset", &SparseJointMPC::reset)
       .def("formulate", &SparseJointMPC::formulate)
+      .def_property_readonly("fixed_matrix_bytes", &SparseJointMPC::fixed_matrix_bytes)
       .def("solve", &SparseJointMPC::solve, py::call_guard<py::gil_scoped_release>());
 }

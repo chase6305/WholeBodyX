@@ -100,7 +100,12 @@ class NativeWBC:
 
 
 class _NativeMPC:
-    """Shared reset and result conversion; formulations keep separate types."""
+    """Share reset, result conversion and storage diagnostics."""
+
+    @property
+    def fixed_matrix_bytes(self):
+        """Return fixed native model storage. Older wheels return None."""
+        return getattr(self._impl, "fixed_matrix_bytes", None)
 
     def reset(self):
         self._impl.reset()
@@ -140,11 +145,6 @@ class NativeMPC(_NativeMPC):
             control_weight,
             terminal_weight,
         )
-
-    @property
-    def fixed_matrix_bytes(self):
-        """C++ model H/A storage, excluding solver workspaces; old wheels: None."""
-        return getattr(self._impl, "fixed_matrix_bytes", None)
 
     def formulate(self, state, goal):
         return _problem(self._impl.formulate(_state(self._module, state), goal))

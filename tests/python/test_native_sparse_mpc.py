@@ -247,6 +247,32 @@ def test_joint_reduction_keeps_axes_with_only_later_slew_constraints(request, ba
     np.testing.assert_allclose(actual.plan.velocities, reference.plan.velocities, atol=1e-5, rtol=0.)
 
 
+def test_native_sparse_storage_reports_one_cached_joint_subset(native_sparse):
+    joints, horizon, dt = 6, 96, .05
+    planner = native_sparse(JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints),
+                            horizon=horizon, dt=dt)
+    cold = planner.fixed_matrix_bytes
+    if cold is None:
+        if os.environ.get("WBX_REQUIRE_NATIVE") == "1":
+            pytest.fail("native sparse storage diagnostics require a rebuilt extension")
+        pytest.skip("installed native wheel predates sparse storage diagnostics")
+    assert cold > 0
+    state = RobotState(np.zeros(joints), np.zeros(joints))
+    assert planner.solve(state, np.full(joints, .001)).plan is not None
+    assert planner.fixed_matrix_bytes == cold
+
+    sizes = []
+    for axes in ([0, 1], [1, 2], [3, 5]):
+        goal = np.full(joints, .001)
+        goal[axes] = [.2, -.25]
+        result = planner.solve(state, goal)
+        assert result.plan is not None and result.solver.detail.startswith("unconstrained axes")
+        sizes.append(planner.fixed_matrix_bytes)
+    assert sizes[0] > cold and sizes == [sizes[0]] * len(sizes)
+    planner.reset()
+    assert planner.fixed_matrix_bytes == sizes[-1]
+
+
 @pytest.mark.parametrize("option", [{"horizon": True}, {"horizon": 0}, {"dt": 0},
                                     {"tracking_weight": np.inf}, {"control_weight": -1}])
 def test_settings_reject_invalid_inputs(native_sparse, option):
