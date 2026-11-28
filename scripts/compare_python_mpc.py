@@ -76,14 +76,15 @@ def worker(args):
     for _ in range(args.warmup - 1):
         solve(state, goal)
     times, cpu_times, iterations = [], [], []
-    maximum, physical, shortened = 0.0, 0.0, 0
+    maximum, physical, shortened, reduced = 0.0, 0.0, 0, 0
     work = joint_mpc_workload(args.workload, state, goal, args.iterations, args.seed, args.dt)
     for measurement, target in work:
         elapsed, cpu_ms, result, violation = solve(measurement, target)
         times.append(elapsed)
         cpu_times.append(cpu_ms)
         iterations.append(result.iterations)
-        shortened += int(result.detail == "unconstrained suffix")
+        shortened += int(result.detail.endswith("unconstrained suffix"))
+        reduced += int(result.detail.startswith("unconstrained axes"))
         maximum = max(maximum, result.violation)
         physical = max(physical, violation)
     report.update(
@@ -98,6 +99,7 @@ def worker(args):
         mean_solver_iterations=float(np.mean(iterations)),
         zero_iteration_solves=iterations.count(0),
         unconstrained_suffix_solves=shortened,
+        unconstrained_axis_solves=reduced,
         max_constraint_violation=maximum,
         max_physical_violation=physical,
         after_updates_rss_kib=rss_kib(),
