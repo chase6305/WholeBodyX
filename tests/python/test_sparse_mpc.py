@@ -145,6 +145,32 @@ def test_failed_joint_reduction_retries_the_original_sparse_model(monkeypatch):
     np.testing.assert_allclose(actual.plan.velocities, expected.plan.velocities, atol=1e-5, rtol=0.)
 
 
+def test_grouped_prefix_failure_keeps_the_complete_joint_model(monkeypatch):
+    n, horizon, dt = 4, 128, .02
+    limits = JointLimits([-1.] * n, [1.] * n, [.6] * n, [2.] * n)
+    state = RobotState(np.zeros(n), np.zeros(n))
+    goal = [.6, -.34, .001, -.001]
+    planner = SparseJointMPC(limits, horizon, dt)
+    grouped = planner.solve(state, goal)
+    assert grouped.plan is not None and "grouped unconstrained suffix" in grouped.solver.detail
+    longest = planner._grouped_prefixes[max(planner._grouped_prefixes)].planner
+    calls = []
+
+    def exhausted(*args):
+        calls.append(args)
+        return PlanResult(QPResult("iteration_limit", iterations=7))
+
+    monkeypatch.setattr(longest, "solve", exhausted)
+    fallback = planner.solve(state, goal)
+    assert len(calls) == 1 and fallback.plan is not None
+    assert "grouped unconstrained suffix" not in fallback.solver.detail
+    assert fallback.solver.iterations > 7
+    np.testing.assert_allclose(fallback.plan.velocities, grouped.plan.velocities, atol=1e-5, rtol=0.)
+    original = planner.formulate(state, goal)
+    observed = original.constraint @ fallback.solver.x
+    assert max(0., np.max(original.lower - observed), np.max(observed - original.upper)) <= 1e-6
+
+
 @pytest.mark.parametrize("offset", [0., 1000.])
 def test_short_step_slew_model_exports_the_original_sparse_decision(offset):
     n, horizon, dt = 6, 60, .004

@@ -247,6 +247,34 @@ def test_joint_reduction_keeps_axes_with_only_later_slew_constraints(request, ba
     np.testing.assert_allclose(actual.plan.velocities, reference.plan.velocities, atol=1e-5, rtol=0.)
 
 
+@pytest.mark.parametrize("backend", ["sparse", "native-sparse"])
+def test_grouped_sparse_prefixes_preserve_the_complete_optimum(request, backend):
+    cls = SparseJointMPC if backend == "sparse" else request.getfixturevalue("native_sparse")
+    n, horizon, dt = 4, 128, .02
+    limits = JointLimits([-1.] * n, [1.] * n, [.6] * n, [2.] * n)
+    state = RobotState(np.zeros(n), np.zeros(n))
+    goal = [.6, -.34, .001, -.001]
+    planner = cls(limits, horizon=horizon, dt=dt)
+    outcome = planner.solve(state, goal)
+    assert outcome.plan is not None and "grouped unconstrained suffix" in outcome.solver.detail
+
+    # Solve each axis separately with its original horizon and limits.
+    one_axis = JointLimits([-1.], [1.], [.6], [2.])
+    reference = [
+        SparseJointMPC(one_axis, horizon=horizon, dt=dt).solve(RobotState([0.], [0.]), [target])
+        for target in goal
+    ]
+    assert all(independent.plan is not None for independent in reference)
+    for field, tolerance in (("positions", 1e-6), ("velocities", 1e-5)):
+        expected = np.column_stack([getattr(independent.plan, field) for independent in reference])
+        np.testing.assert_allclose(getattr(outcome.plan, field), expected, atol=tolerance, rtol=0.)
+    problem = planner.formulate(state, goal)
+    values = problem.constraint @ outcome.solver.x
+    assert max(0., np.max(problem.lower - values), np.max(values - problem.upper)) <= 1e-6
+    planner.reset()
+    np.testing.assert_array_equal(planner.solve(state, goal).solver.x, outcome.solver.x)
+
+
 def test_native_sparse_storage_reports_one_cached_joint_subset(native_sparse):
     joints, horizon, dt = 6, 96, .05
     planner = native_sparse(JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints),

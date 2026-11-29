@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -51,6 +52,11 @@ struct SparseJointMPC::Impl {
     std::unique_ptr<SparseJointMPC> planner;
   };
 
+  struct PrefixGroup {
+    std::vector<Eigen::Index> axes;
+    std::unique_ptr<SparseJointMPC> planner;
+  };
+
   JointLimits limits;
   int horizon;
   double dt, tracking_weight, control_weight, terminal_weight, position_scale;
@@ -59,19 +65,23 @@ struct SparseJointMPC::Impl {
   Eigen::SparseMatrix<double> scaled_hessian, scaled_constraint;
   Eigen::SparseMatrix<double> slew_hessian, slew_constraint;
   Vector lower, upper, position_weights, position_origin;
-  Vector unconstrained_feedback;
+  Vector unconstrained_feedback, continuation_weights;
   std::array<PrefixTrial, 3> prefixes;
   std::vector<Eigen::Index> constrained_axes;
   std::unique_ptr<SparseJointMPC> constrained_planner;
+  std::map<int, PrefixGroup> grouped_prefixes;
   std::optional<JointPlan> last_plan;
   OSQPWorkspace* workspace = nullptr;
   bool workspace_has_slew_variables = false;
-  bool prefix_trial = false;
+  int speculative_iterations_limit = 0;
   bool allow_joint_reduction = true;
   bool solver_matrices_ready = false;
   static constexpr double slew_scale = .1;
   static constexpr int minimum_suffix_horizon = 96;
   static constexpr int prefix_iterations_limit = 6000;
+  static constexpr int grouped_prefix_iterations_limit = 12000;
+  static constexpr int grouped_prefix_margin = 3;
+  static constexpr std::array<int, 9> grouped_horizons{32, 40, 48, 56, 64, 72, 80, 88, 95};
 
   Impl(JointLimits bounds, int count, double step, double tracking, double control, double terminal)
       : limits(std::move(bounds)),
@@ -201,6 +211,9 @@ struct SparseJointMPC::Impl {
       prefixes[2].horizon = std::min(horizon / 2, minimum_suffix_horizon - 1);
     }
     Vector feedback(horizon);
+    if (use_prefix && joint_count >= 4 && dt <= .02 &&
+        prefixes.back().horizon < grouped_horizons.back() - grouped_prefix_margin)
+      continuation_weights.resize(horizon);
     const long double step = dt, effort = control_weight;
     long double value = terminal_weight;
     // Eliminating one unconstrained interval leaves a scalar quadratic
@@ -214,6 +227,7 @@ struct SparseJointMPC::Impl {
       if (!(feedback[i] > 0. && dt * feedback[i] <= 1.)) return;
       value = tracking_weight + value * (effort / denominator);
       if (!std::isfinite(value) || value > std::numeric_limits<double>::max()) return;
+      if (continuation_weights.size()) continuation_weights[i] = static_cast<double>(value);
       if (use_prefix)
         for (auto& trial : prefixes)
           if (i == trial.horizon) trial.terminal_weight = static_cast<double>(value);
@@ -232,6 +246,7 @@ struct SparseJointMPC::Impl {
     workspace = nullptr;
     last_plan.reset();
     if (constrained_planner) constrained_planner->reset();
+    for (auto& group : grouped_prefixes) group.second.planner->reset();
     for (auto& prefix : prefixes)
       if (prefix.planner) prefix.planner->reset();
   }
@@ -334,12 +349,17 @@ struct SparseJointMPC::Impl {
   }
 
   bool write_unconstrained_axis(const RobotState& state, double goal, Eigen::Index joint,
-                                Vector& decision) const {
+                                Vector& decision, int start = 0) const {
     const double lower_limit = limits.lower[joint], upper_limit = limits.upper[joint];
     const double speed_limit = limits.velocity[joint];
     const double slew_limit = limits.acceleration.size() ? dt * limits.acceleration[joint] : INFINITY;
     double position = state.q[joint], previous = state.v[joint];
-    for (int step = 0; step < horizon; ++step) {
+    if (start) {
+      const auto preceding = (start - 1) * joint_count + joint;
+      position = decision[preceding];
+      previous = decision[trajectory_size + preceding];
+    }
+    for (int step = start; step < horizon; ++step) {
       const double velocity = unconstrained_feedback[step] * (goal - position);
       position += dt * velocity;
       if (!(std::abs(velocity) <= speed_limit && lower_limit <= position && position <= upper_limit &&
@@ -349,6 +369,86 @@ struct SparseJointMPC::Impl {
       decision[index] = position;
       decision[trajectory_size + index] = velocity;
       previous = velocity;
+    }
+    return true;
+  }
+
+  JointLimits joint_subset(const std::vector<Eigen::Index>& axes) const {
+    JointLimits subset{limits.lower(axes), limits.upper(axes), limits.velocity(axes), {}};
+    if (limits.acceleration.size()) subset.acceleration = limits.acceleration(axes);
+    return subset;
+  }
+
+  void restore_axes(Vector& destination, const std::vector<Eigen::Index>& axes,
+                    const Vector& source, int steps) const {
+    const auto count = static_cast<Eigen::Index>(axes.size());
+    const auto source_size = count * steps;
+    for (int step = 0; step < steps; ++step) {
+      const auto row = step * joint_count;
+      for (Eigen::Index index = 0; index < count; ++index) {
+        const auto axis = axes[index];
+        const auto origin = step * count + index;
+        destination[row + axis] = source[origin];
+        destination[trajectory_size + row + axis] = source[source_size + origin];
+      }
+    }
+  }
+
+  bool complete_prefix_groups(const RobotState& state, const Vector& goal,
+                              const std::vector<Eigen::Index>& active, Vector& decision,
+                              int& iterations) {
+    if (active.size() < 2 || active.size() > 8 || !continuation_weights.size()) return false;
+    const Vector distance = (goal - state.q).cwiseAbs();
+    // Keep the ordinary short solve when its largest prefix covers the full set.
+    if (std::all_of(active.begin(), active.end(), [&](Eigen::Index axis) {
+          return distance[axis] <= prefixes.back().travel[axis];
+        })) return false;
+
+    std::map<int, std::vector<Eigen::Index>> assignments;
+    std::vector<Eigen::Index> waiting = active;
+    for (int steps : grouped_horizons) {
+      // Allow three steps beyond the rest-to-rest estimate before completing
+      // the remaining motion with the same exact unconstrained feedback.
+      const Vector travel = travel_estimate(steps - grouped_prefix_margin);
+      auto split = std::stable_partition(waiting.begin(), waiting.end(), [&](Eigen::Index axis) {
+        return goal[axis] >= limits.lower[axis] && goal[axis] <= limits.upper[axis] &&
+               distance[axis] <= travel[axis] && std::isfinite(goal[axis] * continuation_weights[steps]);
+      });
+      if (split != waiting.begin()) assignments[steps].assign(waiting.begin(), split);
+      waiting.erase(waiting.begin(), split);
+      if (waiting.empty()) break;
+    }
+    if (!waiting.empty() || assignments.size() < 2) return false;
+
+    const bool same_groups = assignments.size() == grouped_prefixes.size() &&
+        std::all_of(assignments.begin(), assignments.end(), [&](const auto& assignment) {
+          const auto existing = grouped_prefixes.find(assignment.first);
+          return existing != grouped_prefixes.end() && existing->second.axes == assignment.second;
+        });
+    if (!same_groups) {
+      std::map<int, PrefixGroup> next;
+      for (const auto& [steps, axes] : assignments) {
+        auto planner = std::make_unique<SparseJointMPC>(
+            joint_subset(axes), steps, dt, tracking_weight, control_weight, continuation_weights[steps]);
+        planner->impl_->speculative_iterations_limit = grouped_prefix_iterations_limit;
+        next.emplace(steps, PrefixGroup{axes, std::move(planner)});
+      }
+      grouped_prefixes = std::move(next);
+    }
+
+    for (auto& [steps, group] : grouped_prefixes) {
+      const auto& axes = group.axes;
+      const RobotState measured{state.q(axes), state.v(axes), state.stamp};
+      auto first = group.planner->solve(measured, goal(axes));
+      iterations += first.solver.iterations;
+      if (!first.plan) {
+        group.planner->reset();
+        return false;
+      }
+      restore_axes(decision, axes, first.solver.x, steps);
+      for (auto axis : axes)
+        if (!write_unconstrained_axis(state, goal[axis], axis, decision, steps))
+          return false;
     }
     return true;
   }
@@ -379,35 +479,26 @@ struct SparseJointMPC::Impl {
       if (static_cast<Eigen::Index>(active.size()) > maximum_active) return std::nullopt;
     }
     if (active.empty()) return std::nullopt;
-    if (active != constrained_axes) {
-      JointLimits reduced{limits.lower(active), limits.upper(active), limits.velocity(active), {}};
-      if (limits.acceleration.size()) reduced.acceleration = limits.acceleration(active);
-      constrained_planner = std::make_unique<SparseJointMPC>(
-          std::move(reduced), horizon, dt, tracking_weight, control_weight, terminal_weight);
-      constrained_planner->impl_->allow_joint_reduction = false;
-      constrained_axes = std::move(active);
-    }
-    const RobotState reduced_state{state.q(constrained_axes), state.v(constrained_axes), state.stamp};
-    const auto reduced = constrained_planner->solve(reduced_state, goal(constrained_axes));
-    iterations = reduced.solver.iterations;
-    if (!reduced.plan) {
-      constrained_planner->reset();
-      return std::nullopt;
-    }
-
-    result.iterations = iterations;
-    result.detail = "unconstrained axes, " + reduced.solver.detail;
-    const auto count = static_cast<Eigen::Index>(constrained_axes.size());
-    const auto reduced_size = count * horizon;
-    for (int step = 0; step < horizon; ++step) {
-      const auto row = step * joint_count;
-      for (Eigen::Index index = 0; index < count; ++index) {
-        const auto axis = constrained_axes[index];
-        const auto source = step * count + index;
-        result.x[row + axis] = reduced.solver.x[source];
-        result.x[trajectory_size + row + axis] = reduced.solver.x[reduced_size + source];
+    if (complete_prefix_groups(state, goal, active, result.x, iterations)) {
+      result.detail = "unconstrained axes, grouped unconstrained suffix";
+    } else {
+      if (active != constrained_axes) {
+        constrained_planner = std::make_unique<SparseJointMPC>(
+            joint_subset(active), horizon, dt, tracking_weight, control_weight, terminal_weight);
+        constrained_planner->impl_->allow_joint_reduction = false;
+        constrained_axes = std::move(active);
       }
+      const RobotState measured{state.q(constrained_axes), state.v(constrained_axes), state.stamp};
+      auto reduced = constrained_planner->solve(measured, goal(constrained_axes));
+      iterations += reduced.solver.iterations;
+      if (!reduced.plan) {
+        constrained_planner->reset();
+        return std::nullopt;
+      }
+      restore_axes(result.x, constrained_axes, reduced.solver.x, horizon);
+      result.detail = "unconstrained axes, " + reduced.solver.detail;
     }
+    result.iterations = iterations;
     validate_solution(result, lower_bound, upper_bound);
     auto completed = make_plan(state, std::move(result));
     if (!completed.plan) return std::nullopt;
@@ -434,7 +525,7 @@ struct SparseJointMPC::Impl {
     if (!prefix->planner) {
       prefix->planner = std::make_unique<SparseJointMPC>(limits, steps, dt, tracking_weight,
                                                         control_weight, prefix->terminal_weight);
-      prefix->planner->impl_->prefix_trial = true;
+      prefix->planner->impl_->speculative_iterations_limit = prefix_iterations_limit;
     }
     auto first = prefix->planner->solve(state, goal);
     iterations = first.solver.iterations;
@@ -550,7 +641,7 @@ struct SparseJointMPC::Impl {
       data.u = upper_bounds.data();
       auto settings = detail::osqp_settings();
       settings.adaptive_rho_interval = 100;
-      if (prefix_trial) settings.max_iter = prefix_iterations_limit;
+      if (speculative_iterations_limit) settings.max_iter = speculative_iterations_limit;
       error = osqp_setup(&workspace, &data, &settings);
       workspace_has_slew_variables = slew_variables;
     } else {
@@ -599,6 +690,8 @@ std::size_t SparseJointMPC::fixed_matrix_bytes() const {
   const auto& planner = *impl_;
   std::size_t subproblem_bytes = 0;
   if (planner.constrained_planner) subproblem_bytes += planner.constrained_planner->fixed_matrix_bytes();
+  for (const auto& group : planner.grouped_prefixes)
+    subproblem_bytes += group.second.planner->fixed_matrix_bytes();
   for (const auto& prefix : planner.prefixes)
     if (prefix.planner) subproblem_bytes += prefix.planner->fixed_matrix_bytes();
   return subproblem_bytes + detail::sparse_matrix_bytes(planner.hessian) +
@@ -669,7 +762,8 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
   };
   bool retryable = false;
   auto result = solve(warm, slew_variables, &retryable);
-  if (!planner.prefix_trial && reused_workspace && retryable) {
+  const bool speculative = planner.speculative_iterations_limit != 0;
+  if (!speculative && reused_workspace && retryable) {
     // Keep the same formulation for the cold retry. A poor warm start
     // can fail even when the velocity-difference model converges cold.
     const auto first_iterations = result.iterations;
@@ -679,7 +773,7 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
     result.iterations += first_iterations;
     result.detail = "cold retry after " + first_status + "; " + result.detail;
   }
-  const bool retry_original = !planner.prefix_trial && slew_variables &&
+  const bool retry_original = !speculative && slew_variables &&
                               !result.success() && result.status != "infeasible";
   if (retry_original) {
     const auto first_iterations = result.iterations;
