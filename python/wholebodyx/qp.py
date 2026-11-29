@@ -547,6 +547,7 @@ class OSQPSolver:
 
     def reset(self):
         self._solver = None
+        self._setup_gradient = None
         self._pattern = None
         self._hessian = self._constraint = None
         self._sparse_constraint = None
@@ -666,10 +667,15 @@ class OSQPSolver:
             _osqp_call(self._solver.update, q=solver_gradient, l=solver_lower, u=solver_upper)
         elif pattern != self._pattern:
             self._solver = osqp.OSQP()
+            # Use the deferred request for scaling when the planner supplied
+            # one. Apply the actual objective before the first iteration.
+            setup_gradient = self._setup_gradient
+            if setup_gradient is not None and scale is not None:
+                setup_gradient = setup_gradient * scale
             _osqp_call(
                 self._solver.setup,
                 P=solver_hessian,
-                q=solver_gradient,
+                q=solver_gradient if setup_gradient is None else setup_gradient,
                 A=solver_constraint,
                 l=solver_lower,
                 u=solver_upper,
@@ -677,6 +683,9 @@ class OSQPSolver:
                 warm_starting=True,
                 **self._settings,
             )
+            if setup_gradient is not None:
+                _osqp_call(self._solver.update, q=solver_gradient)
+                self._setup_gradient = None
             self._pattern = pattern
         else:
             updates = dict(q=solver_gradient, l=solver_lower, u=solver_upper)

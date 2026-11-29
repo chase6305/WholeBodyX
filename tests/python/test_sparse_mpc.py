@@ -212,6 +212,39 @@ def test_analytic_sparse_result_defers_the_expanded_matrices():
     assert planner.fixed_matrix_bytes > before
 
 
+def test_sparse_default_equilibrates_the_first_goal_without_an_early_workspace(monkeypatch):
+    import osqp
+
+    horizon, dt = 15, .1
+    limits = JointLimits([-1.], [1.], [.6], [2.])
+    planner = SparseJointMPC(limits, horizon, dt)
+    state = RobotState([0.], [0.])
+    assert planner.solve(state, [.001]).solver.iterations == 0
+    assert planner.solve(state, [.002]).solver.iterations == 0
+    assert planner.solver._solver is None
+    scales = planner.solver.variable_scaling
+    expected_anchor = planner.formulate(state, [.001]).gradient * scales
+    goal = [.38]
+    expected_current = planner.formulate(state, goal).gradient * scales
+    setup, update = osqp.OSQP.setup, osqp.OSQP.update
+    observed = []
+
+    def record_setup(solver, *args, **kwargs):
+        observed.append(("setup", kwargs["q"].copy()))
+        return setup(solver, *args, **kwargs)
+
+    def record_update(solver, *args, **kwargs):
+        observed.append(("update", kwargs["q"].copy()))
+        return update(solver, *args, **kwargs)
+
+    monkeypatch.setattr(osqp.OSQP, "setup", record_setup)
+    monkeypatch.setattr(osqp.OSQP, "update", record_update)
+    assert planner.solve(state, goal).plan is not None
+    assert [name for name, _ in observed] == ["setup", "update"]
+    np.testing.assert_array_equal(observed[0][1], expected_anchor)
+    np.testing.assert_array_equal(observed[1][1], expected_current)
+
+
 def test_short_step_slew_refusal_retries_original_model(monkeypatch):
     planner = SparseJointMPC(JointLimits([-1.], [1.], [.8], [2.]), horizon=40, dt=.004)
     _, solver = planner._slew_problem

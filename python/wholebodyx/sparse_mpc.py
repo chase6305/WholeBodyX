@@ -173,6 +173,7 @@ class SparseJointMPC(_JointMPC):
             else None
         )
         self._last_plan = None
+        self._deferred_setup_goal = None
         self._constrained_axes = None
         self._constrained_planner = None
         self._allow_joint_reduction = True
@@ -255,6 +256,7 @@ class SparseJointMPC(_JointMPC):
 
     def reset(self):
         super().reset()
+        self._deferred_setup_goal = None
         if self._slew_model is not None:
             self._slew_model[1].reset()
         if self._constrained_planner is not None:
@@ -315,6 +317,16 @@ class SparseJointMPC(_JointMPC):
                 iterations=result.iterations, detail=result.detail,
             )
 
+    def _seed_solver_setup(self, solver, gradient_size):
+        goal = self._deferred_setup_goal
+        if goal is None or solver._solver is not None:
+            return
+        gradient = np.zeros(gradient_size)
+        positions = gradient[:self._position_weights.size].reshape(self.horizon, goal.size)
+        np.multiply(self._position_weights.reshape(positions.shape), -goal, out=positions)
+        solver._setup_gradient = gradient
+        self._deferred_setup_goal = None
+
     def _solve_slew_problem(self, state, problem, warm, size):
         template, solver = self._slew_problem
         joints = state.q.size
@@ -334,6 +346,7 @@ class SparseJointMPC(_JointMPC):
             )
         expanded_problem = template.problem(gradient, lower, upper)
         reused_workspace = solver._solver is not None
+        self._seed_solver_setup(solver, gradient.size)
         result = solver.solve(expanded_problem, warm_start=warm)
         if (
             not self._speculative_iterations_limit
@@ -598,6 +611,14 @@ class SparseJointMPC(_JointMPC):
         if try_free:
             outcome = self._solve_unconstrained(state, goal, physical_problem, trajectory_size)
             if outcome is not None:
+                # Remember the first request's cost equilibration without
+                # constructing its unused OSQP workspace.
+                if (
+                    self.horizon < _MIN_SUFFIX_HORIZON and self._deferred_setup_goal is None
+                    and self.solver._solver is None
+                    and (self._slew_model is None or self._slew_model[1]._solver is None)
+                ):
+                    self._deferred_setup_goal = goal
                 return outcome
         axis_iterations = prefix_iterations = 0
         if try_prefix:
@@ -647,6 +668,8 @@ class SparseJointMPC(_JointMPC):
             retryable_workspace = (
                 default_adapter and not self._speculative_iterations_limit and self.solver._solver is not None
             )
+            if default_problem:
+                self._seed_solver_setup(self.solver, problem.gradient.size)
             result = self.solver.solve(problem, warm_start=warm)
             if (
                 retryable_workspace
