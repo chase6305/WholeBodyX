@@ -65,7 +65,7 @@ struct SparseJointMPC::Impl {
   Eigen::SparseMatrix<double> scaled_hessian, scaled_constraint;
   Eigen::SparseMatrix<double> slew_hessian, slew_constraint;
   Vector lower, upper, position_weights, position_origin;
-  Vector unconstrained_feedback, continuation_weights, deferred_setup_goal;
+  Vector unconstrained_feedback, continuation_weights, deferred_setup_goal, prefix_dual_goal;
   std::array<PrefixTrial, 3> prefixes;
   std::vector<Eigen::Index> constrained_axes;
   std::unique_ptr<SparseJointMPC> constrained_planner;
@@ -246,6 +246,7 @@ struct SparseJointMPC::Impl {
     workspace = nullptr;
     last_plan.reset();
     deferred_setup_goal.resize(0);
+    prefix_dual_goal.resize(0);
     if (constrained_planner) constrained_planner->reset();
     for (auto& group : grouped_prefixes) group.second.planner->reset();
     for (auto& prefix : prefixes)
@@ -591,9 +592,30 @@ struct SparseJointMPC::Impl {
     return complete;
   }
 
+  Vector shift_prefix_dual(const RobotState& state, const Vector& goal, Eigen::Index offset) const {
+    if (!workspace || !prefix_dual_goal.size() || offset <= 0 || offset >= horizon ||
+        !(goal.array() == prefix_dual_goal.array()).all())
+      return {};
+    const auto& previous = *last_plan;
+    if (std::abs((state.stamp - previous.stamp) - offset * dt) > 1e-9 * dt ||
+        (state.q - previous.positions.row(offset).transpose()).cwiseAbs().maxCoeff() > 1e-6 ||
+        (state.v - previous.velocities.row(offset - 1).transpose()).cwiseAbs().maxCoeff() > 1e-6)
+      return {};
+    // The integrator, box and slew multipliers use the primal time axis.
+    // Keep the overlap and leave new stages with zero multipliers.
+    const Eigen::Map<const Vector> previous_dual(workspace->solution->y, lower.size());
+    Vector shifted = Vector::Zero(lower.size());
+    const Eigen::Index row_offset = offset * joint_count;
+    const Eigen::Index retained = trajectory_size - row_offset;
+    for (Eigen::Index block = 0; block < lower.size(); block += trajectory_size)
+      shifted.segment(block, retained) = previous_dual.segment(block + row_offset, retained);
+    if (!shifted.allFinite()) return {};
+    return shifted;
+  }
+
   QPResult solve_qp(const Vector& gradient, const Vector& lower_bound, const Vector& upper_bound,
-                    const Vector& warm, const Vector& measured_velocity, bool slew_variables,
-                    bool* retryable = nullptr) {
+                    const Vector& warm, const Vector& warm_dual, const Vector& measured_velocity,
+                    bool slew_variables, bool* retryable = nullptr) {
     if (retryable) *retryable = false;
     if (warm.size() && !warm.allFinite())
       return {"error", {}, 0, INFINITY, "nonfinite sparse MPC warm start"};
@@ -668,9 +690,13 @@ struct SparseJointMPC::Impl {
       reset();
       return {"error", {}, 0, INFINITY, "OSQP setup/update failed"};
     }
-    if (scaled_warm.size() && osqp_warm_start_x(workspace, scaled_warm.data())) {
-      reset();
-      return {"error", {}, 0, INFINITY, "OSQP warm start failed"};
+    if (scaled_warm.size()) {
+      error = warm_dual.size() ? osqp_warm_start(workspace, scaled_warm.data(), warm_dual.data()) :
+                                osqp_warm_start_x(workspace, scaled_warm.data());
+      if (error) {
+        reset();
+        return {"error", {}, 0, INFINITY, "OSQP warm start failed"};
+      }
     }
     error = detail::execute_osqp(workspace);
     QPResult result;
@@ -733,6 +759,7 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
     if (planner.horizon < planner.minimum_suffix_horizon && !planner.workspace &&
         !planner.deferred_setup_goal.size())
       planner.deferred_setup_goal = goal;
+    planner.prefix_dual_goal.resize(0);
     return std::move(*result);
   }
   int axis_iterations = 0, prefix_iterations = 0;
@@ -750,7 +777,10 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
     physical_upper = upper_bounds;
     planner.center_vectors(goal, gradient, lower_bounds, upper_bounds);
   }
-  Vector warm;
+  const bool slew_variables = planner.slew_hessian.rows() != 0;
+  const bool retain_prefix_dual = planner.speculative_iterations_limit == planner.prefix_iterations_limit &&
+                                  !slew_variables;
+  Vector warm, warm_dual;
   if (planner.last_plan && state.stamp >= planner.last_plan->stamp) {
     const auto offset =
         detail::interval(state.stamp, planner.last_plan->stamp, planner.dt, planner.horizon);
@@ -766,13 +796,14 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
       warm.segment(planner.trajectory_size + k * planner.joint_count, planner.joint_count) =
           velocity;
     }
+    if (retain_prefix_dual) warm_dual = planner.shift_prefix_dual(state, goal, offset);
   }
-  const bool slew_variables = planner.slew_hessian.rows() != 0;
   const bool reused_workspace = planner.workspace != nullptr &&
                                 planner.workspace_has_slew_variables == slew_variables;
-  const auto solve = [&](const Vector& guess, bool use_slew_variables, bool* retryable = nullptr) {
+  const auto solve = [&](const Vector& guess, const Vector& dual, bool use_slew_variables,
+                         bool* retryable = nullptr) {
     auto result = planner.solve_qp(
-        gradient, lower_bounds, upper_bounds, guess, state.v, use_slew_variables, retryable);
+        gradient, lower_bounds, upper_bounds, guess, dual, state.v, use_slew_variables, retryable);
     if (centered && result.success()) {
       for (int k = 0; k < planner.horizon; ++k)
         result.x.segment(k * planner.joint_count, planner.joint_count) += planner.position_origin;
@@ -781,7 +812,7 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
     return result;
   };
   bool retryable = false;
-  auto result = solve(warm, slew_variables, &retryable);
+  auto result = solve(warm, warm_dual, slew_variables, &retryable);
   const bool speculative = planner.speculative_iterations_limit != 0;
   if (!speculative && reused_workspace && retryable) {
     // Keep the same formulation for the cold retry. A poor warm start
@@ -789,7 +820,7 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
     const auto first_iterations = result.iterations;
     const auto first_status = result.detail;
     planner.reset();
-    result = solve(Vector(), slew_variables);
+    result = solve(Vector(), Vector(), slew_variables);
     result.iterations += first_iterations;
     result.detail = "cold retry after " + first_status + "; " + result.detail;
   }
@@ -798,12 +829,17 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
   if (retry_original) {
     const auto first_iterations = result.iterations;
     planner.reset();
-    result = solve(Vector(), false);
+    result = solve(Vector(), Vector(), false);
     result.iterations += first_iterations;
     result.detail = "retry after velocity-difference solve: " + result.detail;
   }
   result.iterations += axis_iterations + prefix_iterations;
-  return planner.make_plan(state, std::move(result));
+  auto outcome = planner.make_plan(state, std::move(result));
+  if (retain_prefix_dual) {
+    if (outcome.plan) planner.prefix_dual_goal = goal;
+    else planner.prefix_dual_goal.resize(0);
+  }
+  return outcome;
 }
 
 }  // namespace wholebodyx

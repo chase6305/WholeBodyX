@@ -370,3 +370,48 @@ def test_sparse_qp_rejects_nonconvex_asymmetric_or_nonfinite_cost(hessian):
     with pytest.raises(ValueError):
         SparseQuadraticProgram(sparse.csc_matrix(hessian), np.zeros(n), sparse.eye(n),
                                 np.zeros(n), np.ones(n))
+
+
+def test_shifted_sparse_prefix_warms_duals_only_when_following_the_previous_plan(monkeypatch):
+    import osqp
+
+    horizon, dt, offset = 128, .05, 7
+    limits = JointLimits([-1., -1.], [1., 1.], [.8, .8], [2., 2.])
+    initial = RobotState([-.31, .27], [0., 0.])
+    goal = np.array([.554, -.48])
+    planner = SparseJointMPC(limits, horizon, dt)
+    warm_start = osqp.OSQP.warm_start
+    dual_starts = []
+
+    def record_warm_start(self, x=None, y=None):
+        if y is not None:
+            dual_starts.append(y.copy())
+        return warm_start(self, x=x, y=y)
+
+    monkeypatch.setattr(osqp.OSQP, "warm_start", record_warm_start)
+    first = planner.solve(initial, goal)
+    assert first.plan is not None and first.solver.detail == "unconstrained suffix"
+    trial = planner._prefixes[0]
+    previous = trial.planner.solver._last_dual.reshape(4, trial.steps, 2).copy()
+    state = RobotState(first.plan.positions[offset], first.plan.velocities[offset - 1], offset * dt)
+    actual = planner.solve(state, goal)
+    assert actual.plan is not None and actual.solver.detail == "unconstrained suffix"
+    assert len(dual_starts) == 1
+    shifted = dual_starts[0].reshape(previous.shape)
+    np.testing.assert_array_equal(shifted[:, :-offset], previous[:, offset:])
+    np.testing.assert_array_equal(shifted[:, -offset:], 0.)
+    full_scale = np.r_[np.full(2 * horizon, dt), np.ones(2 * horizon)]
+    reference = SparseJointMPC(limits, horizon, dt, solver=OSQPSolver(
+        variable_scaling=full_scale, adaptive_rho_interval=100,
+    )).solve(state, goal)
+    assert reference.plan is not None
+    np.testing.assert_allclose(actual.plan.velocities, reference.plan.velocities, atol=1e-6, rtol=0.)
+
+    planner.reset()
+    assert planner.solve(initial, goal).plan is not None
+    assert planner.solve(state, goal + .025).plan is not None
+    planner.reset()
+    assert planner.solve(initial, goal).plan is not None
+    perturbed = RobotState(state.q + .002, state.v, state.stamp)
+    assert planner.solve(perturbed, goal).plan is not None
+    assert len(dual_starts) == 1

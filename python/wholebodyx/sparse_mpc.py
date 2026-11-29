@@ -7,7 +7,7 @@ import numpy as np
 from scipy import sparse
 
 from .mpc import (
-    _JointMPC, _MPCSettings, _integrate_positions, _prefer_slew_variables,
+    _JointMPC, _MPCSettings, _integrate_positions, _interval, _prefer_slew_variables,
     _time_window, _velocity_changes,
 )
 from .qp import OSQPSolver, QPResult, _OSQP_SOLVE, _immutable, _validated_qp_solution
@@ -174,6 +174,7 @@ class SparseJointMPC(_JointMPC):
         )
         self._last_plan = None
         self._deferred_setup_goal = None
+        self._prefix_dual_goal = None
         self._constrained_axes = None
         self._constrained_planner = None
         self._allow_joint_reduction = True
@@ -257,6 +258,7 @@ class SparseJointMPC(_JointMPC):
     def reset(self):
         super().reset()
         self._deferred_setup_goal = None
+        self._prefix_dual_goal = None
         if self._slew_model is not None:
             self._slew_model[1].reset()
         if self._constrained_planner is not None:
@@ -589,6 +591,27 @@ class SparseJointMPC(_JointMPC):
         )
         return outcome if outcome.plan is not None else None
 
+    def _shift_prefix_dual(self, state, goal):
+        previous = self._last_plan
+        dual = self.solver._last_dual
+        if dual is None or not np.array_equal(goal, self._prefix_dual_goal):
+            return None
+        offset = _interval(state.stamp, previous.stamp, self.dt, self.horizon)
+        if not 0 < offset < self.horizon:
+            return None
+        if abs((state.stamp - previous.stamp) - offset * self.dt) > 1e-9 * self.dt:
+            return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            if ((np.abs(state.q - previous.positions[offset]) > 1e-6).any()
+                    or (np.abs(state.v - previous.velocities[offset - 1]) > 1e-6).any()):
+                return None
+        # Multipliers share the primal trajectory's time axis. Preserve the
+        # overlapping stages when tracking the same previous plan and target.
+        stages = dual.reshape(-1, self.horizon, state.q.size)
+        shifted = np.zeros_like(stages)
+        shifted[:, :-offset] = stages[:, offset:]
+        return shifted.ravel() if np.isfinite(shifted).all() else None
+
     def solve(self, state, goal):
         default_adapter = (
             self.solver is self._default_solver
@@ -619,6 +642,7 @@ class SparseJointMPC(_JointMPC):
                     and (self._slew_model is None or self._slew_model[1]._solver is None)
                 ):
                     self._deferred_setup_goal = goal
+                self._prefix_dual_goal = None
                 return outcome
         axis_iterations = prefix_iterations = 0
         if try_prefix:
@@ -638,7 +662,11 @@ class SparseJointMPC(_JointMPC):
             problem = self._formulate(state, goal, origin)
         else:
             origin = None
-        warm = None
+        retain_prefix_dual = (
+            default_problem and self._speculative_iterations_limit == _PREFIX_ITERATIONS_LIMIT
+            and not self._use_slew_variables
+        )
+        warm = warm_dual = None
         velocities = self._warm_velocities(state)
         if velocities is not None:
             warm = np.empty(2 * trajectory_size)
@@ -646,6 +674,8 @@ class SparseJointMPC(_JointMPC):
             initial = state.q if origin is None else state.q - origin
             _integrate_positions(initial, velocities, self.dt, out=positions)
             warm[trajectory_size:] = velocities.ravel()
+            if retain_prefix_dual:
+                warm_dual = self._shift_prefix_dual(state, goal)
         if default_problem and self._use_slew_variables:
             first = self._solve_slew_problem(state, problem, warm, trajectory_size)
             if origin is not None:
@@ -670,7 +700,12 @@ class SparseJointMPC(_JointMPC):
             )
             if default_problem:
                 self._seed_solver_setup(self.solver, problem.gradient.size)
-            result = self.solver.solve(problem, warm_start=warm)
+            if retain_prefix_dual:
+                result = self.solver._solve_with_warm_dual(
+                    problem, warm, warm_dual, retain_dual=True,
+                )
+            else:
+                result = self.solver.solve(problem, warm_start=warm)
             if (
                 retryable_workspace
                 and result.x is None
@@ -690,7 +725,10 @@ class SparseJointMPC(_JointMPC):
             result = self._physical_result(result, physical_problem, origin, trajectory_size)
         if speculative_iterations:
             result = replace(result, iterations=result.iterations + speculative_iterations)
-        return self._plan_result(state, result, velocity_offset=trajectory_size, kind="sparse MPC")
+        outcome = self._plan_result(state, result, velocity_offset=trajectory_size, kind="sparse MPC")
+        if retain_prefix_dual:
+            self._prefix_dual_goal = goal if outcome.plan is not None else None
+        return outcome
 
 
 _SPARSE_MPC_FORMULATE = SparseJointMPC.formulate
