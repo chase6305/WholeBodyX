@@ -14,8 +14,8 @@ struct SparseMPCProblem {
 };
 
 // Specialized sparse formulation with positive diagonal costs and O(n*N)
-// storage. The fixed matrices are owned and validated at construction; solve()
-// updates only vectors and independently checks constraints and output bounds.
+// storage. Alternate solver matrices are built on first use. The solve
+// independently checks the original constraints and output bounds.
 // One instance per serial caller, like JointMPC and OSQPSolver.
 class SparseJointMPC final : public Planner {
  public:
@@ -26,10 +26,10 @@ class SparseJointMPC final : public Planner {
   void reset() override;
   SparseMPCProblem formulate(const RobotState&, const Vector& goal) const;
   PlanResult solve(const RobotState&, const Vector& goal) override;
+  // Fixed model matrices, including cached subproblems and excluding solver workspaces.
+  std::size_t fixed_matrix_bytes() const;
 
  private:
-  friend class JointMPC;
-  std::size_t fixed_matrix_bytes() const;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

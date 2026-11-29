@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from wholebodyx import (BackendRegistry, JointLimits, JointMPC, OSQPSolver, QPResult,
+from wholebodyx import (BackendRegistry, JointLimits, JointMPC, OSQPSolver, PlanResult, QPResult,
                         RobotState, SparseJointMPC, SparseQuadraticProgram)
 
 
@@ -84,6 +84,93 @@ def test_sparse_solver_override_receives_the_absolute_qp(monkeypatch):
     assert calls[0].lower[0] == 1000.
 
 
+def test_sparse_solver_override_receives_the_complete_horizon(monkeypatch):
+    horizon = 128
+    planner = SparseJointMPC(JointLimits([-1.], [1.], [.8], [2.]), horizon=horizon)
+    state, goal = RobotState([0.], [0.]), [.001]
+    calls = []
+
+    def solve(problem, warm_start=None):
+        calls.append(problem)
+        return QPResult("infeasible")
+
+    monkeypatch.setattr(planner.solver, "solve", solve)
+    assert planner.solve(state, goal).plan is None
+    assert len(calls) == 1 and calls[0].gradient.shape == (2 * horizon,)
+    assert calls[0].constraint.shape == (4 * horizon, 2 * horizon)
+
+
+def test_stalled_sparse_prefix_spends_one_iteration_budget_before_full_solve():
+    horizon, dt = 128, .05
+    limits = JointLimits([-1.], [1.], [.8], [.1])
+    state, goal = RobotState([0.], [0.]), [.06]
+    full = OSQPSolver(
+        variable_scaling=np.r_[np.full(horizon, dt), np.ones(horizon)], adaptive_rho_interval=100,
+    )
+    expected = SparseJointMPC(limits, horizon, dt, solver=full).solve(state, goal)
+    actual = SparseJointMPC(limits, horizon, dt).solve(state, goal)
+    assert actual.plan is not None and expected.plan is not None
+    assert actual.solver.iterations == expected.solver.iterations + 6000
+    np.testing.assert_array_equal(actual.solver.x, expected.solver.x)
+
+
+def test_failed_joint_reduction_retries_the_original_sparse_model(monkeypatch):
+    horizon, dt, joints = 128, .05, 4
+    limits = JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints)
+    state = RobotState(np.zeros(joints), np.zeros(joints))
+    planner = SparseJointMPC(limits, horizon, dt)
+    first = planner.solve(state, [.25, .001, -.001, 0.])
+    assert first.plan is not None and first.solver.detail.startswith("unconstrained axes")
+    subplanner = planner._constrained_planner
+    calls = []
+
+    def exhausted(*args):
+        calls.append(args)
+        return PlanResult(QPResult("iteration_limit", iterations=7))
+
+    monkeypatch.setattr(subplanner, "solve", exhausted)
+    # The soft target outside the box still has a feasible full QP. The long
+    # horizon prefix trial declines it, so this exercises the original solver.
+    target = [1.1, .001, -.001, 0.]
+    actual = planner.solve(state, target)
+    size = horizon * joints
+    solver = OSQPSolver(variable_scaling=np.r_[np.full(size, dt), np.ones(size)],
+                        adaptive_rho_interval=100)
+    expected = SparseJointMPC(limits, horizon, dt, solver=solver).solve(state, target)
+    assert len(calls) == 1
+    assert actual.plan is not None and expected.plan is not None
+    assert planner.solver._solver is not None
+    assert actual.solver.iterations > 7
+    assert not actual.solver.detail.startswith("unconstrained axes")
+    np.testing.assert_allclose(actual.plan.velocities, expected.plan.velocities, atol=1e-5, rtol=0.)
+
+
+def test_grouped_prefix_failure_keeps_the_complete_joint_model(monkeypatch):
+    n, horizon, dt = 4, 128, .02
+    limits = JointLimits([-1.] * n, [1.] * n, [.6] * n, [2.] * n)
+    state = RobotState(np.zeros(n), np.zeros(n))
+    goal = [.6, -.34, .001, -.001]
+    planner = SparseJointMPC(limits, horizon, dt)
+    grouped = planner.solve(state, goal)
+    assert grouped.plan is not None and "grouped unconstrained suffix" in grouped.solver.detail
+    longest = planner._grouped_prefixes[max(planner._grouped_prefixes)].planner
+    calls = []
+
+    def exhausted(*args):
+        calls.append(args)
+        return PlanResult(QPResult("iteration_limit", iterations=7))
+
+    monkeypatch.setattr(longest, "solve", exhausted)
+    fallback = planner.solve(state, goal)
+    assert len(calls) == 1 and fallback.plan is not None
+    assert "grouped unconstrained suffix" not in fallback.solver.detail
+    assert fallback.solver.iterations > 7
+    np.testing.assert_allclose(fallback.plan.velocities, grouped.plan.velocities, atol=1e-5, rtol=0.)
+    original = planner.formulate(state, goal)
+    observed = original.constraint @ fallback.solver.x
+    assert max(0., np.max(original.lower - observed), np.max(observed - original.upper)) <= 1e-6
+
+
 @pytest.mark.parametrize("offset", [0., 1000.])
 def test_short_step_slew_model_exports_the_original_sparse_decision(offset):
     n, horizon, dt = 6, 60, .004
@@ -110,6 +197,52 @@ def test_short_step_slew_model_exports_the_original_sparse_decision(offset):
         problem = planner.formulate(state, goal)
         values = problem.constraint @ actual.solver.x
         assert max((problem.lower - values).max(), (values - problem.upper).max(), 0.) <= 1e-6
+
+
+def test_analytic_sparse_result_defers_the_expanded_matrices():
+    planner = SparseJointMPC(JointLimits([-1.], [1.], [.8], [2.]), horizon=128, dt=.02)
+    state = RobotState([0.], [0.])
+    before = planner.fixed_matrix_bytes
+    direct = planner.solve(state, [.001])
+    assert direct.plan is not None and direct.solver.iterations == 0
+    assert planner.fixed_matrix_bytes == before
+
+    active = planner.solve(state, [1.05])
+    assert active.plan is not None and active.solver.iterations > 0
+    assert planner.fixed_matrix_bytes > before
+
+
+def test_sparse_default_equilibrates_the_first_goal_without_an_early_workspace(monkeypatch):
+    import osqp
+
+    horizon, dt = 15, .1
+    limits = JointLimits([-1.], [1.], [.6], [2.])
+    planner = SparseJointMPC(limits, horizon, dt)
+    state = RobotState([0.], [0.])
+    assert planner.solve(state, [.001]).solver.iterations == 0
+    assert planner.solve(state, [.002]).solver.iterations == 0
+    assert planner.solver._solver is None
+    scales = planner.solver.variable_scaling
+    expected_anchor = planner.formulate(state, [.001]).gradient * scales
+    goal = [.38]
+    expected_current = planner.formulate(state, goal).gradient * scales
+    setup, update = osqp.OSQP.setup, osqp.OSQP.update
+    observed = []
+
+    def record_setup(solver, *args, **kwargs):
+        observed.append(("setup", kwargs["q"].copy()))
+        return setup(solver, *args, **kwargs)
+
+    def record_update(solver, *args, **kwargs):
+        observed.append(("update", kwargs["q"].copy()))
+        return update(solver, *args, **kwargs)
+
+    monkeypatch.setattr(osqp.OSQP, "setup", record_setup)
+    monkeypatch.setattr(osqp.OSQP, "update", record_update)
+    assert planner.solve(state, goal).plan is not None
+    assert [name for name, _ in observed] == ["setup", "update"]
+    np.testing.assert_array_equal(observed[0][1], expected_anchor)
+    np.testing.assert_array_equal(observed[1][1], expected_current)
 
 
 def test_short_step_slew_refusal_retries_original_model(monkeypatch):
@@ -237,3 +370,84 @@ def test_sparse_qp_rejects_nonconvex_asymmetric_or_nonfinite_cost(hessian):
     with pytest.raises(ValueError):
         SparseQuadraticProgram(sparse.csc_matrix(hessian), np.zeros(n), sparse.eye(n),
                                 np.zeros(n), np.ones(n))
+
+
+def test_shifted_sparse_prefix_warms_duals_only_when_following_the_previous_plan(monkeypatch):
+    import osqp
+
+    horizon, dt, offset = 128, .05, 7
+    limits = JointLimits([-1., -1.], [1., 1.], [.8, .8], [2., 2.])
+    initial = RobotState([-.31, .27], [0., 0.])
+    goal = np.array([.554, -.48])
+    planner = SparseJointMPC(limits, horizon, dt)
+    warm_start = osqp.OSQP.warm_start
+    dual_starts = []
+
+    def record_warm_start(self, x=None, y=None):
+        if y is not None:
+            dual_starts.append(y.copy())
+        return warm_start(self, x=x, y=y)
+
+    monkeypatch.setattr(osqp.OSQP, "warm_start", record_warm_start)
+    first = planner.solve(initial, goal)
+    assert first.plan is not None and first.solver.detail == "unconstrained suffix"
+    trial = planner._prefixes[0]
+    previous = trial.planner.solver._last_dual.reshape(4, trial.steps, 2).copy()
+    state = RobotState(first.plan.positions[offset], first.plan.velocities[offset - 1], offset * dt)
+    actual = planner.solve(state, goal)
+    assert actual.plan is not None and actual.solver.detail == "unconstrained suffix"
+    assert len(dual_starts) == 1
+    shifted = dual_starts[0].reshape(previous.shape)
+    np.testing.assert_array_equal(shifted[:, :-offset], previous[:, offset:])
+    np.testing.assert_array_equal(shifted[:, -offset:], 0.)
+    full_scale = np.r_[np.full(2 * horizon, dt), np.ones(2 * horizon)]
+    reference = SparseJointMPC(limits, horizon, dt, solver=OSQPSolver(
+        variable_scaling=full_scale, adaptive_rho_interval=100,
+    )).solve(state, goal)
+    assert reference.plan is not None
+    np.testing.assert_allclose(actual.plan.velocities, reference.plan.velocities, atol=1e-6, rtol=0.)
+
+    planner.reset()
+    assert planner.solve(initial, goal).plan is not None
+    assert planner.solve(state, goal + .025).plan is not None
+    planner.reset()
+    assert planner.solve(initial, goal).plan is not None
+    perturbed = RobotState(state.q + .002, state.v, state.stamp)
+    assert planner.solve(perturbed, goal).plan is not None
+    assert len(dual_starts) == 1
+
+
+def test_refused_wide_group_uses_the_ordinary_prefix(monkeypatch):
+    joints, horizon, dt = 32, 160, .02
+    limits = JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints)
+    planner = SparseJointMPC(limits, horizon, dt)
+    state = RobotState(np.zeros(joints), np.zeros(joints))
+    goal = np.repeat([.10, .66], joints // 2)
+    first = planner.solve(state, goal)
+    assert first.plan is not None and first.solver.detail == "grouped unconstrained suffix"
+    trials = planner._grouped_prefixes
+    assert set(trials) == {32, 72}
+    group = trials[min(trials)].planner
+    calls = []
+
+    def exhausted(*args):
+        calls.append(args)
+        return PlanResult(QPResult("iteration_limit", iterations=7))
+
+    monkeypatch.setattr(group, "solve", exhausted)
+    result = planner.solve(state, goal)
+    assert len(calls) == 1
+    assert result.plan is not None and result.solver.detail == "unconstrained suffix"
+    assert result.solver.iterations > 7
+    np.testing.assert_allclose(result.plan.velocities, first.plan.velocities, atol=1e-5, rtol=0.)
+
+
+def test_wide_prefix_skips_groups_with_longest_horizon_and_large_opposing_speed():
+    joints, horizon, dt = 32, 200, .015
+    limits = JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints)
+    planner = SparseJointMPC(limits, horizon, dt)
+    state = RobotState(np.zeros(joints), np.repeat([0., -.24], joints // 2))
+    goal = np.repeat([.08, .65], joints // 2)
+    result = planner.solve(state, goal)
+    assert result.plan is not None and result.solver.detail == "unconstrained suffix"
+    assert not planner._grouped_prefixes

@@ -571,6 +571,8 @@ class OSQPSolver:
 
     def reset(self):
         self._solver = None
+        self._setup_gradient = None
+        self._last_dual = None
         self._pattern = None
         self._hessian = self._constraint = None
         self._sparse_constraint = None
@@ -581,6 +583,9 @@ class OSQPSolver:
         self._upper_cache = _UpperCSC()
 
     def solve(self, problem, warm_start=None):
+        return self._solve_with_warm_dual(problem, warm_start)
+
+    def _solve_with_warm_dual(self, problem, warm_start, warm_dual=None, *, retain_dual=False):
         problem._check_vectors()
         scale = self._variable_scaling
         if scale is not None and scale.shape != problem.gradient.shape:
@@ -599,13 +604,19 @@ class OSQPSolver:
         try:
             solver_warm_start = self._update_workspace(problem, warm_start)
             if solver_warm_start is not None:
-                _osqp_call(self._solver.warm_start, x=solver_warm_start)
+                if warm_dual is None:
+                    _osqp_call(self._solver.warm_start, x=solver_warm_start)
+                else:
+                    _osqp_call(self._solver.warm_start, x=solver_warm_start, y=warm_dual)
             with OSQP_EXECUTION_LOCK:
                 result = _osqp_call(self._solver.solve, raise_error=False)
         except _OSQPFailure as exc:
             self.reset()
             return QPResult("error", detail=str(exc))
-        return self._validate_result(problem, result)
+        validated = self._validate_result(problem, result)
+        if retain_dual:
+            self._last_dual = result.y if validated.success else None
+        return validated
 
     def _update_workspace(self, problem, warm_start):
         """Update OSQP and return the warm start in solver coordinates.
@@ -691,10 +702,15 @@ class OSQPSolver:
             _osqp_call(self._solver.update, q=solver_gradient, l=solver_lower, u=solver_upper)
         elif pattern != self._pattern:
             self._solver = osqp.OSQP()
+            # Use the deferred request for scaling when the planner supplied
+            # one. Apply the actual objective before the first iteration.
+            setup_gradient = self._setup_gradient
+            if setup_gradient is not None and scale is not None:
+                setup_gradient = setup_gradient * scale
             _osqp_call(
                 self._solver.setup,
                 P=solver_hessian,
-                q=solver_gradient,
+                q=solver_gradient if setup_gradient is None else setup_gradient,
                 A=solver_constraint,
                 l=solver_lower,
                 u=solver_upper,
@@ -702,6 +718,9 @@ class OSQPSolver:
                 warm_starting=True,
                 **self._settings,
             )
+            if setup_gradient is not None:
+                _osqp_call(self._solver.update, q=solver_gradient)
+                self._setup_gradient = None
             self._pattern = pattern
         else:
             updates = dict(q=solver_gradient, l=solver_lower, u=solver_upper)
