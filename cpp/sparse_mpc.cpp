@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -80,6 +81,9 @@ struct SparseJointMPC::Impl {
   static constexpr int minimum_suffix_horizon = 96;
   static constexpr int prefix_iterations_limit = 6000;
   static constexpr int grouped_prefix_iterations_limit = 12000;
+  static constexpr int wide_group_iterations_limit = 4000;
+  static constexpr int wide_group_min_joints = 32;
+  static constexpr int wide_group_min_single_prefix = 64;
   static constexpr int grouped_prefix_margin = 3;
   static constexpr std::array<int, 9> grouped_horizons{32, 40, 48, 56, 64, 72, 80, 88, 95};
 
@@ -211,9 +215,12 @@ struct SparseJointMPC::Impl {
       prefixes[2].horizon = std::min(horizon / 2, minimum_suffix_horizon - 1);
     }
     Vector feedback(horizon);
-    if (use_prefix && joint_count >= 4 && dt <= .02 &&
-        prefixes.back().horizon < grouped_horizons.back() - grouped_prefix_margin)
-      continuation_weights.resize(horizon);
+    if (use_prefix && joint_count >= 4 && dt <= .02) {
+      const int largest_prefix = prefixes.back().horizon;
+      const bool small_group = largest_prefix < grouped_horizons.back() - grouped_prefix_margin;
+      const bool wide_group = joint_count >= wide_group_min_joints && largest_prefix > wide_group_min_single_prefix;
+      if (small_group || wide_group) continuation_weights.resize(horizon);
+    }
     const long double step = dt, effort = control_weight;
     long double value = terminal_weight;
     // Eliminating one unconstrained interval leaves a scalar quadratic
@@ -403,11 +410,14 @@ struct SparseJointMPC::Impl {
 
   bool complete_prefix_groups(const RobotState& state, const Vector& goal,
                               const std::vector<Eigen::Index>& active, Vector& decision,
-                              int& iterations) {
-    if (active.size() < 2 || active.size() > 8 || !continuation_weights.size()) return false;
+                              int& iterations, int single_prefix_steps = 0) {
+    if (active.size() < 2 || !continuation_weights.size()) return false;
+    if (!single_prefix_steps &&
+        (active.size() > 8 || prefixes.back().horizon >= grouped_horizons.back() - grouped_prefix_margin))
+      return false;
     const Vector distance = (goal - state.q).cwiseAbs();
-    // Keep the ordinary short solve when its largest prefix covers the full set.
-    if (std::all_of(active.begin(), active.end(), [&](Eigen::Index axis) {
+    // Keep the ordinary short solve when its largest prefix covers the small set.
+    if (!single_prefix_steps && std::all_of(active.begin(), active.end(), [&](Eigen::Index axis) {
           return distance[axis] <= prefixes.back().travel[axis];
         })) return false;
 
@@ -426,6 +436,14 @@ struct SparseJointMPC::Impl {
       if (waiting.empty()) break;
     }
     if (!waiting.empty() || assignments.size() < 2) return false;
+    int iterations_limit = grouped_prefix_iterations_limit;
+    if (single_prefix_steps) {
+      // The smaller combined model pays for multiple workspaces.
+      std::size_t joint_steps = 0;
+      for (const auto& [steps, axes] : assignments) joint_steps += steps * axes.size();
+      if (4 * joint_steps > 3 * single_prefix_steps * active.size()) return false;
+      iterations_limit = wide_group_iterations_limit;
+    }
 
     const bool same_groups = assignments.size() == grouped_prefixes.size() &&
         std::all_of(assignments.begin(), assignments.end(), [&](const auto& assignment) {
@@ -437,7 +455,7 @@ struct SparseJointMPC::Impl {
       for (const auto& [steps, axes] : assignments) {
         auto planner = std::make_unique<SparseJointMPC>(
             joint_subset(axes), steps, dt, tracking_weight, control_weight, continuation_weights[steps]);
-        planner->impl_->speculative_iterations_limit = grouped_prefix_iterations_limit;
+        planner->impl_->speculative_iterations_limit = iterations_limit;
         next.emplace(steps, PrefixGroup{axes, std::move(planner)});
       }
       grouped_prefixes = std::move(next);
@@ -529,13 +547,24 @@ struct SparseJointMPC::Impl {
     if (prefix == prefixes.end())
       return std::nullopt;
     const int steps = prefix->horizon;
+    if (joint_count >= wide_group_min_joints && steps > wide_group_min_single_prefix && continuation_weights.size()) {
+      std::vector<Eigen::Index> axes(joint_count);
+      std::iota(axes.begin(), axes.end(), Eigen::Index{0});
+      QPResult grouped{"solved", Vector(2 * trajectory_size), 0, INFINITY, "grouped unconstrained suffix"};
+      if (complete_prefix_groups(state, goal, axes, grouped.x, iterations, steps)) {
+        grouped.iterations = iterations;
+        validate_solution(grouped, lower_bound, upper_bound);
+        auto candidate = make_plan(state, std::move(grouped));
+        if (candidate.plan) return candidate;
+      }
+    }
     if (!prefix->planner) {
       prefix->planner = std::make_unique<SparseJointMPC>(limits, steps, dt, tracking_weight,
                                                         control_weight, prefix->terminal_weight);
       prefix->planner->impl_->speculative_iterations_limit = prefix_iterations_limit;
     }
     auto first = prefix->planner->solve(state, goal);
-    iterations = first.solver.iterations;
+    iterations += first.solver.iterations;
     if (!first.solver.success()) {
       prefix->planner->reset();
       return std::nullopt;

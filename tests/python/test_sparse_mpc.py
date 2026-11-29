@@ -415,3 +415,28 @@ def test_shifted_sparse_prefix_warms_duals_only_when_following_the_previous_plan
     perturbed = RobotState(state.q + .002, state.v, state.stamp)
     assert planner.solve(perturbed, goal).plan is not None
     assert len(dual_starts) == 1
+
+
+def test_refused_wide_group_uses_the_ordinary_prefix(monkeypatch):
+    joints, horizon, dt = 32, 160, .02
+    limits = JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints)
+    planner = SparseJointMPC(limits, horizon, dt)
+    state = RobotState(np.zeros(joints), np.zeros(joints))
+    goal = np.repeat([.10, .66], joints // 2)
+    first = planner.solve(state, goal)
+    assert first.plan is not None and first.solver.detail == "grouped unconstrained suffix"
+    trials = planner._grouped_prefixes
+    assert set(trials) == {32, 72}
+    group = trials[min(trials)].planner
+    calls = []
+
+    def exhausted(*args):
+        calls.append(args)
+        return PlanResult(QPResult("iteration_limit", iterations=7))
+
+    monkeypatch.setattr(group, "solve", exhausted)
+    result = planner.solve(state, goal)
+    assert len(calls) == 1
+    assert result.plan is not None and result.solver.detail == "unconstrained suffix"
+    assert result.solver.iterations > 7
+    np.testing.assert_allclose(result.plan.velocities, first.plan.velocities, atol=1e-5, rtol=0.)

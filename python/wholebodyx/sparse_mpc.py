@@ -18,6 +18,9 @@ from .types import JointLimits, RobotState, array
 _MIN_SUFFIX_HORIZON = 96
 _PREFIX_ITERATIONS_LIMIT = 6000
 _GROUPED_PREFIX_ITERATIONS_LIMIT = 12000
+_WIDE_GROUP_ITERATIONS_LIMIT = 4000
+_WIDE_GROUP_MIN_JOINTS = 32
+_WIDE_GROUP_MIN_SINGLE_PREFIX = 64
 _GROUPED_PREFIX_MARGIN = 3
 _GROUPED_PREFIX_HORIZONS = (32, 40, 48, 56, 64, 72, 80, 88, 95)
 
@@ -86,11 +89,12 @@ def _unconstrained_model(horizon, dt, tracking, effort, terminal, limits):
             travel = _travel_distance(limits, steps * dt)
             trials.append(_PrefixTrial(steps, weights[steps], response, _immutable(travel)))
     response = _unconstrained_response(feedback, dt)
-    if (
-        choices and limits.lower.size >= 4 and dt <= .02
-        and choices[-1] < _GROUPED_PREFIX_HORIZONS[-1] - _GROUPED_PREFIX_MARGIN
-    ):
-        return response, tuple(trials), feedback, weights
+    if choices and limits.lower.size >= 4 and dt <= .02:
+        largest_prefix = choices[-1]
+        small_group = largest_prefix < _GROUPED_PREFIX_HORIZONS[-1] - _GROUPED_PREFIX_MARGIN
+        wide_group = limits.lower.size >= _WIDE_GROUP_MIN_JOINTS and largest_prefix > _WIDE_GROUP_MIN_SINGLE_PREFIX
+        if small_group or wide_group:
+            return response, tuple(trials), feedback, weights
     return response, tuple(trials), None, None
 
 
@@ -379,15 +383,20 @@ class SparseJointMPC(_JointMPC):
             acceleration[axes] if acceleration is not None else None,
         )
 
-    def _complete_prefix_groups(self, state, goal, active, trajectory):
-        if not 2 <= active.size <= 8 or self._feedback is None:
+    def _complete_prefix_groups(self, state, goal, active, trajectory, *, single_prefix_steps=0):
+        if active.size < 2 or self._feedback is None:
+            return False, 0
+        if not single_prefix_steps and (
+            active.size > 8
+            or self._prefixes[-1].steps >= _GROUPED_PREFIX_HORIZONS[-1] - _GROUPED_PREFIX_MARGIN
+        ):
             return False, 0
         limits, dt = self.limits, self.dt
         assignments = {}
         pending = active
         with np.errstate(over="ignore", invalid="ignore", under="ignore"):
             distance = np.abs(goal - state.q)
-            if (distance[active] <= self._prefixes[-1].travel[active]).all():
+            if not single_prefix_steps and (distance[active] <= self._prefixes[-1].travel[active]).all():
                 return False, 0
             # Each prefix keeps three steps beyond the estimated travel time.
             for steps in _GROUPED_PREFIX_HORIZONS:
@@ -405,6 +414,14 @@ class SparseJointMPC(_JointMPC):
                     break
         if pending.size or len(assignments) < 2:
             return False, 0
+        iterations_limit = _GROUPED_PREFIX_ITERATIONS_LIMIT
+        if single_prefix_steps:
+            # Cover workspace overhead by removing at least a quarter of the
+            # original prefix's joint-step variables before partitioning.
+            joint_steps = sum(steps * axes.size for steps, axes in assignments.items())
+            if 4 * joint_steps > 3 * single_prefix_steps * active.size:
+                return False, 0
+            iterations_limit = _WIDE_GROUP_ITERATIONS_LIMIT
 
         groups = self._grouped_prefixes
         if groups.keys() != assignments.keys() or any(
@@ -415,7 +432,7 @@ class SparseJointMPC(_JointMPC):
                 planner = SparseJointMPC(
                     self._joint_subset(axes), steps, dt, self.tracking_weight,
                     self.control_weight, self._continuation_weights[steps],
-                    _speculative_iterations_limit=_GROUPED_PREFIX_ITERATIONS_LIMIT,
+                    _speculative_iterations_limit=iterations_limit,
                 )
                 response = _unconstrained_response(self._feedback[steps:], dt)
                 groups[steps] = _PrefixGroup(axes, response, planner)
@@ -517,25 +534,39 @@ class SparseJointMPC(_JointMPC):
         if trial is None:
             return None, 0
         limits, dt = self.limits, self.dt
-        steps = trial.steps
+        steps, joints = trial.steps, state.q.size
+        group_iterations = 0
+        if (self._feedback is not None and joints >= _WIDE_GROUP_MIN_JOINTS
+                and steps > _WIDE_GROUP_MIN_SINGLE_PREFIX):
+            grouped_decision = np.empty(2 * size)
+            groups, group_iterations = self._complete_prefix_groups(
+                state, goal, np.arange(joints), grouped_decision.reshape(2, self.horizon, joints),
+                single_prefix_steps=steps,
+            )
+            if groups:
+                outcome = self._certify_plan(
+                    state, problem, grouped_decision, size, group_iterations, "grouped unconstrained suffix",
+                )
+                if outcome is not None:
+                    return outcome, group_iterations
         if trial.planner is None:
             trial.planner = SparseJointMPC(
                 limits, steps, dt, self.tracking_weight, self.control_weight, trial.terminal_weight,
                 _speculative_iterations_limit=_PREFIX_ITERATIONS_LIMIT,
             )
         first = trial.planner.solve(state, goal).solver
+        iterations = group_iterations + first.iterations
         if not first.success:
             trial.planner.reset()
-            return None, first.iterations
-        joints = state.q.size
+            return None, iterations
         prefix_size = steps * joints
         decision = np.empty(2 * size)
         decision[:prefix_size] = first.x[:prefix_size]
         decision[size:size + prefix_size] = first.x[prefix_size:]
         outcome = self._complete_unconstrained(
-            state, goal, problem, decision, steps, trial.response, first.iterations, "unconstrained suffix",
+            state, goal, problem, decision, steps, trial.response, iterations, "unconstrained suffix",
         )
-        return outcome, first.iterations
+        return outcome, iterations
 
     def _solve_unconstrained(self, state, goal, problem, size):
         response, limits = self._free_response, self.limits
