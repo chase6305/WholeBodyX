@@ -428,6 +428,13 @@ class SparseJointMPC(_JointMPC):
             return False, 0
         iterations_limit = _GROUPED_PREFIX_ITERATIONS_LIMIT
         if single_prefix_steps:
+            previous_steps, longest_steps = _GROUPED_PREFIX_HORIZONS[-2:]
+            longest = assignments.get(longest_steps)
+            # The regular prefix handles strongly opposing motion when a
+            # group already needs the longest available horizon.
+            if (braking_time is not None and longest is not None
+                    and (braking_time[longest] > (longest_steps - previous_steps) * dt).any()):
+                return False, 0
             # Cover workspace overhead by removing at least a quarter of the
             # original prefix's joint-step variables before partitioning.
             joint_steps = sum(steps * axes.size for steps, axes in assignments.items())

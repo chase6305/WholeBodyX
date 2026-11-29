@@ -440,3 +440,14 @@ def test_refused_wide_group_uses_the_ordinary_prefix(monkeypatch):
     assert result.plan is not None and result.solver.detail == "unconstrained suffix"
     assert result.solver.iterations > 7
     np.testing.assert_allclose(result.plan.velocities, first.plan.velocities, atol=1e-5, rtol=0.)
+
+
+def test_wide_prefix_skips_groups_with_longest_horizon_and_large_opposing_speed():
+    joints, horizon, dt = 32, 200, .015
+    limits = JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints)
+    planner = SparseJointMPC(limits, horizon, dt)
+    state = RobotState(np.zeros(joints), np.repeat([0., -.24], joints // 2))
+    goal = np.repeat([.08, .65], joints // 2)
+    result = planner.solve(state, goal)
+    assert result.plan is not None and result.solver.detail == "unconstrained suffix"
+    assert not planner._grouped_prefixes

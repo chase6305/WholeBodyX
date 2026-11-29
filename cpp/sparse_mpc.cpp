@@ -453,6 +453,15 @@ struct SparseJointMPC::Impl {
     if (!waiting.empty() || assignments.size() < 2) return false;
     int iterations_limit = grouped_prefix_iterations_limit;
     if (single_prefix_steps) {
+      const int longest_steps = grouped_horizons.back();
+      const int preceding_steps = grouped_horizons[grouped_horizons.size() - 2];
+      const auto longest = assignments.find(longest_steps);
+      // Leave strongly opposing motion to the regular prefix when a group
+      // has reached the longest available horizon.
+      if (braking_time.size() && longest != assignments.end() &&
+          std::any_of(longest->second.begin(), longest->second.end(), [&](Eigen::Index axis) {
+            return braking_time[axis] > (longest_steps - preceding_steps) * dt;
+          })) return false;
       // The smaller combined model pays for multiple workspaces.
       std::size_t joint_steps = 0;
       for (const auto& [steps, axes] : assignments) joint_steps += steps * axes.size();
