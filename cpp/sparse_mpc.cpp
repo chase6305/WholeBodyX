@@ -65,7 +65,7 @@ struct SparseJointMPC::Impl {
   Eigen::SparseMatrix<double> scaled_hessian, scaled_constraint;
   Eigen::SparseMatrix<double> slew_hessian, slew_constraint;
   Vector lower, upper, position_weights, position_origin;
-  Vector unconstrained_feedback, continuation_weights;
+  Vector unconstrained_feedback, continuation_weights, deferred_setup_goal;
   std::array<PrefixTrial, 3> prefixes;
   std::vector<Eigen::Index> constrained_axes;
   std::unique_ptr<SparseJointMPC> constrained_planner;
@@ -245,10 +245,18 @@ struct SparseJointMPC::Impl {
     if (workspace) osqp_cleanup(workspace);
     workspace = nullptr;
     last_plan.reset();
+    deferred_setup_goal.resize(0);
     if (constrained_planner) constrained_planner->reset();
     for (auto& group : grouped_prefixes) group.second.planner->reset();
     for (auto& prefix : prefixes)
       if (prefix.planner) prefix.planner->reset();
+  }
+
+  void write_position_gradient(const Vector& goal, Vector& gradient) const {
+    for (int step = 0; step < horizon; ++step) {
+      const auto row = step * joint_count;
+      gradient.segment(row, joint_count) = -position_weights.segment(row, joint_count).cwiseProduct(goal);
+    }
   }
 
   void vectors(const RobotState& state, const Vector& goal, Vector& gradient, Vector& lower_bounds,
@@ -261,9 +269,7 @@ struct SparseJointMPC::Impl {
     upper_bounds = upper;
     lower_bounds.head(joint_count) = upper_bounds.head(joint_count) = state.q;
     gradient = Vector::Zero(2 * trajectory_size);
-    for (int k = 0; k < horizon; ++k)
-      gradient.segment(k * joint_count, joint_count) =
-          -position_weights.segment(k * joint_count, joint_count).cwiseProduct(goal);
+    write_position_gradient(goal, gradient);
     if (limits.acceleration.size()) {
       lower_bounds.segment(3 * trajectory_size, joint_count) += state.v;
       upper_bounds.segment(3 * trajectory_size, joint_count) += state.v;
@@ -636,13 +642,23 @@ struct SparseJointMPC::Impl {
       data.m = lower_bounds.size();
       data.P = &hessian_csc.matrix;
       data.A = &constraint_csc.matrix;
-      data.q = scaled_gradient.data();
+      Vector setup_gradient;
+      if (deferred_setup_goal.size()) {
+        // Keep the first request's cost equilibration when an analytic plan
+        // let that request skip workspace setup.
+        setup_gradient = Vector::Zero(scaled_gradient.size());
+        write_position_gradient(deferred_setup_goal, setup_gradient);
+        setup_gradient.head(trajectory_size) *= position_scale;
+      }
+      data.q = setup_gradient.size() ? setup_gradient.data() : scaled_gradient.data();
       data.l = lower_bounds.data();
       data.u = upper_bounds.data();
       auto settings = detail::osqp_settings();
       settings.adaptive_rho_interval = 100;
       if (speculative_iterations_limit) settings.max_iter = speculative_iterations_limit;
       error = osqp_setup(&workspace, &data, &settings);
+      if (!error && setup_gradient.size()) error = osqp_update_lin_cost(workspace, scaled_gradient.data());
+      deferred_setup_goal.resize(0);
       workspace_has_slew_variables = slew_variables;
     } else {
       error = osqp_update_lin_cost(workspace, scaled_gradient.data());
@@ -713,8 +729,12 @@ PlanResult SparseJointMPC::solve(const RobotState& state, const Vector& goal) {
   auto& planner = *impl_;
   Vector gradient, lower_bounds, upper_bounds;
   planner.vectors(state, goal, gradient, lower_bounds, upper_bounds);
-  if (auto result = planner.solve_unconstrained(state, goal, lower_bounds, upper_bounds))
+  if (auto result = planner.solve_unconstrained(state, goal, lower_bounds, upper_bounds)) {
+    if (planner.horizon < planner.minimum_suffix_horizon && !planner.workspace &&
+        !planner.deferred_setup_goal.size())
+      planner.deferred_setup_goal = goal;
     return std::move(*result);
+  }
   int axis_iterations = 0, prefix_iterations = 0;
   if (auto result = planner.solve_constrained_axes(state, goal, lower_bounds, upper_bounds, axis_iterations))
     return std::move(*result);

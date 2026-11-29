@@ -275,6 +275,24 @@ def test_grouped_sparse_prefixes_preserve_the_complete_optimum(request, backend)
     np.testing.assert_array_equal(planner.solve(state, goal).solver.x, outcome.solver.x)
 
 
+def test_native_sparse_workspace_setup_keeps_the_current_objective(native_sparse):
+    horizon, dt = 15, .1
+    limits = JointLimits([-1., -1.], [1., 1.], [.6, .6], [2., 2.])
+    planner = native_sparse(limits, horizon=horizon, dt=dt)
+    state = RobotState([0., 0.], [0., 0.])
+    assert planner.solve(state, [0., 0.]).solver.iterations == 0
+    assert planner.solve(state, [.001, -.002]).solver.iterations == 0
+
+    state = RobotState([.03, -.01], [.02, -.05], .2)
+    target = [.38, -.26]
+    expected = _full_sparse_planner(limits, horizon, dt).solve(state, target)
+    actual = planner.solve(state, target)
+    assert actual.plan is not None and expected.plan is not None
+    assert actual.solver.iterations > 0
+    np.testing.assert_allclose(actual.plan.velocities, expected.plan.velocities, atol=1e-5, rtol=0.)
+    np.testing.assert_allclose(actual.plan.positions, expected.plan.positions, atol=1e-6, rtol=0.)
+
+
 def test_native_sparse_storage_reports_one_cached_joint_subset(native_sparse):
     joints, horizon, dt = 6, 96, .05
     planner = native_sparse(JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints),
