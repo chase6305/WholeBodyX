@@ -346,14 +346,15 @@ struct SparseJointMPC::Impl {
     return {std::move(result), std::move(plan)};
   }
 
-  Vector travel_estimate(int steps) const {
+  Vector travel_estimate(int steps, const Vector& braking_time = {}) const {
     const long double duration = static_cast<long double>(dt) * steps;
     Vector travel(joint_count);
     for (Eigen::Index j = 0; j < joint_count; ++j) {
       long double speed = limits.velocity[j], time = duration;
+      if (braking_time.size()) time = std::max(0.L, time - braking_time[j]);
       if (limits.acceleration.size()) {
         const long double acceleration = limits.acceleration[j];
-        speed = std::min(speed, .5L * duration * acceleration);
+        speed = std::min(speed, .5L * time * acceleration);
         time -= speed / acceleration;
       }
       const long double range = speed * time;
@@ -415,7 +416,21 @@ struct SparseJointMPC::Impl {
     if (!single_prefix_steps &&
         (active.size() > 8 || prefixes.back().horizon >= grouped_horizons.back() - grouped_prefix_margin))
       return false;
-    const Vector distance = (goal - state.q).cwiseAbs();
+    Vector distance = (goal - state.q).cwiseAbs();
+    Vector braking_time;
+    if (single_prefix_steps && limits.acceleration.size()) {
+      braking_time.resize(joint_count);
+      for (Eigen::Index joint = 0; joint < joint_count; ++joint) {
+        const double displacement = goal[joint] - state.q[joint];
+        const double velocity = state.v[joint];
+        const double opposing = displacement == 0. ? std::abs(velocity) :
+            std::max(0., -std::copysign(1., displacement) * velocity);
+        braking_time[joint] = opposing / limits.acceleration[joint];
+        // Stop motion away from the target before the rest-to-rest estimate.
+        distance[joint] += .5 * opposing * braking_time[joint];
+      }
+      if (!braking_time.allFinite() || !distance.allFinite()) return false;
+    }
     // Keep the ordinary short solve when its largest prefix covers the small set.
     if (!single_prefix_steps && std::all_of(active.begin(), active.end(), [&](Eigen::Index axis) {
           return distance[axis] <= prefixes.back().travel[axis];
@@ -426,7 +441,7 @@ struct SparseJointMPC::Impl {
     for (int steps : grouped_horizons) {
       // Allow three steps beyond the rest-to-rest estimate before completing
       // the remaining motion with the same exact unconstrained feedback.
-      const Vector travel = travel_estimate(steps - grouped_prefix_margin);
+      const Vector travel = travel_estimate(steps - grouped_prefix_margin, braking_time);
       auto split = std::stable_partition(waiting.begin(), waiting.end(), [&](Eigen::Index axis) {
         return goal[axis] >= limits.lower[axis] && goal[axis] <= limits.upper[axis] &&
                distance[axis] <= travel[axis] && std::isfinite(goal[axis] * continuation_weights[steps]);

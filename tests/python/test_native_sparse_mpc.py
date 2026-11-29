@@ -370,21 +370,25 @@ def test_native_sparse_cli_runs_outside_the_repository(native_sparse, tmp_path):
 
 
 @pytest.mark.parametrize("backend", ["sparse", "native-sparse"])
-def test_wide_sparse_prefix_groups_match_independent_full_horizons(request, backend):
+@pytest.mark.parametrize("far_initial_velocity", [0., -.35])
+def test_wide_sparse_prefix_groups_match_independent_full_horizons(request, backend, far_initial_velocity):
     joints, horizon, dt = 32, 160, .02
     limits = JointLimits([-1.] * joints, [1.] * joints, [.8] * joints, [2.] * joints)
     cls = SparseJointMPC if backend == "sparse" else request.getfixturevalue("native_sparse")
     planner = cls(limits, horizon, dt)
-    state = RobotState(np.zeros(joints), np.zeros(joints))
     half = joints // 2
+    initial_velocities = [0., far_initial_velocity]
+    state = RobotState(np.zeros(joints), np.repeat(initial_velocities, half))
     goals = [.10, .66]
     goal = np.repeat(goals, half)
     actual = planner.solve(state, goal)
     assert actual.plan is not None and actual.solver.detail == "grouped unconstrained suffix"
+    if backend == "sparse":
+        assert set(planner._grouped_prefixes) == {32, 80 if far_initial_velocity else 72}
     scalar = JointLimits([-1.], [1.], [.8], [2.])
     for index, target in enumerate(goals):
         full = _full_sparse_planner(scalar, horizon, dt)
-        reference = full.solve(RobotState([0.], [0.]), [target])
+        reference = full.solve(RobotState([0.], [initial_velocities[index]]), [target])
         assert reference.plan is not None
         columns = slice(index * half, (index + 1) * half)
         velocities = np.broadcast_to(reference.plan.velocities, (horizon, half))

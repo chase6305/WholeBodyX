@@ -395,12 +395,24 @@ class SparseJointMPC(_JointMPC):
         assignments = {}
         pending = active
         with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            distance = np.abs(goal - state.q)
+            displacement = goal - state.q
+            distance = np.abs(displacement)
+            braking_time = None
+            if single_prefix_steps and limits.acceleration is not None:
+                opposing = np.where(displacement == 0., np.abs(state.v),
+                                    np.maximum(0., -np.sign(displacement) * state.v))
+                braking_time = opposing / limits.acceleration
+                distance += .5 * opposing * braking_time
+                if not np.isfinite(braking_time).all() or not np.isfinite(distance).all():
+                    return False, 0
             if not single_prefix_steps and (distance[active] <= self._prefixes[-1].travel[active]).all():
                 return False, 0
             # Each prefix keeps three steps beyond the estimated travel time.
             for steps in _GROUPED_PREFIX_HORIZONS:
-                travel = _travel_distance(limits, (steps - _GROUPED_PREFIX_MARGIN) * dt)
+                duration = (steps - _GROUPED_PREFIX_MARGIN) * dt
+                if braking_time is not None:
+                    duration = np.maximum(0., duration - braking_time)
+                travel = _travel_distance(limits, duration)
                 fits = (
                     (distance[pending] <= travel[pending])
                     & (goal[pending] >= limits.lower[pending])
