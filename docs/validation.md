@@ -70,6 +70,13 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=build/native \
   --output /tmp/wbx-async.json
 ```
 
+`soak_wbc.py` 每步用同一测量对照 Python 与原生命令，默认积分 Python 命令。
+加 `--integrate native` 后，原生命令决定下一步的位置和速度。加 `--paced` 时，每轮依次
+计算所有关节数组，目标间隔为 10 ms。若一轮超时，从当前时刻重排下一轮并记录
+`pacing_resets`。该计数反映整个测试驱动的节奏，包含输入生成和独立验收。
+每组的 `box_solves` 只统计正常任务中直接求解成功的步数，`max_box_projected_gradient`
+用原始任务、正则项和测量速度平滑项复核这些解。
+
 `soak_mpc.py` 和 `soak_scaled_qp.py` 补充规划与缩放更新检查；`check_async_soak.py`
 流式复核异步事件、回复采用和故障恢复。报告须说明实际墙钟时长、模拟时间、拒绝/重试、
 源码是否保持不变、父子进程 RSS 采样与子进程回收。并行测试的时长不能相加。
