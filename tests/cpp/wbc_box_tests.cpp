@@ -212,6 +212,36 @@ void check_restart() {
         "restart missed the prescribed solution");
 }
 
+void check_nearly_active_joints() {
+  // A rank-two task with proportional triples. Free velocities sit only
+  // 1e-10 inside the box. Rounding a whole group to the nearest bound can
+  // spoil stationarity elsewhere, even after solving the correct free set.
+  constexpr int n = 15;
+  constexpr double weight = 1e-6;
+  const JointLimits limits{Vector::Constant(n, -2.), Vector::Constant(n, 2.), Vector::Ones(n), {}};
+  const RobotState state{Vector::Zero(n), Vector::Zero(n), 0.};
+  Matrix j(n / 2, n);
+  Vector expected(n), gradient(n);
+  for (int i = 0; i < n; ++i) {
+    for (int r = 0; r < j.rows(); ++r)
+      j(r, i) = ((r + 1) * (i / 3 + 1) - 26.) / 53. * (1. + .25 * (i % 3));
+    expected[i] = (i % 2 ? 1. : -1.) * (1. - 1e-10);
+    if (i % 5 == 0) expected[i] = 1.;
+    if (i % 7 == 4) expected[i] = -1.;
+    gradient[i] = std::abs(expected[i]) == 1. ? -.001 * expected[i] : 0.;
+  }
+  const Vector target =
+      expected + (j.transpose() * (j * expected) + weight * expected - gradient) / weight;
+  const std::vector<LinearTask> tasks{{j, Vector::Zero(j.rows()), Vector::Ones(j.rows())},
+                                      {Matrix::Identity(n, n), target, Vector::Constant(n, weight)}};
+  KinematicWBC wbc(limits, weight);
+  const auto result = wbc.step(state, tasks, .1);
+  check_optimum(wbc.formulate(state, tasks, .1), result, 1e-10);
+  check(result.solver.iterations <= 16 &&
+            (result.solver.x - expected).cwiseAbs().maxCoeff() < 1e-8,
+        "near-bound solution lost accuracy");
+}
+
 void check_bounded_search() {
   // With the first velocity pinned at 1, the second stationarity equation
   // contains two terms near 2^28 and a linear term of -0.1. Rounding alone
@@ -240,6 +270,7 @@ int main() {
     check_repeated_corner();
     check_correlated_columns();
     check_restart();
+    check_nearly_active_joints();
     check_bounded_search();
     const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
     const RobotState origin{Vector::Zero(2), Vector::Zero(2), 0.};

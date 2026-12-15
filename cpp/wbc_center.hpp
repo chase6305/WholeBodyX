@@ -9,10 +9,11 @@
 namespace wholebodyx::detail {
 
 // Use a bounded primal-dual predictor-corrector search to estimate the
-// working set when coordinate updates stall. The caller solves the proposed
-// face and checks every KKT condition in the original units. No interior
-// iterate is used as a command.
-inline bool estimate_wbc_face(const QuadraticProgram& p, const Matrix& h, Vector& x) {
+// working set when coordinate updates stall. Keep the interior point as a
+// starting guess for projected sweeps if the face is ambiguous. Neither
+// estimate can be used as a command without the original box and KKT checks.
+inline bool estimate_wbc_face(const QuadraticProgram& p, const Matrix& h, Vector& x,
+                              Vector& interior) {
   const auto n = x.size();
   const Vector radius = .5 * p.upper - .5 * p.lower;
   x = .5 * p.upper + .5 * p.lower;
@@ -79,7 +80,7 @@ inline bool estimate_wbc_face(const QuadraticProgram& p, const Matrix& h, Vector
     const Vector target = Vector::Constant(n, mu * ratio * ratio * ratio);
     if (!direction(target - dy.cwiseProduct(dl), target + dy.cwiseProduct(du))) return false;
 
-    constexpr double fraction = .995;  // Stay strictly inside the box.
+    constexpr double fraction = .99;  // Stay strictly inside the box.
     const double a = std::min(step(left, dy, fraction), step(right, -dy, fraction));
     const double b = std::min(step(lower, dl, fraction), step(upper, du, fraction));
     y += a * dy;
@@ -92,6 +93,8 @@ inline bool estimate_wbc_face(const QuadraticProgram& p, const Matrix& h, Vector
       return false;
   }
 
+  interior = x + radius.cwiseProduct(y);
+  if (!interior.allFinite()) return false;
   // A large multiplier relative to the remaining slack suggests a bound.
   // Ignore reactions at roundoff even if the slack is extremely small.
   // The exact value of a free coordinate will come from the face solve.

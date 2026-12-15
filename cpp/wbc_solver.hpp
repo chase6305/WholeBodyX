@@ -279,7 +279,7 @@ class WBCSolver {
     if (pivots.minCoeff() <= cutoff * pivots.maxCoeff()) return std::nullopt;
     Vector x = factor.solve(-p.gradient);
     Indices pairs, free_joints;
-    Vector start;
+    Vector start, interior;
     constexpr int max_updates = 16;
     for (int updates = 0; updates <= max_updates; ++updates) {
       // Leave more face corrections for nearly dependent columns.
@@ -294,7 +294,16 @@ class WBCSolver {
         if (stationary(p, h, projected))
           return QPResult{"solved", std::move(projected), updates, 0., "WBC box optimum"};
       }
-      if (updates == max_updates || (updates == 0 && feasible)) break;
+      if (updates == max_updates) {
+        // With several nearly active joints, even a tiny projection can
+        // spoil stationarity on other rows. Start from the interior guess
+        // and correct one coordinate at a time without another face solve.
+        interior = interior.cwiseMax(p.lower).cwiseMin(p.upper);
+        if (predict_bounds(p, h, {}, 4, interior) && stationary(p, h, interior))
+          return QPResult{"solved", std::move(interior), updates, 0., "WBC box optimum"};
+        break;
+      }
+      if (updates == 0 && feasible) break;
 
       if (updates < restart) {
         // Large, cancelling unconstrained velocities are a poor starting
@@ -314,7 +323,7 @@ class WBCSolver {
           return std::nullopt;
         if (feasible || start.size() != 0) start = x;
       } else if (updates == restart) {
-        if (!estimate_wbc_face(p, h, x)) return std::nullopt;
+        if (!estimate_wbc_face(p, h, x, interior)) return std::nullopt;
       } else if (!correct_bounds(p, h, x)) {
         return std::nullopt;
       }
