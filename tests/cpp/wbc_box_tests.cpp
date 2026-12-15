@@ -76,15 +76,42 @@ void check_diagonal() {
         "nearly diagonal posture task lost its coupling");
 }
 
-void check_bounded_search() {
+void check_repeated_corner() {
   const JointLimits limits{Vector::Constant(4, -2.), Vector::Constant(4, 2.), Vector::Ones(4), {}};
   const RobotState state{Vector::Zero(4), Vector::Zero(4), 0.};
   KinematicWBC wbc(limits, .01);
-  // A difficult set of correlated columns exhausts the bounded search.
-  // The original dense problem must still be solved without partial guesses.
-  const LinearTask task{(Matrix(3, 4) << 0., -2., 0., 1., 1., 2., -2., 3.,
-                          -1., -3., 1., -3.).finished(),
-                        (Vector(3) << -1., -6., 2.).finished(), Vector::Ones(3)};
+  // Clamping all three overshoots repeatedly visits (-1, 1, 1, 1).
+  // Only joints 0 and 2 belong on the boundary. Test both directions.
+  const Matrix j = (Matrix(3, 4) << 0., -2., 0., 1., 1., 2., -2., 3.,
+                    -1., -3., 1., -3.).finished();
+  const Vector target = (Vector(3) << -1., -6., 2.).finished();
+  for (double sign : {1., -1.}) {
+    const LinearTask task{j, sign * target, Vector::Ones(3)};
+    const auto p = wbc.formulate(state, {task}, .1);
+    const auto actual = wbc.step(state, {task}, .1);
+    check_optimum(p, actual);
+    const auto& x = actual.solver.x;
+    check(x[0] == -sign && x[2] == sign && std::abs(x[1]) < 1. && std::abs(x[3]) < 1.,
+          "incorrect active bounds after leaving a corner");
+  }
+}
+
+void check_bounded_search() {
+  // Nearly parallel pairs need more than 16 updates. Compare with a cold
+  // solve of the original problem, including all the fixed coordinates.
+  constexpr int n = 20;
+  const JointLimits limits{Vector::Constant(n, -2.), Vector::Constant(n, 2.), Vector::Ones(n), {}};
+  const RobotState state{Vector::Zero(n), Vector::Zero(n), 0.};
+  KinematicWBC wbc(limits, 1e-6);
+  LinearTask task{Matrix(n - 1, n), Vector(n - 1), Vector::Ones(n - 1)};
+  for (int i = 0; i < n - 1; ++i) {
+    const auto value = [i](int k) { return (i + 1) * k % 37 - 18.; };
+    for (int j = 0; j < n; j += 2) {
+      task.jacobian(i, j) = value(j + 1);
+      task.jacobian(i, j + 1) = value(j + 1) + .01 * value(j + 2);
+    }
+    task.target_velocity[i] = 2. * value(10);
+  }
   const auto p = wbc.formulate(state, {task}, .1);
   const auto expected = OSQPSolver().solve(p);
   const auto actual = wbc.step(state, {task}, .1);
@@ -99,6 +126,7 @@ int main() {
   try {
     check_all_faces();
     check_diagonal();
+    check_repeated_corner();
     check_bounded_search();
     const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
     const RobotState origin{Vector::Zero(2), Vector::Zero(2), 0.};

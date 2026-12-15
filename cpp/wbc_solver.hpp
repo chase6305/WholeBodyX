@@ -54,6 +54,47 @@ class WBCSolver final : public QPSolver {
     return true;
   }
 
+  // After releasing a wrong bound, another independent clamp of every
+  // overshoot can send us straight back to that same corner. Moving along
+  // the reduced minimizer direction to the first bound gives a feasible
+  // descent step. Take a longer projected step only if it improves on it.
+  static bool refine_step(const QuadraticProgram& p, const Matrix& h, const Vector& start,
+                          Vector& x) {
+    const Vector direction = x - start;
+    if (!direction.allFinite()) return false;
+    double fraction = 1., bound = 0.;
+    Eigen::Index hit = -1;
+    int violations = 0;
+    for (Eigen::Index i = 0; i < x.size(); ++i) {
+      if (x[i] >= p.lower[i] && x[i] <= p.upper[i]) continue;
+      ++violations;
+      const double limit = x[i] < p.lower[i] ? p.lower[i] : p.upper[i];
+      const double step = (limit - start[i]) / direction[i];
+      if (hit < 0 || step < fraction) {
+        hit = i;
+        bound = limit;
+        fraction = step;
+      }
+    }
+    if (hit < 0 || !std::isfinite(fraction)) return false;
+    x = (start + fraction * direction).cwiseMax(p.lower).cwiseMin(p.upper);
+    x[hit] = bound;  // Pin the blocking joint exactly, even after rounding.
+    if (violations == 1) return true;
+
+    // Backtrack only when several joints could be fixed together. Compare
+    // the costs by their difference to avoid subtracting two large values.
+    for (double step = 1.; step > fraction && step >= 1. / 128.; step *= .5) {
+      Vector trial = (start + step * direction).cwiseMax(p.lower).cwiseMin(p.upper);
+      trial[hit] = bound;
+      const double change = (trial - x).dot(.5 * (h * (trial + x)) + p.gradient);
+      if (std::isfinite(change) && change < 0.) {
+        x.swap(trial);
+        break;
+      }
+    }
+    return true;
+  }
+
   static std::optional<QPResult> solve_box(const QuadraticProgram& p) {
     if (!finite_box(p)) return std::nullopt;
     const auto n = p.gradient.size();
@@ -79,6 +120,7 @@ class WBCSolver final : public QPSolver {
     if (pivots.minCoeff() <= cutoff * pivots.maxCoeff()) return std::nullopt;
     Vector x = factor.solve(-p.gradient);
     std::vector<Eigen::Index> free_joints;
+    Vector start;
     constexpr int max_updates = 16;
     for (int updates = 0; updates <= max_updates; ++updates) {
       if (!x.allFinite()) return std::nullopt;
@@ -90,9 +132,14 @@ class WBCSolver final : public QPSolver {
 
       // Bounded coordinate minimizations predict the active bounds. Spend
       // more sweeps on difficult sets to avoid repeating a bad guess.
-      // After an infeasible reduced solve keep the old bounds and add all
-      // new violations first. A feasible solve can release incorrect bounds.
-      x = x.cwiseMax(p.lower).cwiseMin(p.upper);
+      // Add all violations initially. After the first feasible but
+      // nonstationary solve, keep the last feasible point for backtracking.
+      if (!feasible) {
+        if (start.size() == 0)
+          x = x.cwiseMax(p.lower).cwiseMin(p.upper);
+        else if (!refine_step(p, h, start, x))
+          return std::nullopt;
+      }
       const int sweeps = (updates == 0 || feasible) ? updates + 2 : 0;
       for (int pass = 0; pass < sweeps; ++pass) {
         for (Eigen::Index i = 0; i < n; ++i) {
@@ -109,6 +156,7 @@ class WBCSolver final : public QPSolver {
 
       // Reoptimize all free joints together: H_FF x_F = -g_F - H_FA x_A.
       // Only the full box and KKT checks above can accept the result.
+      if (feasible || start.size()) start = x;
       x(free_joints).setZero();
       const Vector gradient = h * x + p.gradient;
       factor.compute(h(free_joints, free_joints));
