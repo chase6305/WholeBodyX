@@ -19,11 +19,33 @@ from wholebodyx import JointLimits, LinearTask, RobotState
 from wholebodyx.native import NativeWBC, _extension
 
 
+def _correlated_tasks(rng, lower, upper, regularization, amplitude):
+    """Give signed, nearly parallel columns a known box-constrained optimum."""
+    n = len(lower)
+    rows = max(1, n // 2)
+    jacobian = rng.normal(size=(rows, n)) / np.sqrt(rows)
+    first, second = rng.permutation(n)[:2 * (n // 2)].reshape(2, -1)
+    gain = rng.choice([-1., 1.], len(first)) * rng.uniform(.5, 1.5, len(first))
+    jacobian[:, second] = jacobian[:, first] * gain + .001 * jacobian[:, second]
+    target = amplitude * rng.normal(size=rows)
+    weight = rng.uniform(.5, 1.5, rows)
+
+    # Prescribe zero gradient in the interior and the appropriate sign at
+    # either bound, then solve for the target of a weak posture task.
+    face = rng.choice([-1, 0, 0, 1], n)
+    expected = np.where(face < 0, lower, np.where(face > 0, upper, rng.uniform(lower, upper)))
+    gradient = -face * 10. ** rng.uniform(-6., 0., n)
+    posture_weight = .001 * rng.uniform(.5, 1.5, n)
+    residual = jacobian.T @ (weight * (jacobian @ expected - target))
+    posture = expected + (residual + regularization * expected - gradient) / posture_weight
+    return [LinearTask(jacobian, target, weight), LinearTask(np.eye(n), posture, posture_weight)], expected
+
+
 def benchmark(joints, iterations, *, acceleration=None, near_limits=False, target_amplitude=0.1,
               workload="coupled", regularization=None):
     results, traces = [], {}
     if regularization is None:
-        regularization = 0.01 if workload == "random" else 0.1
+        regularization = {"random": 0.01, "correlated": 1e-4}.get(workload, 0.1)
     for n in joints:
         rng = np.random.default_rng(n)
         if workload == "coupled":
@@ -32,40 +54,47 @@ def benchmark(joints, iterations, *, acceleration=None, near_limits=False, targe
                              None if acceleration is None else [acceleration] * n)
         controller = NativeWBC(limits, regularization=regularization)
         samples, cpu_samples, velocities, iteration_counts = [], [], [], []
-        maximum_violation = maximum_stationarity = 0.0
+        maximum_violation = maximum_stationarity = maximum_error = 0.0
         box_solves = near_bound = max_box_updates = 0
         for k in range(iterations + 5):
             state = RobotState(np.full(n, 9.9995 if near_limits else 0.), np.zeros(n), k * 0.01)
+            lower, upper = limits.velocity_bounds(state, 0.01)
+            expected = None
             if workload == "posture":
-                task = LinearTask(np.eye(n), target_amplitude * np.sin(0.05 * k + np.arange(n)),
-                                  np.linspace(0.25, 1.5, n))
+                tasks = [LinearTask(np.eye(n), target_amplitude * np.sin(0.05 * k + np.arange(n)),
+                                    np.linspace(0.25, 1.5, n))]
             elif workload == "random":
                 rows = max(1, n - 1)
-                task = LinearTask(rng.normal(size=(rows, n)), target_amplitude * rng.normal(size=rows))
+                tasks = [LinearTask(rng.normal(size=(rows, n)), target_amplitude * rng.normal(size=rows))]
             elif workload == "coupled":
-                task = LinearTask(
+                tasks = [LinearTask(
                     jacobian + 0.01 * np.sin(k) * np.eye(2 * n, n),
                     np.full(2 * n, target_amplitude * np.cos(k)),
-                )
+                )]
+            elif workload == "correlated":
+                tasks, expected = _correlated_tasks(rng, lower, upper, regularization, target_amplitude)
             else:
                 raise ValueError(f"unknown workload: {workload}")
             cpu_started = thread_time()
             started = perf_counter()
-            result = controller.step(state, [task], 0.01)
+            result = controller.step(state, tasks, 0.01)
             elapsed = (perf_counter() - started) * 1e6
             cpu_us = (thread_time() - cpu_started) * 1e6
             if not result.solver.success or result.command is None:
                 raise RuntimeError(result.solver)
-            lower, upper = limits.velocity_bounds(state, 0.01)
             velocity = result.command.velocity
+            if expected is not None:
+                maximum_error = max(maximum_error, float(np.max(np.abs(velocity - expected))))
             violation = max(float(np.max(lower - velocity)), float(np.max(velocity - upper)), 0.0)
             if violation > 1e-6:
                 raise RuntimeError(f"invalid physical command: {violation}")
             maximum_violation = max(maximum_violation, violation)
-            # Reconstruct the gradient from the task, independent of native
+            # Reconstruct the gradient from the tasks, independent of native
             # assembly. A box optimum is a fixed point of projected descent.
-            residual = task.jacobian @ velocity - task.target_velocity
-            gradient = task.jacobian.T @ (task.weight * residual) + regularization * velocity
+            gradient = regularization * velocity
+            for task in tasks:
+                residual = task.jacobian @ velocity - task.target_velocity
+                gradient += task.jacobian.T @ (task.weight * residual)
             projected = np.clip(velocity - gradient, lower, upper)
             stationarity = float(np.max(np.abs(velocity - projected)))
             if not np.isfinite(gradient).all() or not np.isfinite(stationarity):
@@ -98,6 +127,8 @@ def benchmark(joints, iterations, *, acceleration=None, near_limits=False, targe
                 max_projected_gradient=maximum_stationarity,
             )
         )
+        if workload == "correlated":
+            results[-1]["max_velocity_error"] = maximum_error
         traces[str(n)] = np.asarray(velocities)
     extension = Path(_extension().__file__)
     return dict(
@@ -128,10 +159,10 @@ if __name__ == "__main__":
     parser.add_argument("--near-limits", action="store_true", help="exercise the exact braking envelope")
     parser.add_argument("--target-amplitude", type=float, default=0.1,
                         help="increase to force active bounds on coupled tasks")
-    parser.add_argument("--workload", choices=("coupled", "posture", "random"), default="coupled",
-                        help="changing dense, weighted identity, or random low-rank tasks")
+    parser.add_argument("--workload", choices=("coupled", "posture", "random", "correlated"),
+                        default="coupled", help="correlated uses signed column pairs and a known optimum")
     parser.add_argument("--regularization", type=float,
-                        help="override the velocity penalty (random 0.01, other tasks 0.1)")
+                        help="velocity penalty (random 0.01, correlated 1e-4, other tasks 0.1)")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--trace", type=Path)
     args = parser.parse_args()
@@ -141,9 +172,11 @@ if __name__ == "__main__":
         parser.error("acceleration must be finite and positive")
     if not np.isfinite(args.target_amplitude) or args.target_amplitude <= 0:
         parser.error("target amplitude must be finite and positive")
+    if args.regularization is not None and (not np.isfinite(args.regularization) or args.regularization <= 0):
+        parser.error("regularization must be finite and positive")
     report, traces = benchmark(args.joints, args.iterations, acceleration=args.acceleration,
                                near_limits=args.near_limits, target_amplitude=args.target_amplitude,
-                               workload=args.workload)
+                               workload=args.workload, regularization=args.regularization)
     rendered = json.dumps(report, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

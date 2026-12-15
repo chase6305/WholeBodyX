@@ -1,7 +1,10 @@
 """Exercise native WBC measurements without depending on host timing."""
 
-from types import SimpleNamespace
+import json
+import runpy
+import sys
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -58,3 +61,29 @@ def test_benchmark_random_regularization_and_direct_step_counts():
     assert sample["max_projected_gradient"] < 1e-9
     assert sample["p95_us"] <= sample["p99_us"] <= sample["max_us"]
     assert sample["p999_us"] is None
+
+
+def test_benchmark_cli_checks_known_optimum_and_uses_regularization(tmp_path, monkeypatch):
+    pytest.importorskip("wholebodyx_native")
+    import benchmark_native_validation as measurement
+
+    output = tmp_path / "correlated.json"
+    trace = tmp_path / "velocities.npz"
+    monkeypatch.setattr(sys, "argv", [
+        measurement.__file__, "--workload", "correlated", "--joints", "1", "6", "19", "30", "60",
+        "--iterations", "20", "--regularization", "1e-6", "--near-limits", "--acceleration", "4",
+        "--output", str(output), "--trace", str(trace),
+    ])
+    runpy.run_path(measurement.__file__, run_name="__main__")
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["regularization"] == 1e-6
+    assert report["workload"] == "correlated"
+    with np.load(trace) as velocities:
+        for result in report["results"]:
+            n = result["joints"]
+            assert velocities[str(n)].shape == (20, n)
+            assert result["box_solves"] == 20
+            assert result["samples_near_bound"] > 0
+            assert result["max_physical_violation"] <= 1e-12
+            assert result["max_projected_gradient"] < 1e-9
+            assert result["max_velocity_error"] < 1e-9
