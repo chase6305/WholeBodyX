@@ -12,7 +12,7 @@ WholeBodyX 负责统一契约、任务构造、算法适配和控制链路。自
 | 功能 | 当前状态 | 实现位置或下一步 |
 | --- | --- | --- |
 | 状态、关节限位、线性任务、求解结果 | C++ / Python 已实现 | `control.hpp` / `types.py` / `qp.py` |
-| WBC 问题构造及 OSQP 求解 | C++ / Python 已实现 | `control.cpp` / `wbc.py` |
+| 速度级 WBC 问题构造与求解 | C++ / Python 已实现 | `control.cpp`、`wbc_solver.hpp` / `wbc.py` |
 | 关节空间 MPC、参考采样与 warm start | C++ / Python 已实现 | `control.cpp` / `mpc.py` |
 | 未消元稀疏关节 MPC | C++ / Python 可选实现 | `sparse_mpc.cpp` / `sparse_mpc.py`；线性规模矩阵存储 |
 | 末端位置、末端姿态、关节姿态任务 | Python 已实现，结果可交给任一 WBC | `tasks.py` |
@@ -156,6 +156,20 @@ $$
 实现形成 `H = sum(J.T W J) + (lambda+eta) I`、
 `g = -sum(J.T W b) - eta*v_measured`，使用统一 QP
 `min 0.5*x.T H x + g.T x, lower <= A*x <= upper`。
+
+原生 `KinematicWBC` 的约束矩阵为单位阵。默认求解器对严格对角的正定 H 逐关节计算
+`-g_i / H_ii` 并限制到可行区间。关节间存在耦合时，按 OSQP 使用的上三角构造对称 H，
+用一次 Cholesky 分解检查正定性并求无约束解。若越界，逐坐标最小化来估计哪些关节
+应固定在边界上。对固定关节 B 和自由关节 F，重新求解 `H_FF v_F = -g_F - H_FB v_B`。
+若自由关节仍越界，先保留已有边界并加入新约束。得到可行点后，可释放选错的边界。
+
+耦合解必须满足精确速度区间，并通过全维 KKT 检查。梯度在区间内部应为零，在下界应非负，
+在上界应非正，两端相等时符号不限。舍入容差按各行尺度计算，上限为 `1e-10`。
+分解失败、主元过小或最多 16 次活动集更新后仍未通过检查时，原始稠密问题交由 OSQP
+处理。显式传入的求解器始终接收完整问题。`formulate()` 保持原有稠密接口。
+
+原生快速求解成功时，`QPResult.detail` 为 `WBC box optimum`，`iterations` 表示活动集
+更新次数，对角解和可行无约束解均为零。回退时这两个字段沿用 OSQP 自身的返回值。
 
 Python WBC 将首次或变化后的 H/A 复制到 bytes 支撑的不可写缓冲区，完成实际动态向量、
 有限性、对称性和半正定检查后，供求解器复用这次验证。只有新算出的 Hessian 数值完全相等
