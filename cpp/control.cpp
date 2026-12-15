@@ -165,7 +165,8 @@ ControlResult KinematicWBC::step(const RobotState& state, const std::vector<Line
     return {{"error", {}, result.iterations, INFINITY, "inconsistent WBC velocity bounds"},
             std::nullopt};
   // Normalize tiny residuals so active braking bounds remain exact on the next cycle.
-  const Vector velocity = result.x.cwiseMax(problem.lower).cwiseMin(problem.upper);
+  // Keep the projection lazy so a feasible result needs no temporary vector.
+  const auto velocity = result.x.cwiseMax(problem.lower).cwiseMin(problem.upper);
   const double correction = (velocity - result.x).cwiseAbs().maxCoeff();
   if (correction > 1e-6)
     return {{"error", {}, result.iterations, correction, "WBC solution exceeds velocity bounds"},

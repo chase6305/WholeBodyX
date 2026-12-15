@@ -11,7 +11,7 @@ void check(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
-void check_optimum(const QuadraticProgram& p, const ControlResult& result) {
+void check_optimum(const QuadraticProgram& p, const ControlResult& result, double tol = 1e-12) {
   check(result.command && result.solver.success(), "missing WBC command");
   check(result.solver.detail == "WBC box optimum", "unexpected fallback");
   const auto& x = result.solver.x;
@@ -21,8 +21,8 @@ void check_optimum(const QuadraticProgram& p, const ControlResult& result) {
   // Independently evaluate stationarity and both one-sided derivatives.
   const Vector gradient = p.hessian * x + p.gradient;
   for (Eigen::Index i = 0; i < x.size(); ++i) {
-    if (x[i] < p.upper[i]) check(gradient[i] >= -1e-12, "can improve by increasing velocity");
-    if (x[i] > p.lower[i]) check(gradient[i] <= 1e-12, "can improve by decreasing velocity");
+    if (x[i] < p.upper[i]) check(gradient[i] >= -tol, "can improve by increasing velocity");
+    if (x[i] > p.lower[i]) check(gradient[i] <= tol, "can improve by decreasing velocity");
   }
 }
 
@@ -140,9 +140,8 @@ void check_repeated_corner() {
   }
 }
 
-void check_bounded_search() {
-  // Nearly parallel pairs need more than 16 updates. Compare with a cold
-  // solve of the original problem, including all the fixed coordinates.
+void check_correlated_columns() {
+  // Scalar coordinate sweeps exhausted the update budget on these pairs.
   constexpr int n = 20;
   const JointLimits limits{Vector::Constant(n, -2.), Vector::Constant(n, 2.), Vector::Ones(n), {}};
   const RobotState state{Vector::Zero(n), Vector::Zero(n), 0.};
@@ -156,6 +155,73 @@ void check_bounded_search() {
     }
     task.target_velocity[i] = 2. * value(10);
   }
+  const auto result = wbc.step(state, {task}, .1);
+  check_optimum(wbc.formulate(state, {task}, .1), result, 1e-10);
+
+  // Separate the partners in joint order and negate every other column.
+  // Neither operation should change the physical solution.
+  auto permuted = task;
+  Vector expected(n);
+  for (int i = 0; i < n / 2; ++i) {
+    permuted.jacobian.col(i) = task.jacobian.col(2 * i);
+    permuted.jacobian.col(n - 1 - i) = -task.jacobian.col(2 * i + 1);
+    expected[i] = result.solver.x[2 * i];
+    expected[n - 1 - i] = -result.solver.x[2 * i + 1];
+  }
+  const auto reversed = wbc.step(state, {permuted}, .1);
+  check_optimum(wbc.formulate(state, {permuted}, .1), reversed, 1e-10);
+  check((reversed.solver.x - expected).cwiseAbs().maxCoeff() < 1e-8,
+        "velocity changed under signed permutation");
+}
+
+void check_restart() {
+  // Prescribe the optimum on a low-rank task whose dependent directions
+  // involve more than two joints. The small posture term makes it unique.
+  constexpr int n = 18;
+  constexpr double dt = .125, reg = 1e-6, weight = 1e-4;
+  JointLimits limits{Vector::Constant(n, -2.), Vector::Constant(n, 2.), Vector::Ones(n),
+                     Vector::Constant(n, 8.)};
+  RobotState state{Vector::Zero(n), Vector::Zero(n), 0.};
+  // At the last joint the position and slew constraints meet at zero.
+  limits.acceleration[n - 1] = 1.;
+  state.q[n - 1] = 2.;
+  state.v[n - 1] = dt;
+  Matrix j(n / 2, n);
+  Vector expected(n), gradient(n);
+  for (int i = 0; i < n; ++i) {
+    for (int r = 0; r < j.rows(); ++r) j(r, i) = ((i + 1) * (r + 1) % 47 - 23.) / 47.;
+    expected[i] = ((i + 1) * 7 % 11 - 5.) / 8.;
+    if (i % 3 == 0) expected[i] = 1.;
+    if (i % 4 == 1) expected[i] = -1.;
+    gradient[i] = std::abs(expected[i]) == 1. ? -.001 * expected[i] : 0.;
+  }
+  expected[n - 1] = 0.;
+  gradient[n - 1] = -1.;
+  const Vector target =
+      expected + (j.transpose() * (j * expected) + reg * expected - gradient) / weight;
+  const std::vector<LinearTask> tasks{{j, Vector::Zero(j.rows()), Vector::Ones(j.rows())},
+                                      {Matrix::Identity(n, n), target, Vector::Constant(n, weight)}};
+  KinematicWBC wbc(limits, reg);
+  const auto p = wbc.formulate(state, tasks, dt);
+  check(p.lower[n - 1] == 0. && p.upper[n - 1] == 0., "expected a fixed coordinate");
+  const auto result = wbc.step(state, tasks, dt);
+  check_optimum(p, result);
+  check(result.solver.iterations > 12 && result.solver.iterations <= 16,
+        "expected a restart within the working-set budget");
+  check((result.solver.x - expected).cwiseAbs().maxCoeff() < 1e-9,
+        "restart missed the prescribed solution");
+}
+
+void check_bounded_search() {
+  // With the first velocity pinned at 1, the second stationarity equation
+  // contains two terms near 2^28 and a linear term of -0.1. Rounding alone
+  // exceeds the absolute KKT tolerance. Hand off the entire original box.
+  constexpr double scale = 0x1p28;
+  const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
+  const RobotState state{Vector::Zero(2), Vector::Zero(2), 0.};
+  KinematicWBC wbc(limits, 1.);
+  const LinearTask task{(Matrix(3, 2) << 1., 1., 1., 0., 0., 1.).finished(),
+                        (Vector(3) << 0., 4., .1 / scale).finished(), Vector::Constant(3, scale)};
   const auto p = wbc.formulate(state, {task}, .1);
   const auto expected = OSQPSolver().solve(p);
   const auto actual = wbc.step(state, {task}, .1);
@@ -172,6 +238,8 @@ int main() {
     check_diagonal();
     check_dense_handoff();
     check_repeated_corner();
+    check_correlated_columns();
+    check_restart();
     check_bounded_search();
     const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
     const RobotState origin{Vector::Zero(2), Vector::Zero(2), 0.};

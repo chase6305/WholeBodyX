@@ -1,6 +1,7 @@
 #pragma once
 
 #include "wholebodyx/control.hpp"
+#include "wbc_center.hpp"
 #include <Eigen/Cholesky>
 #include <algorithm>
 #include <cmath>
@@ -46,24 +47,55 @@ class WBCSolver {
   }
 
  private:
+  using Indices = std::vector<Eigen::Index>;
   const bool use_box_;
   std::shared_ptr<QPSolver> generic_;
 
-  static bool stationary(const QuadraticProgram& p, const Matrix& h, const Vector& x) {
+  static double tolerance(const QuadraticProgram& p, const Matrix& h, Eigen::Index i,
+                          double norm, bool check_sign) {
+    const double scale = std::abs(p.gradient[i]) + h.col(i).cwiseAbs().sum() * norm;
+    if (!std::isfinite(scale)) return -1.;
+    // A tiny wrong sign on a weak bound can hide a larger velocity error.
+    // Spend the remaining search budget resolving those signs first.
+    const double factor = check_sign ? 4. : 64. * h.rows();
+    return std::min(1e-10, factor * std::numeric_limits<double>::epsilon() * scale);
+  }
+
+  static bool stationary(const QuadraticProgram& p, const Matrix& h, const Vector& x,
+                         bool check_sign = false) {
     const Vector residual = h * x + p.gradient;
     if (!residual.allFinite()) return false;
 
     // Check the KKT signs at the exact bounds. Elsewhere allow roundoff
     // relative to the scale of each row, including near-zero velocities.
     const double norm = x.cwiseAbs().maxCoeff();
-    const double roundoff = 64 * x.size() * std::numeric_limits<double>::epsilon();
     for (Eigen::Index i = 0; i < x.size(); ++i) {
       if ((x[i] == p.lower[i] && residual[i] >= 0.) ||
           (x[i] == p.upper[i] && residual[i] <= 0.))
         continue;
-      const double scale = std::abs(p.gradient[i]) + h.col(i).cwiseAbs().sum() * norm;
-      if (!std::isfinite(scale) || std::abs(residual[i]) > std::min(1e-10, roundoff * scale))
-        return false;
+      const bool active = x[i] == p.lower[i] || x[i] == p.upper[i];
+      if (std::abs(residual[i]) > tolerance(p, h, i, norm, active && check_sign)) return false;
+    }
+    return true;
+  }
+
+  // Add violated bounds and release those with a wrong multiplier sign.
+  // Moving to the midpoint just marks a joint free for the next face solve.
+  static bool correct_bounds(const QuadraticProgram& p, const Matrix& h, Vector& x) {
+    const Vector residual = h * x + p.gradient;
+    if (!residual.allFinite()) return false;
+    const double norm = x.cwiseMax(p.lower).cwiseMin(p.upper).cwiseAbs().maxCoeff();
+    for (Eigen::Index i = 0; i < x.size(); ++i) {
+      if (x[i] > p.lower[i] && x[i] < p.upper[i]) continue;
+      if (p.lower[i] == p.upper[i] || x[i] < p.lower[i] || x[i] > p.upper[i]) {
+        x[i] = std::clamp(x[i], p.lower[i], p.upper[i]);
+        continue;
+      }
+      const double tol = tolerance(p, h, i, norm, true);
+      if (tol < 0.) return false;
+      if ((x[i] == p.lower[i] && residual[i] < -tol) ||
+          (x[i] == p.upper[i] && residual[i] > tol))
+        x[i] = .5 * p.lower[i] + .5 * p.upper[i];
     }
     return true;
   }
@@ -127,6 +159,102 @@ class WBCSolver {
     return QPResult{"solved", std::move(x), 0, 0., "WBC box optimum"};
   }
 
+  // A small Cholesky pivot means earlier columns explain most of this
+  // column. Only then look for one strongly correlated predecessor. The
+  // same predecessor can participate in several pairs, in either sign.
+  static Indices find_pairs(const Matrix& h, const Eigen::LLT<Matrix>& factor) {
+    constexpr double correlation = .99;
+    const double cutoff = std::sqrt(1. - correlation * correlation);
+    Indices pairs;
+    for (Eigen::Index i = 1; i < h.rows(); ++i) {
+      const double scale = std::sqrt(h(i, i));
+      if (factor.matrixLLT()(i, i) > cutoff * scale) continue;
+      double best = correlation * scale;
+      Eigen::Index match = -1;
+      for (Eigen::Index j = 0; j < i; ++j) {
+        const double projection = std::abs(h(j, i)) / std::sqrt(h(j, j));
+        if (projection > best) {
+          best = projection;
+          match = j;
+        }
+      }
+      if (match < 0) continue;
+      if (pairs.empty()) pairs.resize(h.rows(), -1);
+      pairs[i] = match;
+      if (pairs[match] < 0) pairs[match] = i;  // Skip its separate scalar step.
+    }
+    return pairs;
+  }
+
+  static bool predict_bounds(const QuadraticProgram& p, const Matrix& h, const Indices& pairs,
+                             int sweeps, Vector& x) {
+    for (int pass = 0; pass < sweeps; ++pass) {
+      for (Eigen::Index i = 0; i < x.size(); ++i) {
+        const Eigen::Index j = pairs.empty() ? -1 : pairs[i];
+        if (j > i) continue;
+        double residual = h.col(i).dot(x) + p.gradient[i];
+        if (j >= 0) {
+          // Eliminate j in the two-coordinate quadratic. Clamp the predicted
+          // i, optimize j at that value, then correct i for any clipping of j.
+          const double cross = h(j, i), ratio = cross / h(j, j);
+          const double pivot = h(i, i) - ratio * cross;
+          if (!(pivot > 0.) || !std::isfinite(pivot)) return false;
+          const double other = h.col(j).dot(x) + p.gradient[j];
+          const double first = x[i] - (residual - ratio * other) / pivot;
+          if (!std::isfinite(first)) return false;
+          const double delta = std::clamp(first, p.lower[i], p.upper[i]) - x[i];
+          const double second = x[j] - (other + cross * delta) / h(j, j);
+          if (!std::isfinite(second)) return false;
+          const double bounded = std::clamp(second, p.lower[j], p.upper[j]);
+          residual += cross * (bounded - x[j]);
+          x[j] = bounded;
+        }
+        const double next = x[i] - residual / h(i, i);
+        if (!std::isfinite(next)) return false;
+        x[i] = std::clamp(next, p.lower[i], p.upper[i]);
+      }
+    }
+    return true;
+  }
+
+  // Reoptimize the free joints F with the active joints A fixed.
+  // Only the outer box and KKT checks can accept the result.
+  static bool solve_face(const QuadraticProgram& p, const Matrix& h, Vector& x,
+                         Indices& free_joints, Eigen::LLT<Matrix>& factor, bool refine) {
+    free_joints.clear();
+    free_joints.reserve(x.size());
+    for (Eigen::Index i = 0; i < x.size(); ++i)
+      if (x[i] > p.lower[i] && x[i] < p.upper[i]) free_joints.push_back(i);
+    if (free_joints.empty()) return true;
+
+    // Form only the required rows of H_FF x_F = -g_F - H_FA x_A.
+    x(free_joints).setZero();
+    Vector rhs(free_joints.size());
+    for (Eigen::Index f = 0; f < rhs.size(); ++f) {
+      const auto i = free_joints[f];
+      rhs[f] = -p.gradient[i] - h.col(i).dot(x);
+    }
+    factor.compute(h(free_joints, free_joints));
+    if (factor.info() != Eigen::Success) return false;
+    factor.solveInPlace(rhs);
+    x(free_joints) = rhs;
+    if (refine) {
+      // Near a weak bound, cancellation can put a free joint on the
+      // wrong side. Refine once using the same factor and accumulate
+      // the residual in extended precision where available.
+      for (Eigen::Index f = 0; f < rhs.size(); ++f) {
+        const auto i = free_joints[f];
+        long double residual = p.gradient[i];
+        for (Eigen::Index j = 0; j < x.size(); ++j)
+          residual += static_cast<long double>(h(j, i)) * x[j];
+        rhs[f] = static_cast<double>(-residual);
+      }
+      factor.solveInPlace(rhs);
+      x(free_joints) += rhs;
+    }
+    return true;
+  }
+
   static std::optional<QPResult> solve_box(const WBCProblem& problem) {
     const auto& p = problem.qp;
     const auto n = p.gradient.size();
@@ -150,51 +278,47 @@ class WBCSolver {
     const double cutoff = std::sqrt(n * std::numeric_limits<double>::epsilon());
     if (pivots.minCoeff() <= cutoff * pivots.maxCoeff()) return std::nullopt;
     Vector x = factor.solve(-p.gradient);
-    std::vector<Eigen::Index> free_joints;
+    Indices pairs, free_joints;
     Vector start;
     constexpr int max_updates = 16;
     for (int updates = 0; updates <= max_updates; ++updates) {
+      // Leave more face corrections for nearly dependent columns.
+      const int restart = pairs.empty() ? 12 : 10;
       if (!x.allFinite()) return std::nullopt;
       const bool feasible = (x.array() >= p.lower.array()).all() &&
                             (x.array() <= p.upper.array()).all();
-      if (feasible && stationary(p, h, x))
+      if (feasible && stationary(p, h, x, updates > 0 && updates <= restart))
         return QPResult{"solved", std::move(x), updates, 0., "WBC box optimum"};
+      if (updates > restart && !feasible) {
+        Vector projected = x.cwiseMax(p.lower).cwiseMin(p.upper);
+        if (stationary(p, h, projected))
+          return QPResult{"solved", std::move(projected), updates, 0., "WBC box optimum"};
+      }
       if (updates == max_updates || (updates == 0 && feasible)) break;
 
-      // Bounded coordinate minimizations predict the active bounds. Spend
-      // more sweeps on difficult sets to avoid repeating a bad guess.
-      // Add all violations initially. After the first feasible but
-      // nonstationary solve, keep the last feasible point for backtracking.
-      if (!feasible) {
-        if (start.size() == 0)
-          x = x.cwiseMax(p.lower).cwiseMin(p.upper);
-        else if (!refine_step(p, h, start, updates, x))
-          return std::nullopt;
-      }
-      const int sweeps = (updates == 0 || feasible) ? updates + 2 : 0;
-      for (int pass = 0; pass < sweeps; ++pass) {
-        for (Eigen::Index i = 0; i < n; ++i) {
-          const double next = x[i] - (h.col(i).dot(x) + p.gradient[i]) / h(i, i);
-          if (!std::isfinite(next)) return std::nullopt;
-          x[i] = std::clamp(next, p.lower[i], p.upper[i]);
+      if (updates < restart) {
+        // Large, cancelling unconstrained velocities are a poor starting
+        // point for nearly parallel columns. Start those sweeps near rest.
+        if (updates == 0) {
+          pairs = find_pairs(h, factor);
+          if (!pairs.empty()) x.setZero();
         }
+        if (!feasible) {
+          if (start.size() == 0)
+            x = x.cwiseMax(p.lower).cwiseMin(p.upper);
+          else if (!refine_step(p, h, start, updates, x))
+            return std::nullopt;
+        }
+        if ((updates == 0 || feasible) &&
+            !predict_bounds(p, h, pairs, updates + (pairs.empty() ? 2 : 8), x))
+          return std::nullopt;
+        if (feasible || start.size() != 0) start = x;
+      } else if (updates == restart) {
+        if (!estimate_wbc_face(p, h, x)) return std::nullopt;
+      } else if (!correct_bounds(p, h, x)) {
+        return std::nullopt;
       }
-      free_joints.clear();
-      free_joints.reserve(n);
-      for (Eigen::Index i = 0; i < n; ++i)
-        if (x[i] > p.lower[i] && x[i] < p.upper[i]) free_joints.push_back(i);
-      if (free_joints.empty()) continue;
-
-      // Reoptimize all free joints together: H_FF x_F = -g_F - H_FA x_A.
-      // Only the full box and KKT checks above can accept the result.
-      if (feasible || start.size() != 0) start = x;
-      x(free_joints).setZero();
-      const Vector gradient = h * x + p.gradient;
-      factor.compute(h(free_joints, free_joints));
-      if (factor.info() != Eigen::Success) return std::nullopt;
-      Vector rhs = -gradient(free_joints);
-      factor.solveInPlace(rhs);
-      x(free_joints) = rhs;
+      if (!solve_face(p, h, x, free_joints, factor, updates >= restart)) return std::nullopt;
     }
     return std::nullopt;
   }
