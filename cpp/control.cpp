@@ -114,37 +114,50 @@ KinematicWBC::KinematicWBC(JointLimits limits, double regularization, double smo
     : limits_(std::move(limits)),
       regularization_(regularization),
       smoothing_(smoothing),
-      solver_(solver ? std::move(solver) : std::make_shared<detail::WBCSolver>()) {
+      solver_(std::make_shared<detail::WBCSolver>(std::move(solver))) {
   limits_.validate();
   positive(regularization_, "invalid regularization");
   require(std::isfinite(smoothing_) && smoothing_ >= 0, "invalid smoothing");
 }
 void KinematicWBC::reset() { solver_->reset(); }
-QuadraticProgram KinematicWBC::formulate(const RobotState& state,
-                                         const std::vector<LinearTask>& tasks, double dt) const {
-  auto bounds = limits_.velocity_bounds(state, dt);
-  const auto joint_count = state.q.size();
-  Matrix hessian = (regularization_ + smoothing_) * Matrix::Identity(joint_count, joint_count);
-  Vector gradient = -smoothing_ * state.v;
+
+detail::WBCProblem::WBCProblem(const JointLimits& limits, double regularization, double smoothing,
+                               const RobotState& state, const std::vector<LinearTask>& tasks,
+                               double dt) {
+  auto bounds = limits.velocity_bounds(state, dt);
+  const auto n = state.q.size();
+  qp.lower = std::move(bounds.first);
+  qp.upper = std::move(bounds.second);
+  qp.gradient = -smoothing * state.v;
+  diagonal = Vector::Constant(n, regularization + smoothing);
   for (const auto& task : tasks) {
-    task.validate(joint_count);
-    // Posture tasks already have one row per joint in model order.
-    if (task.jacobian.rows() == joint_count && task.jacobian.isIdentity(0.)) {
-      hessian.diagonal() += task.weight;
-      gradient -= task.weight.cwiseProduct(task.target_velocity);
+    task.validate(n);
+    if (task.jacobian.rows() == n && task.jacobian.isIdentity(0.)) {
+      if (qp.hessian.size() == 0)
+        diagonal += task.weight;
+      else
+        qp.hessian.diagonal() += task.weight;
+      qp.gradient -= task.weight.cwiseProduct(task.target_velocity);
       continue;
     }
-    hessian.noalias() += task.jacobian.transpose() * task.weight.asDiagonal() * task.jacobian;
-    gradient.noalias() -=
+    expand_hessian();
+    qp.hessian.noalias() += task.jacobian.transpose() * task.weight.asDiagonal() * task.jacobian;
+    qp.gradient.noalias() -=
         task.jacobian.transpose() * task.weight.asDiagonal() * task.target_velocity;
   }
-  return {std::move(hessian), std::move(gradient), Matrix::Identity(joint_count, joint_count),
-          std::move(bounds.first), std::move(bounds.second)};
+}
+
+QuadraticProgram KinematicWBC::formulate(const RobotState& state,
+                                         const std::vector<LinearTask>& tasks, double dt) const {
+  detail::WBCProblem problem(limits_, regularization_, smoothing_, state, tasks, dt);
+  problem.expand_matrices();
+  return std::move(problem.qp);
 }
 ControlResult KinematicWBC::step(const RobotState& state, const std::vector<LinearTask>& tasks,
                                  double dt) {
-  const auto problem = formulate(state, tasks, dt);
-  auto result = solver_->solve(problem);
+  detail::WBCProblem assembled(limits_, regularization_, smoothing_, state, tasks, dt);
+  auto result = solver_->solve(assembled);
+  const auto& problem = assembled.qp;
   if (!result.success()) return {std::move(result), std::nullopt};
   if (result.x.size() != state.q.size() || !result.x.allFinite())
     return {{"error", {}, result.iterations, INFINITY, "invalid WBC solution"}, std::nullopt};

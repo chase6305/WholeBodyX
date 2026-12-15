@@ -76,6 +76,50 @@ void check_diagonal() {
         "nearly diagonal posture task lost its coupling");
 }
 
+void check_dense_handoff() {
+  struct Capture final : QPSolver {
+    QuadraticProgram last;
+    int calls = 0;
+    void reset() override { calls = 0; }
+    QPResult solve(const QuadraticProgram& p, const Vector&) override {
+      p.validate();
+      last = p;
+      ++calls;
+      return {"solved", Vector::Zero(p.gradient.size()), 1, 0., "captured"};
+    }
+  };
+  const auto capture = std::make_shared<Capture>();
+  const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
+  const RobotState state{Vector::Zero(2), (Vector(2) << .25, -.5).finished(), 0.};
+  KinematicWBC injected(limits, .25, .5, capture), direct(limits, .25, .5);
+  const Matrix identity = Matrix::Identity(2, 2);
+  const LinearTask posture{identity, (Vector(2) << 1., -2.).finished(),
+                           (Vector(2) << .5, 2.).finished()};
+  const LinearTask coupled{(Matrix(1, 2) << 2., -1.).finished(), Vector::Ones(1), Vector::Ones(1)};
+  const std::vector<std::vector<LinearTask>> cases{
+      {}, {posture, posture}, {posture, coupled, posture}, {coupled, posture}, {posture}};
+  for (const auto& tasks : cases) {
+    Matrix h = .75 * identity;
+    Vector g = -.5 * state.v;
+    for (const auto& task : tasks) {
+      h += task.jacobian.transpose() * task.weight.asDiagonal() * task.jacobian;
+      g -= task.jacobian.transpose() * task.weight.asDiagonal() * task.target_velocity;
+    }
+    const auto p = direct.formulate(state, tasks, .1);
+    check_optimum(p, direct.step(state, tasks, .1));
+    const auto result = injected.step(state, tasks, .1);
+    check(result.command && result.solver.detail == "captured", "custom solver was bypassed");
+    for (const QuadraticProgram& problem : {p, capture->last}) {
+      check(problem.constraint == identity && problem.hessian == h && problem.gradient == g &&
+                problem.lower == -Vector::Ones(2) && problem.upper == Vector::Ones(2),
+            "missing or incorrect dense WBC data");
+    }
+  }
+  check(capture->calls == static_cast<int>(cases.size()), "incorrect number of custom solves");
+  injected.reset();
+  check(capture->calls == 0, "custom reset was bypassed");
+}
+
 void check_repeated_corner() {
   const JointLimits limits{Vector::Constant(4, -2.), Vector::Constant(4, 2.), Vector::Ones(4), {}};
   const RobotState state{Vector::Zero(4), Vector::Zero(4), 0.};
@@ -126,6 +170,7 @@ int main() {
   try {
     check_all_faces();
     check_diagonal();
+    check_dense_handoff();
     check_repeated_corner();
     check_bounded_search();
     const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};

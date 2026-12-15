@@ -9,7 +9,10 @@
 #include <vector>
 
 namespace wholebodyx {
-namespace detail { struct FixedQP; }
+namespace detail {
+struct FixedQP;
+class WBCSolver;
+}
 class SparseJointMPC;
 using Vector = Eigen::VectorXd;
 using Matrix = Eigen::MatrixXd;
@@ -113,7 +116,7 @@ class KinematicWBC final : public Controller {
  private:
   JointLimits limits_;
   double regularization_, smoothing_;
-  std::shared_ptr<QPSolver> solver_;
+  std::shared_ptr<detail::WBCSolver> solver_;
 };
 
 struct JointPlan {

@@ -9,31 +9,45 @@
 
 namespace wholebodyx::detail {
 
-// Private to KinematicWBC. Injected solvers always receive the original QP.
-class WBCSolver final : public QPSolver {
- public:
-  void reset() override { fallback_.reset(); }
+// The velocity bounds already encode the identity constraint. Only the
+// public QP and a generic solver need its dense matrix. Keep a diagonal
+// objective compact as well until the first coupled task is added.
+struct WBCProblem {
+  WBCProblem(const JointLimits& limits, double regularization, double smoothing,
+             const RobotState& state, const std::vector<LinearTask>& tasks, double dt);
 
-  QPResult solve(const QuadraticProgram& p, const Vector& warm_start) override {
-    if (warm_start.size() == 0) {
-      if (auto result = solve_box(p)) return std::move(*result);
+  QuadraticProgram qp;
+  Vector diagonal;
+
+  void expand_hessian() {
+    if (qp.hessian.size() == 0) qp.hessian = diagonal.asDiagonal();
+  }
+
+  void expand_matrices() {
+    expand_hessian();
+    const auto n = qp.gradient.size();
+    qp.constraint = Matrix::Identity(n, n);
+  }
+};
+
+class WBCSolver {
+ public:
+  explicit WBCSolver(std::shared_ptr<QPSolver> solver)
+      : use_box_(!solver), generic_(solver ? std::move(solver) : std::make_shared<OSQPSolver>()) {}
+
+  void reset() { generic_->reset(); }
+
+  QPResult solve(WBCProblem& problem) {
+    if (use_box_) {
+      if (auto result = solve_box(problem)) return std::move(*result);
     }
-    return fallback_.solve(p, warm_start);
+    problem.expand_matrices();
+    return generic_->solve(problem.qp);
   }
 
  private:
-  OSQPSolver fallback_;
-
-  static bool finite_box(const QuadraticProgram& p) {
-    const auto n = p.gradient.size();
-    return n > 0 && p.hessian.rows() == n && p.hessian.cols() == n &&
-           p.lower.size() == n && p.upper.size() == n &&
-           p.constraint.rows() == n && p.constraint.cols() == n &&
-           p.hessian.allFinite() && p.gradient.allFinite() && p.lower.allFinite() &&
-           p.upper.allFinite() && (p.lower.array() <= p.upper.array()).all() &&
-           (p.hessian - p.hessian.transpose()).cwiseAbs().maxCoeff() <= 1e-10 &&
-           p.constraint.allFinite() && p.constraint.isIdentity(0.);
-  }
+  const bool use_box_;
+  std::shared_ptr<QPSolver> generic_;
 
   static bool stationary(const QuadraticProgram& p, const Matrix& h, const Vector& x) {
     const Vector residual = h * x + p.gradient;
@@ -64,7 +78,7 @@ class WBCSolver final : public QPSolver {
     if (!direction.allFinite()) return false;
     double fraction = 1., bound = 0.;
     Eigen::Index hit = -1;
-    int violations = 0;
+    Eigen::Index violations = 0;
     for (Eigen::Index i = 0; i < x.size(); ++i) {
       if (x[i] >= p.lower[i] && x[i] <= p.upper[i]) continue;
       ++violations;
@@ -83,7 +97,9 @@ class WBCSolver final : public QPSolver {
 
     // Backtrack only when several joints could be fixed together. Compare
     // the costs by their difference to avoid subtracting two large values.
-    for (double step = 1.; step > fraction && step >= 1. / 128.; step *= .5) {
+    constexpr int max_trials = 8;
+    double step = 1.;
+    for (int k = 0; k < max_trials && step > fraction; ++k, step *= .5) {
       Vector trial = (start + step * direction).cwiseMax(p.lower).cwiseMin(p.upper);
       trial[hit] = bound;
       const double change = (trial - x).dot(.5 * (h * (trial + x)) + p.gradient);
@@ -95,19 +111,27 @@ class WBCSolver final : public QPSolver {
     return true;
   }
 
-  static std::optional<QPResult> solve_box(const QuadraticProgram& p) {
-    if (!finite_box(p)) return std::nullopt;
-    const auto n = p.gradient.size();
+  static std::optional<QPResult> solve_diagonal(const QuadraticProgram& p,
+                                                const Eigen::Ref<const Vector>& diagonal) {
+    if (!diagonal.allFinite() || (diagonal.array() <= 0.).any()) return std::nullopt;
+    Vector x = -p.gradient.cwiseQuotient(diagonal);
+    if (!x.allFinite()) return std::nullopt;
+    x = x.cwiseMax(p.lower).cwiseMin(p.upper);
+    return QPResult{"solved", std::move(x), 0, 0., "WBC box optimum"};
+  }
 
-    // Only an exactly diagonal objective separates into scalar minimizations.
-    if (p.hessian.isDiagonal(0.)) {
-      const auto diagonal = p.hessian.diagonal();
-      if ((diagonal.array() <= 0.).any()) return std::nullopt;
-      Vector x = -p.gradient.cwiseQuotient(diagonal);
-      if (!x.allFinite()) return std::nullopt;
-      x = x.cwiseMax(p.lower).cwiseMin(p.upper);
-      return QPResult{"solved", std::move(x), 0, 0., "WBC box optimum"};
-    }
+  static std::optional<QPResult> solve_box(const WBCProblem& problem) {
+    const auto& p = problem.qp;
+    const auto n = p.gradient.size();
+    if (!p.gradient.allFinite() || !p.lower.allFinite() || !p.upper.allFinite() ||
+        (p.lower.array() > p.upper.array()).any())
+      return std::nullopt;
+
+    if (p.hessian.size() == 0) return solve_diagonal(p, problem.diagonal);
+    if (!p.hessian.allFinite() ||
+        (p.hessian - p.hessian.transpose()).cwiseAbs().maxCoeff() > 1e-10)
+      return std::nullopt;
+    if (p.hessian.isDiagonal(0.)) return solve_diagonal(p, p.hessian.diagonal());
 
     // The generic adapter uses the upper triangle. The full factor checks
     // positive definiteness and supplies the unconstrained minimizer.
@@ -156,7 +180,7 @@ class WBCSolver final : public QPSolver {
 
       // Reoptimize all free joints together: H_FF x_F = -g_F - H_FA x_A.
       // Only the full box and KKT checks above can accept the result.
-      if (feasible || start.size()) start = x;
+      if (feasible || start.size() != 0) start = x;
       x(free_joints).setZero();
       const Vector gradient = h * x + p.gradient;
       factor.compute(h(free_joints, free_joints));
