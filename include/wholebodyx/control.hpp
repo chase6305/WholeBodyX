@@ -100,7 +100,8 @@ class Controller {
 };
 
 // Weighted velocity least squares with hard bounds. Smoothing penalizes
-// deviation from the measured state.v.
+// deviation from the measured state.v. The default solver tries a bounded
+// active-set search before OSQP. Pass a QPSolver to use it on every step.
 class KinematicWBC final : public Controller {
  public:
   KinematicWBC(JointLimits, double regularization = 1e-6, double smoothing = 0.0,

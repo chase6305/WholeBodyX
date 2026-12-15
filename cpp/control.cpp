@@ -3,6 +3,7 @@
 #include "time_utils.hpp"
 #include "fixed_qp.hpp"
 #include "plan_validation.hpp"
+#include "wbc_solver.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <Eigen/Cholesky>
@@ -113,7 +114,7 @@ KinematicWBC::KinematicWBC(JointLimits limits, double regularization, double smo
     : limits_(std::move(limits)),
       regularization_(regularization),
       smoothing_(smoothing),
-      solver_(solver ? std::move(solver) : std::make_shared<OSQPSolver>()) {
+      solver_(solver ? std::move(solver) : std::make_shared<detail::WBCSolver>()) {
   limits_.validate();
   positive(regularization_, "invalid regularization");
   require(std::isfinite(smoothing_) && smoothing_ >= 0, "invalid smoothing");
@@ -127,6 +128,12 @@ QuadraticProgram KinematicWBC::formulate(const RobotState& state,
   Vector gradient = -smoothing_ * state.v;
   for (const auto& task : tasks) {
     task.validate(joint_count);
+    // Posture tasks already have one row per joint in model order.
+    if (task.jacobian.rows() == joint_count && task.jacobian.isIdentity(0.)) {
+      hessian.diagonal() += task.weight;
+      gradient -= task.weight.cwiseProduct(task.target_velocity);
+      continue;
+    }
     hessian.noalias() += task.jacobian.transpose() * task.weight.asDiagonal() * task.jacobian;
     gradient.noalias() -=
         task.jacobian.transpose() * task.weight.asDiagonal() * task.target_velocity;

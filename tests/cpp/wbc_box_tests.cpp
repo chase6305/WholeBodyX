@@ -1,0 +1,165 @@
+#include "wholebodyx/control.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+using namespace wholebodyx;
+
+namespace {
+void check(bool condition, const char* message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+void check_optimum(const QuadraticProgram& p, const ControlResult& result) {
+  check(result.command && result.solver.success(), "missing WBC command");
+  check(result.solver.detail == "WBC box optimum", "unexpected fallback");
+  const auto& x = result.solver.x;
+  check((x.array() == result.command->velocity.array()).all(), "different command and solution");
+  check(result.solver.violation == 0. && (x.array() >= p.lower.array()).all() &&
+            (x.array() <= p.upper.array()).all(), "inexact velocity bounds");
+  // Independently evaluate stationarity and both one-sided derivatives.
+  const Vector gradient = p.hessian * x + p.gradient;
+  for (Eigen::Index i = 0; i < x.size(); ++i) {
+    if (x[i] < p.upper[i]) check(gradient[i] >= -1e-12, "can improve by increasing velocity");
+    if (x[i] > p.lower[i]) check(gradient[i] <= 1e-12, "can improve by decreasing velocity");
+  }
+}
+
+void check_all_faces() {
+  // Construct solutions with prescribed KKT signs for all 3^4 combinations
+  // of lower, interior and upper velocities, independent of either solver.
+  const JointLimits limits{Vector::Constant(4, -1.), Vector::Ones(4), Vector::Ones(4),
+                           Vector::Constant(4, 2.)};
+  const RobotState state{Vector::Zero(4), (Vector(4) << .2, -.3, .1, -.1).finished(), 0.};
+  const auto bounds = limits.velocity_bounds(state, .1);
+  KinematicWBC wbc(limits, .25, .5);
+  const Matrix identity = Matrix::Identity(4, 4);
+  const Matrix j = (Matrix(2, 4) << 1., -1., 2., .5, 2., .5, -1., -1.).finished();
+  const Vector weights = (Vector(2) << .25, 1.5).finished();
+  const Matrix h = 1.75 * identity + j.transpose() * weights.asDiagonal() * j;
+  for (int code = 0; code < 81; ++code) {
+    int digits = code;
+    Vector expected(4), gradient(4);
+    for (int i = 0; i < 4; ++i, digits /= 3) {
+      const int face = digits % 3 - 1;
+      expected[i] = face < 0 ? bounds.first[i] : face > 0 ? bounds.second[i] : state.v[i];
+      gradient[i] = -face * (.1 + .2 * i);
+    }
+    const Vector target = h * expected - .5 * state.v - gradient;
+    const std::vector<LinearTask> tasks{{identity, target, Vector::Ones(4)},
+                                        {j, Vector::Zero(2), weights}};
+    const auto result = wbc.step(state, tasks, .1);
+    check_optimum(wbc.formulate(state, tasks, .1), result);
+    check((result.solver.x - expected).cwiseAbs().maxCoeff() < 1e-12,
+          "incorrect optimum on prescribed box face");
+  }
+}
+
+void check_diagonal() {
+  const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
+  const RobotState state{Vector::Zero(2), (Vector(2) << .5, -.5).finished(), 0.};
+  KinematicWBC wbc(limits, .25, .5);
+  LinearTask task{Matrix::Identity(2, 2), (Vector(2) << .2, -4.).finished(),
+                  (Vector(2) << 2., 3.).finished()};
+  const auto result = wbc.step(state, {task}, .1);
+  check_optimum(wbc.formulate(state, {task}, .1), result);
+  check(result.solver.iterations == 0 && std::abs(result.solver.x[0] - .65 / 2.75) < 1e-14 &&
+            result.solver.x[1] == -1., "incorrect weighted posture solution");
+  check_optimum(wbc.formulate(state, {}, .1), wbc.step(state, {}, .1));
+
+  // Tiny off-diagonal entries can make observable contributions to J' W v.
+  task.jacobian(0, 1) = 1e-14;
+  task.target_velocity[0] = 1e12;
+  const auto p = wbc.formulate(state, {task}, .1);
+  check(p.hessian(0, 1) == 2e-14 && std::abs(p.gradient[1] - 12.23) < 1e-14,
+        "nearly diagonal posture task lost its coupling");
+}
+
+void check_bounded_search() {
+  const JointLimits limits{Vector::Constant(4, -2.), Vector::Constant(4, 2.), Vector::Ones(4), {}};
+  const RobotState state{Vector::Zero(4), Vector::Zero(4), 0.};
+  KinematicWBC wbc(limits, .01);
+  // A difficult set of correlated columns exhausts the bounded search.
+  // The original dense problem must still be solved without partial guesses.
+  const LinearTask task{(Matrix(3, 4) << 0., -2., 0., 1., 1., 2., -2., 3.,
+                          -1., -3., 1., -3.).finished(),
+                        (Vector(3) << -1., -6., 2.).finished(), Vector::Ones(3)};
+  const auto p = wbc.formulate(state, {task}, .1);
+  const auto expected = OSQPSolver().solve(p);
+  const auto actual = wbc.step(state, {task}, .1);
+  check(expected.success() && actual.command && actual.solver.detail == expected.detail &&
+            (actual.solver.x - expected.x).cwiseAbs().maxCoeff() < 1e-6,
+        "bounded search did not fall back to the original QP");
+  check_optimum(wbc.formulate(state, {}, .1), wbc.step(state, {}, .1));
+}
+}  // namespace
+
+int main() {
+  try {
+    check_all_faces();
+    check_diagonal();
+    check_bounded_search();
+    const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
+    const RobotState origin{Vector::Zero(2), Vector::Zero(2), 0.};
+    KinematicWBC controller(limits, 1.);
+    LinearTask task{(Matrix(2, 2) << 1., -1., 0., 1.).finished(),
+                    (Vector(2) << 4.75, 5.5).finished(), Vector::Ones(2)};
+    for (double scale : {1., -.1, -1., .1}) {
+      // The unconstrained solution is scale * (3, 1.25). For unit scale
+      // both joints violate the box, but only the first should stay fixed.
+      auto scaled = task;
+      scaled.target_velocity *= scale;
+      const auto p = controller.formulate(origin, {scaled}, .1);
+      const auto result = controller.step(origin, {scaled}, .1);
+      check_optimum(p, result);
+      if (std::abs(scale) == 1.) {
+        check(result.solver.x[0] == scale && std::abs(result.solver.x[1] - scale * 7. / 12.) < 1e-13,
+              "coupled bound was not released");
+      } else {
+        check(result.solver.iterations == 0, "interior optimum used working-set updates");
+      }
+    }
+    // The first joint has an equality from position and slew constraints.
+    // Its gradient is unrestricted. The second joint must be reoptimized.
+    auto braking = limits;
+    braking.acceleration = (Vector(2) << 1., 8.).finished();
+    KinematicWBC bounded(braking, 1.);
+    const RobotState at_stop{(Vector(2) << 2., 0.).finished(), (Vector(2) << .125, 0.).finished(), 1.};
+    const auto p = bounded.formulate(at_stop, {task}, .125);
+    check(p.lower[0] == 0. && p.upper[0] == 0., "missing fixed velocity");
+    check_optimum(p, bounded.step(at_stop, {task}, .125));
+
+    // An explicitly supplied OSQP instance must not be bypassed.
+    KinematicWBC injected(limits, 1., 0., std::make_shared<OSQPSolver>());
+    const auto ordinary = injected.step(origin, {task}, .1);
+    check(ordinary.command && ordinary.solver.iterations > 0 &&
+              ordinary.solver.detail != "WBC box optimum", "injected OSQP was bypassed");
+
+    // The regularizer rounds away here. The resulting PSD problem must
+    // still go through the original validation and generic solver.
+    KinematicWBC singular(limits, 1e-30);
+    const LinearTask rank_one{Matrix::Ones(1, 2), Vector::Ones(1), Vector::Ones(1)};
+    const auto fallback = singular.step(origin, {rank_one}, .1);
+    check(fallback.command && fallback.solver.iterations > 0 &&
+              fallback.solver.detail != "WBC box optimum" &&
+              std::abs(fallback.solver.x.sum() - 1.) < 1e-6, "singular fallback failed");
+    singular.reset();
+    check_optimum(singular.formulate(origin, {task}, .1), singular.step(origin, {task}, .1));
+
+    // Finite task inputs can still overflow during assembly.
+    auto huge = task;
+    huge.jacobian *= 1e200;
+    bool rejected = false;
+    try {
+      controller.step(origin, {huge}, .1);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    check(rejected, "invalid Hessian escaped validation");
+    check_optimum(controller.formulate(origin, {task}, .1), controller.step(origin, {task}, .1));
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}
