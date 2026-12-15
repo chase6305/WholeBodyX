@@ -68,21 +68,22 @@ class WBCSolver {
     return true;
   }
 
-  // After releasing a wrong bound, another independent clamp of every
-  // overshoot can send us straight back to that same corner. Moving along
-  // the reduced minimizer direction to the first bound gives a feasible
-  // descent step. Take a longer projected step only if it improves on it.
+  // After releasing a wrong bound, clamping large overshoots independently
+  // can send us back to the same corner. Keep the cheap batch update for
+  // small overshoots, shrinking its range as the iteration budget runs down.
   static bool refine_step(const QuadraticProgram& p, const Matrix& h, const Vector& start,
-                          Vector& x) {
+                          int updates, Vector& x) {
     const Vector direction = x - start;
     if (!direction.allFinite()) return false;
     double fraction = 1., bound = 0.;
     Eigen::Index hit = -1;
     Eigen::Index violations = 0;
+    bool local = true;
     for (Eigen::Index i = 0; i < x.size(); ++i) {
       if (x[i] >= p.lower[i] && x[i] <= p.upper[i]) continue;
       ++violations;
       const double limit = x[i] < p.lower[i] ? p.lower[i] : p.upper[i];
+      if (std::abs(x[i] - limit) > (p.upper[i] - p.lower[i]) / updates) local = false;
       const double step = (limit - start[i]) / direction[i];
       if (hit < 0 || step < fraction) {
         hit = i;
@@ -91,6 +92,12 @@ class WBCSolver {
       }
     }
     if (hit < 0 || !std::isfinite(fraction)) return false;
+    if (local) {
+      x = x.cwiseMax(p.lower).cwiseMin(p.upper);
+      return true;
+    }
+    // The first blocking bound gives a feasible descent step. Take a
+    // longer projected step only when it improves on this one.
     x = (start + fraction * direction).cwiseMax(p.lower).cwiseMin(p.upper);
     x[hit] = bound;  // Pin the blocking joint exactly, even after rounding.
     if (violations == 1) return true;
@@ -161,7 +168,7 @@ class WBCSolver {
       if (!feasible) {
         if (start.size() == 0)
           x = x.cwiseMax(p.lower).cwiseMin(p.upper);
-        else if (!refine_step(p, h, start, x))
+        else if (!refine_step(p, h, start, updates, x))
           return std::nullopt;
       }
       const int sweeps = (updates == 0 || feasible) ? updates + 2 : 0;
