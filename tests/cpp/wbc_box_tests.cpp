@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace wholebodyx;
@@ -74,6 +75,40 @@ void check_diagonal() {
   const auto p = wbc.formulate(state, {task}, .1);
   check(p.hessian(0, 1) == 2e-14 && std::abs(p.gradient[1] - 12.23) < 1e-14,
         "nearly diagonal posture task lost its coupling");
+}
+
+void check_identity_detection() {
+  constexpr int n = 9;
+  const JointLimits limits{Vector::Constant(n, -2.), Vector::Constant(n, 2.), Vector::Ones(n), {}};
+  const RobotState state{Vector::Zero(n), Vector::Zero(n), 0.};
+  KinematicWBC wbc(limits, 1.);
+  LinearTask task{Matrix::Identity(n, n), Vector::Zero(n), Vector::Ones(n)};
+  // Cover both sides of every diagonal entry, including vectorization tails.
+  // The square of this coupling underflows, but its gradient contribution is 1.
+  for (int i = 0; i < n; ++i) {
+    task.target_velocity[i] = 1e200;
+    for (int j = 0; j < n; ++j) {
+      if (i == j) continue;
+      task.jacobian(i, j) = 1e-200;
+      const auto p = wbc.formulate(state, {task}, .1);
+      check(std::abs(p.gradient[j] + 1.) < 1e-14, "small off-diagonal entry was ignored");
+      task.jacobian(i, j) = 0.;
+    }
+    task.target_velocity[i] = 0.;
+  }
+  task.jacobian(8, 8) = std::nextafter(1., 0.);
+  task.target_velocity[8] = 1.;
+  check(wbc.formulate(state, {task}, .1).gradient[8] == -task.jacobian(8, 8),
+        "rounded a nonunit diagonal entry to one");
+  task.jacobian(8, 8) = 1.;
+  task.jacobian(7, 0) = std::numeric_limits<double>::quiet_NaN();
+  bool rejected = false;
+  try {
+    wbc.step(state, {task}, .1);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  check(rejected, "nonfinite matrix passed as an identity");
 }
 
 void check_dense_handoff() {
@@ -266,6 +301,7 @@ int main() {
   try {
     check_all_faces();
     check_diagonal();
+    check_identity_detection();
     check_dense_handoff();
     check_repeated_corner();
     check_correlated_columns();

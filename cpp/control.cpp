@@ -18,6 +18,21 @@ void require(bool condition, const char* message) {
   if (!condition) throw std::invalid_argument(message);
 }
 void positive(double value, const char* name) { require(std::isfinite(value) && value > 0, name); }
+
+// The task has already passed finite-value validation. Check contiguous
+// off-diagonal runs so Eigen can vectorize the reductions. A squared norm
+// could underflow and silently discard a small coupling.
+bool is_identity(const Matrix& j) {
+  const auto n = j.rows();
+  if (j.cols() != n || (j.diagonal().array() != 1.).any()) return false;
+  for (Eigen::Index i = 0; i < n; ++i) {
+    const auto column = j.col(i);
+    if (i > 0 && column.head(i).cwiseAbs().maxCoeff() != 0.) return false;
+    if (i + 1 < n && column.tail(n - i - 1).cwiseAbs().maxCoeff() != 0.) return false;
+  }
+  return true;
+}
+
 double braking_speed(double distance, double acceleration, double dt) {
   if (acceleration * dt == 0) return 0;
   // Evaluate in extended precision so finite double inputs do not overflow
@@ -132,7 +147,7 @@ detail::WBCProblem::WBCProblem(const JointLimits& limits, double regularization,
   diagonal = Vector::Constant(n, regularization + smoothing);
   for (const auto& task : tasks) {
     task.validate(n);
-    if (task.jacobian.rows() == n && task.jacobian.isIdentity(0.)) {
+    if (is_identity(task.jacobian)) {
       if (qp.hessian.size() == 0)
         diagonal += task.weight;
       else
