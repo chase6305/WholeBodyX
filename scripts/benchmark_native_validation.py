@@ -20,19 +20,20 @@ from wholebodyx.native import NativeWBC, _extension
 
 
 def benchmark(joints, iterations, *, acceleration=None, near_limits=False, target_amplitude=0.1,
-              workload="coupled"):
+              workload="coupled", regularization=None):
     results, traces = [], {}
+    if regularization is None:
+        regularization = 0.01 if workload == "random" else 0.1
     for n in joints:
         rng = np.random.default_rng(n)
         if workload == "coupled":
             jacobian = rng.normal(size=(2 * n, n))
         limits = JointLimits([-10.0] * n, [10.0] * n, [1.0] * n,
                              None if acceleration is None else [acceleration] * n)
-        regularization = 0.01 if workload == "random" else 0.1
         controller = NativeWBC(limits, regularization=regularization)
         samples, cpu_samples, velocities, iteration_counts = [], [], [], []
         maximum_violation = maximum_stationarity = 0.0
-        box_solves = near_bound = 0
+        box_solves = near_bound = max_box_updates = 0
         for k in range(iterations + 5):
             state = RobotState(np.full(n, 9.9995 if near_limits else 0.), np.zeros(n), k * 0.01)
             if workload == "posture":
@@ -75,17 +76,22 @@ def benchmark(joints, iterations, *, acceleration=None, near_limits=False, targe
                 cpu_samples.append(cpu_us)
                 velocities.append(velocity)
                 iteration_counts.append(result.solver.iterations)
-                box_solves += int(result.solver.detail == "WBC box optimum")
+                if result.solver.detail == "WBC box optimum":
+                    box_solves += 1
+                    max_box_updates = max(max_box_updates, result.solver.iterations)
                 near_bound += int(np.minimum(velocity - lower, upper - velocity).min() <= 1e-7)
         results.append(
             dict(
                 joints=n,
                 p50_us=float(np.median(samples)),
                 p95_us=float(np.percentile(samples, 95)),
+                p99_us=float(np.percentile(samples, 99)),
+                p999_us=float(np.percentile(samples, 99.9)) if iterations >= 1000 else None,
                 max_us=max(samples),
                 cpu_p50_us=float(np.median(cpu_samples)),
                 cpu_p95_us=float(np.percentile(cpu_samples, 95)),
                 box_solves=box_solves,
+                max_box_updates=max_box_updates if box_solves else None,
                 samples_near_bound=near_bound,
                 mean_iterations=float(np.mean(iteration_counts)),
                 max_physical_violation=maximum_violation,
@@ -104,6 +110,7 @@ def benchmark(joints, iterations, *, acceleration=None, near_limits=False, targe
         near_limits=near_limits,
         target_amplitude=target_amplitude,
         workload=workload,
+        regularization=regularization,
         threads={
             name: os.environ.get(name) for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")
         },
@@ -123,6 +130,8 @@ if __name__ == "__main__":
                         help="increase to force active bounds on coupled tasks")
     parser.add_argument("--workload", choices=("coupled", "posture", "random"), default="coupled",
                         help="changing dense, weighted identity, or random low-rank tasks")
+    parser.add_argument("--regularization", type=float,
+                        help="override the velocity penalty (random 0.01, other tasks 0.1)")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--trace", type=Path)
     args = parser.parse_args()
