@@ -247,19 +247,24 @@ void check_restart() {
         "restart missed the prescribed solution");
 }
 
-void check_nearly_active_joints(double weight) {
-  // A rank-two task with proportional triples. Free velocities sit only
-  // 1e-10 inside the box. Rounding a whole group to the nearest bound can
-  // spoil stationarity elsewhere, even after solving the correct free set.
-  constexpr int n = 15;
+void check_nearly_active_joints(double weight, bool mixed = false) {
+  // Proportional triples with free velocities very close to the box.
+  // The smaller task has rank two. The larger one also has free joints
+  // well inside the box, coupled to the near-boundary joints.
+  const int n = mixed ? 60 : 15;
+  const int period = mixed ? 29 : 53;
+  const double slack = mixed ? 1e-9 : 1e-10;
   const JointLimits limits{Vector::Constant(n, -2.), Vector::Constant(n, 2.), Vector::Ones(n), {}};
   const RobotState state{Vector::Zero(n), Vector::Zero(n), 0.};
   Matrix j(n / 2, n);
   Vector expected(n), gradient(n);
   for (int i = 0; i < n; ++i) {
-    for (int r = 0; r < j.rows(); ++r)
-      j(r, i) = ((r + 1) * (i / 3 + 1) - 26.) / 53. * (1. + .25 * (i % 3));
-    expected[i] = (i % 2 ? 1. : -1.) * (1. - 1e-10);
+    for (int r = 0; r < j.rows(); ++r) {
+      const double value = (r + 1) * (i / 3 + 1) % period - period / 2;
+      j(r, i) = value / period * (1. + .25 * (i % 3));
+    }
+    expected[i] = (i % 2 ? 1. : -1.) * (1. - slack);
+    if (mixed && i % 4 == 3) expected[i] = .25;
     if (i % 5 == 0) expected[i] = 1.;
     if (i % 7 == 4) expected[i] = -1.;
     gradient[i] = std::abs(expected[i]) == 1. ? -.001 * expected[i] : 0.;
@@ -272,7 +277,7 @@ void check_nearly_active_joints(double weight) {
   const auto result = wbc.step(state, tasks, .1);
   check_optimum(wbc.formulate(state, tasks, .1), result, 1e-10);
   check(result.solver.iterations <= 16 &&
-            (result.solver.x - expected).cwiseAbs().maxCoeff() < 1e-8,
+            (result.solver.x - expected).cwiseAbs().maxCoeff() < (mixed ? 1e-6 : 1e-8),
         "near-bound solution lost accuracy");
 }
 
@@ -308,6 +313,9 @@ int main() {
     check_nearly_active_joints(1e-6);
     // Stopping on mean complementarity alone misses this face.
     check_nearly_active_joints(1e-5);
+    // At very low curvature the last interior point can lose accuracy
+    // before the final projected sweeps, particularly with fused operations.
+    check_nearly_active_joints(1e-8, true);
     check_bounded_search();
     const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
     const RobotState origin{Vector::Zero(2), Vector::Zero(2), 0.};

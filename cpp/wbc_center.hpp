@@ -61,10 +61,16 @@ inline bool estimate_wbc_face(const QuadraticProgram& p, const Matrix& h, Vector
         return false;
     return true;
   };
-  double mu = 0.;
+  double mu = 0., best_mu = std::numeric_limits<double>::infinity();
   for (int k = 0; k <= max_steps; ++k) {
     mu = (left.dot(lower) + right.dot(upper)) / (2. * n);
     if (!(mu > 0.) || !std::isfinite(mu)) return false;
+    // Near roundoff the last Newton step can increase complementarity.
+    // Keep the best interior seed for the final projected sweeps.
+    if (mu < best_mu) {
+      best_mu = mu;
+      interior = y;
+    }
     // Stop early only if every joint is well inside the box or has a
     // clear reaction. Ambiguous faces keep the full centering budget.
     if (mu <= epsilon * epsilon || k == max_steps || (mu <= epsilon && bounds_separated()))
@@ -108,7 +114,7 @@ inline bool estimate_wbc_face(const QuadraticProgram& p, const Matrix& h, Vector
       return false;
   }
 
-  interior = x + radius.cwiseProduct(y);
+  interior = x + radius.cwiseProduct(interior);
   if (!interior.allFinite()) return false;
   // A large multiplier relative to the remaining slack suggests a bound.
   // Ignore reactions at roundoff even if the slack is extremely small.
