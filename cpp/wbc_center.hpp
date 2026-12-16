@@ -48,12 +48,27 @@ inline bool estimate_wbc_face(const QuadraticProgram& p, const Matrix& h, Vector
 
   constexpr int max_steps = 32;
   constexpr double epsilon = std::numeric_limits<double>::epsilon();
+  // At mu <= epsilon the sum of all 2n slack-multiplier products is
+  // bounded by 2n * epsilon. Its square root is the balanced-pair scale.
+  // Use a wider buffer for slack: in weak directions a nearly free
+  // joint can still move appreciably under a very small reaction.
+  const double reaction_margin = std::sqrt(2. * n * epsilon);
+  const double slack_margin = std::sqrt(reaction_margin);
+  auto bounds_separated = [&]() {
+    for (Eigen::Index i = 0; i < n; ++i)
+      if (std::min(left[i], right[i]) <= slack_margin &&
+          std::abs(lower[i] - upper[i]) <= reaction_margin)
+        return false;
+    return true;
+  };
   double mu = 0.;
   for (int k = 0; k <= max_steps; ++k) {
     mu = (left.dot(lower) + right.dot(upper)) / (2. * n);
     if (!(mu > 0.) || !std::isfinite(mu)) return false;
-    // Stop when even a balanced slack/multiplier pair is at roundoff.
-    if (mu <= epsilon * epsilon || k == max_steps) break;
+    // Stop early only if every joint is well inside the box or has a
+    // clear reaction. Ambiguous faces keep the full centering budget.
+    if (mu <= epsilon * epsilon || k == max_steps || (mu <= epsilon && bounds_separated()))
+      break;
     system.diagonal() = scaled.diagonal() +
                         (lower.cwiseQuotient(left) + upper.cwiseQuotient(right));
     if (!system.diagonal().allFinite()) return false;

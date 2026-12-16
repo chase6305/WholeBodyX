@@ -247,12 +247,11 @@ void check_restart() {
         "restart missed the prescribed solution");
 }
 
-void check_nearly_active_joints() {
+void check_nearly_active_joints(double weight) {
   // A rank-two task with proportional triples. Free velocities sit only
   // 1e-10 inside the box. Rounding a whole group to the nearest bound can
   // spoil stationarity elsewhere, even after solving the correct free set.
   constexpr int n = 15;
-  constexpr double weight = 1e-6;
   const JointLimits limits{Vector::Constant(n, -2.), Vector::Constant(n, 2.), Vector::Ones(n), {}};
   const RobotState state{Vector::Zero(n), Vector::Zero(n), 0.};
   Matrix j(n / 2, n);
@@ -306,7 +305,9 @@ int main() {
     check_repeated_corner();
     check_correlated_columns();
     check_restart();
-    check_nearly_active_joints();
+    check_nearly_active_joints(1e-6);
+    // Stopping on mean complementarity alone misses this face.
+    check_nearly_active_joints(1e-5);
     check_bounded_search();
     const JointLimits limits{Vector::Constant(2, -2.), Vector::Constant(2, 2.), Vector::Ones(2), {}};
     const RobotState origin{Vector::Zero(2), Vector::Zero(2), 0.};
