@@ -9,7 +9,10 @@
 #include <vector>
 
 namespace wholebodyx {
-namespace detail { struct FixedQP; }
+namespace detail {
+struct FixedQP;
+class WBCSolver;
+}
 class SparseJointMPC;
 using Vector = Eigen::VectorXd;
 using Matrix = Eigen::MatrixXd;
@@ -100,7 +103,8 @@ class Controller {
 };
 
 // Weighted velocity least squares with hard bounds. Smoothing penalizes
-// deviation from the measured state.v.
+// deviation from the measured state.v. The default solver tries a bounded
+// active-set search before OSQP. Pass a QPSolver to use it on every step.
 class KinematicWBC final : public Controller {
  public:
   KinematicWBC(JointLimits, double regularization = 1e-6, double smoothing = 0.0,
@@ -112,7 +116,7 @@ class KinematicWBC final : public Controller {
  private:
   JointLimits limits_;
   double regularization_, smoothing_;
-  std::shared_ptr<QPSolver> solver_;
+  std::shared_ptr<detail::WBCSolver> solver_;
 };
 
 struct JointPlan {
