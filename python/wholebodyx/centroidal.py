@@ -356,22 +356,26 @@ class CoMPreviewMPC:
         # Apply scalar weights to vectors, avoiding scaled copies of both maps.
         gradient = 1000 * (self.position_map.T @ (nominal[:, 0] - targets).ravel())
         gradient += 10 * (self.velocity_map.T @ (nominal[:, 1] - target_velocities).ravel())
-        n = self.horizon * 2
+        # Fill fresh vectors in the row order of _prepare. A custom solver
+        # may retain the problem after this call, so never reuse its buffers.
         support = (self.z_start @ initial) @ self.normals.T
         velocity_offset = (self.v_start @ initial).ravel()
-        lower = np.r_[
-            np.full(n, -self.jerk_limit),
-            -self.velocity_limit - velocity_offset,
-            -self.acceleration_limit - nominal[:, 2].ravel(),
-            np.full(support.size + len(self.normals), -np.inf),
-        ]
-        upper = np.r_[
-            np.full(n, self.jerk_limit),
-            self.velocity_limit - velocity_offset,
-            self.acceleration_limit - nominal[:, 2].ravel(),
-            (self.offsets - support).ravel(),
-            self.offsets - self.normals @ (self.capture_start @ initial),
-        ]
+        acceleration_offset = nominal[:, 2].ravel()
+        jerk_end = 2 * self.horizon
+        velocity_end = jerk_end + velocity_offset.size
+        support_start = velocity_end + acceleration_offset.size
+        capture_start = support_start + support.size
+        lower = np.empty(capture_start + len(self.normals))
+        upper = np.empty_like(lower)
+        lower[:jerk_end] = -self.jerk_limit
+        upper[:jerk_end] = self.jerk_limit
+        lower[jerk_end:velocity_end] = -self.velocity_limit - velocity_offset
+        upper[jerk_end:velocity_end] = self.velocity_limit - velocity_offset
+        lower[velocity_end:support_start] = -self.acceleration_limit - acceleration_offset
+        upper[velocity_end:support_start] = self.acceleration_limit - acceleration_offset
+        lower[support_start:] = -np.inf
+        np.subtract(self.offsets, support, out=upper[support_start:capture_start].reshape(support.shape))
+        upper[capture_start:] = self.offsets - self.normals @ (self.capture_start @ initial)
         problem = self.problem.problem(gradient / 1000.0, lower, upper)
         plan = self._unconstrained_plan(problem, initial, nominal, stamp)
         if plan is None:

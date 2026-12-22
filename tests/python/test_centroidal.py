@@ -96,3 +96,35 @@ def test_cached_model_settings_and_plan_cannot_be_mutated():
         plan.states.setflags(write=True)
     with pytest.raises(ValueError):
         plan.jerks.setflags(write=True)
+
+
+@pytest.mark.parametrize("horizon, edges", [(2, 3), (20, 5), (100, 8)])
+def test_preview_bound_blocks_and_retained_problems(monkeypatch, horizon, edges):
+    angles = .31 + np.arange(edges) * (2 * np.pi / edges)
+    support = np.column_stack((.18 * np.cos(angles), .12 * np.sin(angles)))
+    mpc = CoMPreviewMPC(support, .83, horizon=horizon, dt=.045,
+                        velocity_limit=.27, acceleration_limit=.71, jerk_limit=2.6)
+    retained = []
+    build = mpc.problem.problem
+
+    def record(gradient, lower, upper):
+        retained.append((lower, upper))
+        return build(gradient, lower, upper)
+
+    monkeypatch.setattr(mpc.problem, "problem", record)
+    initial = np.array([[.004, -.003], [.002, .001], [-.001, .002]])
+    targets = np.zeros((horizon, 2))
+    mpc.plan(*initial, targets)
+    mpc.plan(*-initial, targets)
+    for (lower, upper), state in zip(retained, (initial, -initial), strict=True):
+        v = (mpc.v_start @ state).ravel()
+        a = (mpc.state_start @ state)[:, 2].ravel()
+        z = (mpc.z_start @ state) @ mpc.normals.T
+        capture = mpc.normals @ (mpc.capture_start @ state)
+        np.testing.assert_array_equal(lower, np.r_[
+            np.full(2 * horizon, -2.6), -.27 - v, -.71 - a, np.full(z.size + edges, -np.inf)
+        ])
+        np.testing.assert_array_equal(upper, np.r_[
+            np.full(2 * horizon, 2.6), .27 - v, .71 - a,
+            (mpc.offsets - z).ravel(), mpc.offsets - capture
+        ])
