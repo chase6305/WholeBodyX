@@ -48,7 +48,10 @@ class CoMPlan:
             ),
             axis=1,
         )
-        if not np.allclose(predicted, states[1:], atol=1e-9, rtol=1e-8):
+        # The reference snapshot is finite. A nonfinite prediction also
+        # fails this comparison, with the same asymmetric allclose tolerance.
+        actual = states[1:]
+        if not (np.abs(predicted - actual) <= 1e-9 + 1e-8 * np.abs(actual)).all():
             raise ValueError("CoM plan must satisfy jerk integration")
         object.__setattr__(self, "states", states)
         object.__setattr__(self, "jerks", jerks)
@@ -262,26 +265,26 @@ class CoMPreviewMPC:
             raise ValueError("CoM planner must return a CoMPlan")
         if plan.height != self.height or plan.gravity != self.gravity:
             raise ValueError("CoM plan uses a different height or gravity")
-        p, v, a = np.moveaxis(plan.states[:-1], 1, 0)
+        states = plan.states
+        v, a = states[:-1, 1], states[:-1, 2]
         j, dt, h = plan.jerks, plan.dt, self.height / self.gravity
-        z0 = p - h * a
-        zmp_controls = np.stack(
-            (
-                z0,
-                z0 + dt / 3 * (v - h * j),
-                z0 + 2 * dt / 3 * (v - h * j) + dt**2 / 6 * a,
-                plan.zmp[1:],
-            ),
-            axis=1,
-        )
-        velocity_controls = np.stack((v, v + dt / 2 * a, plan.states[1:, 1]), axis=1)
-        capture = plan.states[-1, 0] + np.sqrt(h) * plan.states[-1, 1]
+        # Consecutive Bernstein segments share an endpoint. Include each
+        # knot once, then append the interior controls of every segment.
+        zmp = states[:, 0] - h * states[:, 2]
+        slope = v - h * j
+        zmp_controls = np.concatenate((
+            zmp,
+            zmp[:-1] + dt / 3 * slope,
+            zmp[:-1] + 2 * dt / 3 * slope + dt**2 / 6 * a,
+        ))
+        velocity_controls = np.concatenate((states[:, 1], v + dt / 2 * a))
+        capture = states[-1, 0] + np.sqrt(h) * states[-1, 1]
         values = (
-            np.max(np.abs(j) - self.jerk_limit),
-            np.max(np.abs(velocity_controls) - self.velocity_limit),
-            np.max(np.abs(plan.states[:, 2]) - self.acceleration_limit),
-            np.max(zmp_controls @ self.normals.T - self.offsets),
-            np.max(self.normals @ capture - self.offsets),
+            np.abs(j).max() - self.jerk_limit,
+            np.abs(velocity_controls).max() - self.velocity_limit,
+            np.abs(states[:, 2]).max() - self.acceleration_limit,
+            (zmp_controls @ self.normals.T - self.offsets).max(),
+            (self.normals @ capture - self.offsets).max(),
         )
         if not np.isfinite(values).all():
             raise ValueError("nonfinite CoM plan constraint evaluation")

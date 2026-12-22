@@ -128,3 +128,36 @@ def test_preview_bound_blocks_and_retained_problems(monkeypatch, horizon, edges)
             np.full(2 * horizon, 2.6), .27 - v, .71 - a,
             (mpc.offsets - z).ravel(), mpc.offsets - capture
         ])
+
+
+@pytest.mark.parametrize("component", [0, 1, 2])
+def test_integration_tolerance_uses_the_observed_state(component):
+    states = np.zeros((2, 3, 2))
+    states[1, component, 1] = 1e-9
+    CoMPlan(states, np.zeros((1, 2)), 0., .1, .8, 9.81)
+    states[1, component, 1] = 1.01e-9
+    with pytest.raises(ValueError, match="jerk integration"):
+        CoMPlan(states, np.zeros((1, 2)), 0., .1, .8, 9.81)
+
+
+def test_validation_keeps_interior_controls_when_endpoints_are_feasible():
+    # Acceleration reverses over a single interval. Both endpoint velocities
+    # are zero, but the middle Bernstein control reaches 0.25.
+    states = np.zeros((2, 3, 2))
+    states[:, 2, 0] = [.5, -.5]
+    states[1, 0, 0] = 1 / 12
+    plan = CoMPlan(states, np.array([[-1., 0.]]), 0., 1., .8, 9.81)
+    wide = np.array(SUPPORT) * 10
+    mpc = CoMPreviewMPC(wide, .8, velocity_limit=.2)
+    assert mpc.validate_plan(plan) == pytest.approx(.05)
+
+
+def test_validation_keeps_interior_zmp_controls():
+    # Both ZMP knots and terminal capture lie in the support. The two
+    # interior cubic controls extend beyond the positive x face.
+    states = np.zeros((2, 3, 2))
+    states[:, 1, 0] = [.2, -.2]
+    states[:, 2, 0] = -.4
+    plan = CoMPlan(states, np.zeros((1, 2)), 0., 1., .8, 9.81)
+    mpc = CoMPreviewMPC(np.array(SUPPORT) * .8, .8, margin=0.)
+    assert mpc.validate_plan(plan) == pytest.approx(.4 * .8 / 9.81 + .2 / 3 - .08)
