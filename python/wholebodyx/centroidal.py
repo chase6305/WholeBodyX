@@ -7,6 +7,7 @@ centroidal momentum or contact-switching model.
 
 from dataclasses import dataclass
 from functools import cached_property
+from math import isfinite
 from typing import Protocol
 from weakref import ref
 
@@ -38,18 +39,14 @@ class CoMPlan:
         if jerks.shape[1:] != (2,) or not len(jerks) or states.shape != (len(jerks) + 1, 3, 2):
             raise ValueError("CoM plan dimensions must be (N+1, 3, 2) and (N, 2)")
         for value in (self.dt, self.height, self.gravity):
-            if not np.isfinite(value) or value <= 0:
+            if not isfinite(value) or value <= 0:
                 raise ValueError("plan timing, height and gravity must be positive")
         _time_window(self.stamp, self.dt, len(jerks))
         p, v, a = states[:-1, 0], states[:-1, 1], states[:-1, 2]
-        predicted = np.stack(
-            (
-                p + self.dt * v + 0.5 * self.dt**2 * a + self.dt**3 / 6 * jerks,
-                v + self.dt * a + 0.5 * self.dt**2 * jerks,
-                a + self.dt * jerks,
-            ),
-            axis=1,
-        )
+        predicted = np.empty_like(states[1:])
+        predicted[:, 0] = p + self.dt * v + 0.5 * self.dt**2 * a + self.dt**3 / 6 * jerks
+        predicted[:, 1] = v + self.dt * a + 0.5 * self.dt**2 * jerks
+        predicted[:, 2] = a + self.dt * jerks
         # The reference snapshot is finite. A nonfinite prediction also
         # fails this comparison, with the same asymmetric allclose tolerance.
         actual = states[1:]
@@ -375,21 +372,22 @@ class CoMPreviewMPC:
         return plan
 
     def plan(self, position, velocity, acceleration, targets, stamp=0.0, *, target_velocities=None):
-        initial = np.stack([array(x, 1, "CoM state") for x in (position, velocity, acceleration)])
+        initial = array((position, velocity, acceleration), 2, "CoM state")
         targets = array(targets, 2, "CoM targets")
         if initial.shape != (3, 2) or targets.shape != (self.horizon, 2):
             raise ValueError("CoM state must be 2-D and targets must match horizon")
         _time_window(stamp, self.dt, self.horizon)
-        if target_velocities is None:
-            target_velocities = np.zeros_like(targets)
-        else:
+        if target_velocities is not None:
             target_velocities = array(target_velocities, 2, "target velocities")
             if target_velocities.shape != targets.shape:
                 raise ValueError("target velocities must match horizon")
         nominal = self.state_start @ initial
         # Apply scalar weights to vectors, avoiding scaled copies of both maps.
         gradient = 1000 * (self.position_map.T @ (nominal[:, 0] - targets).ravel())
-        gradient += 10 * (self.velocity_map.T @ (nominal[:, 1] - target_velocities).ravel())
+        velocity_error = nominal[:, 1]
+        if target_velocities is not None:
+            velocity_error = velocity_error - target_velocities
+        gradient += 10 * (self.velocity_map.T @ velocity_error.ravel())
         # Fill fresh vectors in the row order of _prepare. A custom solver
         # may retain the problem after this call, so never reuse its buffers.
         support = (self.z_start @ initial) @ self.normals.T

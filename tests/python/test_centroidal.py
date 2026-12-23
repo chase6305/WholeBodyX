@@ -174,3 +174,26 @@ def test_zmp_map_materializes_an_independent_writable_copy():
     assert planner.zmp_map is planner.zmp_map
     planner.zmp_map.fill(0.)
     np.testing.assert_array_equal(fixed, expected)
+
+
+@pytest.mark.parametrize("state", [
+    ([0., 0.], [0.], [0., 0.]),
+    ([0., 0.], [np.nan, 0.], [0., 0.]),
+    (np.zeros((1, 2)),) * 3,
+])
+def test_state_snapshot_rejects_malformed_input(state):
+    planner = CoMPreviewMPC(SUPPORT, .8)
+    with pytest.raises(ValueError):
+        planner.plan(*state, np.zeros((20, 2)))
+    assert planner.replans == 0 and planner.last_plan is None
+
+
+def test_missing_target_velocity_matches_explicit_zero():
+    planner = CoMPreviewMPC(SUPPORT, .8)
+    state = ([.01, -.01], np.array([.01, -.02]), (.005, .01))
+    targets = np.tile([.02, .005], (20, 1))
+    implicit = planner.plan(*state, targets)
+    planner.reset()
+    explicit = planner.plan(*state, targets, target_velocities=np.zeros_like(targets))
+    np.testing.assert_array_equal(implicit.jerks, explicit.jerks)
+    np.testing.assert_array_equal(implicit.states, explicit.states)
