@@ -32,6 +32,13 @@ conan create . -pr:h profiles/linux-gcc12-release -pr:b profiles/linux-gcc12-rel
 - 独立离散制动 rollout 检查位置、速度、速度差和下一步可行性；注入求解残差后仍验证边界。
   C++ 回归另覆盖停止距离快捷判断两侧，以及扩展精度和速度差下溢边界。
 - 耦合 WBC 与 QP 使用解析解、KKT 最优解及独立物理残差；缩放前后保持物理单位和验收阈值。
+  原生 `wbc_box` 测试覆盖全部 81 种四关节边界组合、分离并反向排列的相关列、
+  带固定关节的低秩任务、距边界仅 `1e-10 rad/s` 的自由关节，
+  以及直接求解精度不足时的完整 QP 回退与恢复。
+  另用 60 关节的近共线任务检查内点估计在迭代末期的精度。姿态权重和速度正则项
+  均取 `1e-8`，部分自由速度距边界仅 `1e-9 rad/s`，要求最大速度误差小于 `1e-6 rad/s`。
+  单位矩阵检测还覆盖逐位置的微小耦合项、偏离 1 一个浮点间距的对角元素和非有限输入。
+  Python 测试同时检查命令和诊断解数值相同，存储和数组元数据相互独立。
 - 质心预览的直接求解覆盖已知 KKT 最优解、活动 jerk 边界、两条路径交替、reset、
   自定义求解器钩子和固定模型替换；动态非有限向量必须在进入 LAPACK 前拒绝。
   无约束候选仍需通过原 QP 边界及独立的完整区间轨迹验收。
@@ -65,10 +72,28 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=build/native \
   .venv/bin/python scripts/soak_wbc.py --seconds 3600 --output /tmp/wbx-wbc.json
 
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=build/native \
+  .venv/bin/python scripts/benchmark_native_validation.py --workload correlated \
+  --joints 6 19 30 60 --iterations 1000 --regularization 1e-4 \
+  --output /tmp/wbx-correlated.json --trace /tmp/wbx-correlated.npz
+
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=build/native \
   .venv/bin/python scripts/soak_async_mpc.py --backend all --joints 30 \
   --horizon 60 --control-dt .1 --lookahead .5 --seconds 3600 \
   --output /tmp/wbx-async.json
 ```
+
+`soak_wbc.py` 每步用同一测量对照 Python 与原生命令，默认积分 Python 命令。
+加 `--integrate native` 后，原生命令决定下一步的位置和速度。加 `--paced` 时，每轮依次
+计算所有关节数组，目标间隔为 10 ms。若一轮超时，从当前时刻重排下一轮并记录
+`pacing_resets`。该计数反映整个测试驱动的节奏，包含输入生成和独立验收。
+每组的 `box_solves` 只统计正常任务中直接求解成功的步数，`max_box_projected_gradient`
+用原始任务、正则项和测量速度平滑项复核这些解。
+
+`--workload correlated` 打乱近共线 Jacobian 列对的位置和方向，先指定区间内的最优速度
+与满足边界符号的梯度，再反推第二个姿态任务的目标。正则项保证最优速度唯一。
+在 `max_projected_gradient` 之外检查 `max_velocity_error`（rad/s），可以发现弱方向上
+梯度很小但速度偏差较大的情况。另加 `--near-limits --acceleration 4` 可启用制动和
+速度变化率限制。核对 JSON 的 `regularization` 字段，确认实际使用的正则项。
 
 `soak_mpc.py` 和 `soak_scaled_qp.py` 补充规划与缩放更新检查；`check_async_soak.py`
 流式复核异步事件、回复采用和故障恢复。报告须说明实际墙钟时长、模拟时间、拒绝/重试、

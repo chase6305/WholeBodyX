@@ -1,6 +1,6 @@
 """Bounded-memory Python/native WBC parity under changing coupled tasks.
 
-Each case integrates Python commands through independent physical box checks.
+Each case integrates the selected controller's commands after checking both.
 Wall duration measures endurance, not a control-rate or hard-real-time bound.
 """
 
@@ -20,7 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Case:
-    def __init__(self, n, seed):
+    def __init__(self, n, seed, integrate='python'):
+        if integrate not in ('python', 'native'):
+            raise ValueError('integrate must be python or native')
+        self.integrate = integrate
         self.rng = np.random.default_rng(seed + n)
         self.n, self.dt = n, .01
         self.limits = JointLimits([-1.] * n, [1.] * n, [.7] * n, [2.] * n)
@@ -30,6 +33,7 @@ class Case:
         self.report = dict(steps=0, resets=0, rejected_infeasible=0, metadata_mutations=0,
                            max_velocity_difference=0., max_normalized_objective_difference=0.,
                            max_physical_violation=0., max_solver_violation=0., max_abs_position=0.,
+                           box_solves=0, max_box_updates=0, max_box_projected_gradient=0.,
                            python_mean_ms=0., native_mean_ms=0., python_max_ms=0., native_max_ms=0.)
 
     def step(self):
@@ -55,6 +59,7 @@ class Case:
             p.lower[:] = np.nan
             r['metadata_mutations'] += 1
         results = {}
+        box = False
         order = ('python', 'native') if k % 2 == 0 else ('native', 'python')
         for name in order:
             before = time.perf_counter()
@@ -65,6 +70,11 @@ class Case:
             r[name + '_max_ms'] = max(r[name + '_max_ms'], elapsed)
             r['max_solver_violation'] = max(r['max_solver_violation'], result.solver.violation)
             results[name] = result.command.velocity
+            if name == 'native':
+                box = result.solver.detail == 'WBC box optimum'
+                if box:
+                    r['box_solves'] += 1
+                    r['max_box_updates'] = max(r['max_box_updates'], result.solver.iterations)
         lo, hi = self.limits.velocity_bounds(state, dt)
         costs = {}
         for name, velocity in results.items():
@@ -76,6 +86,11 @@ class Case:
             assert violation <= 1e-6, (name, violation)
             r['max_physical_violation'] = max(r['max_physical_violation'], violation)
             residual = jac @ velocity - task.target_velocity
+            if name == 'native' and box:
+                gradient = jac.T @ (task.weight * residual) + .01 * velocity + .02 * (velocity - state.v)
+                gap = float(np.max(np.abs(velocity - np.clip(velocity - gradient, lo, hi))))
+                assert gap <= 1e-9 and np.isfinite(gradient).all(), (k, gap)
+                r['max_box_projected_gradient'] = max(r['max_box_projected_gradient'], gap)
             costs[name] = .5 * (np.dot(task.weight * residual, residual)
                                 + .01 * np.dot(velocity, velocity)
                                 + .02 * np.sum((velocity - state.v)**2))
@@ -84,12 +99,13 @@ class Case:
         assert difference <= 3e-5 and cost_difference <= 1e-6, (difference, cost_difference)
         r['max_velocity_difference'] = max(r['max_velocity_difference'], difference)
         r['max_normalized_objective_difference'] = max(r['max_normalized_objective_difference'], cost_difference)
-        self.state = RobotState(state.q + dt * results['python'], results['python'], state.stamp + dt)
+        applied = results[self.integrate]
+        self.state = RobotState(state.q + dt * applied, applied, state.stamp + dt)
         r['max_abs_position'] = max(r['max_abs_position'], float(np.max(np.abs(self.state.q))))
         r['steps'] += 1
 
 
-def run(seconds, output, joints, seed):
+def run(seconds, output, joints, seed, *, integrate='python', paced=False):
     if not np.isfinite(seconds) or seconds <= 0 or not joints or min(joints) < 1:
         raise ValueError('duration and joint counts must be positive')
     import wholebodyx_native
@@ -97,16 +113,26 @@ def run(seconds, output, joints, seed):
     paths += list((ROOT / 'cpp').glob('*.*')) + list((ROOT / 'include/wholebodyx').glob('*.hpp'))
     paths += [ROOT / 'bindings/module.cpp', ROOT / 'CMakeLists.txt', Path(wholebodyx_native.__file__).resolve()]
     hashes = source_hashes(ROOT, paths)
-    cases = [Case(n, seed) for n in joints]
+    cases = [Case(n, seed, integrate) for n in joints]
     report = dict(status='running', requested_wall_s=seconds, seed=seed, joints=joints,
+                  integrate=integrate, paced=paced, pacing_resets=0,
                   dt=.01, steps=0, initial_rss_kib=rss_kib(), max_sampled_rss_kib=rss_kib(),
                   rss_sample_period_s=30., source_sha256=hashes, cases={})
-    started = heartbeat = time.monotonic()
+    started = heartbeat = next_round = time.monotonic()
     try:
         while time.monotonic() - started < seconds:
             cases[report['steps'] % len(cases)].step()
             report['steps'] += 1
             now = time.monotonic()
+            if paced and report['steps'] % len(cases) == 0:
+                next_round += cases[0].dt
+                delay = min(next_round, started + seconds) - now
+                if delay > 0:
+                    time.sleep(delay)
+                elif now < started + seconds:
+                    # Do not replay missed rounds in a burst.
+                    next_round = now
+                    report['pacing_resets'] += 1
             if now - heartbeat >= 30:
                 heartbeat = now
                 rss = rss_kib()
@@ -133,6 +159,9 @@ if __name__ == '__main__':
     parser.add_argument('--seconds', type=float, default=3600)
     parser.add_argument('--joints', nargs='+', type=int, default=[1, 6, 19, 30])
     parser.add_argument('--seed', type=int, default=20261022)
+    parser.add_argument('--integrate', choices=('python', 'native'), default='python',
+                        help='controller whose commands drive the next measurement')
+    parser.add_argument('--paced', action='store_true', help='target one round of all cases per 10 ms')
     parser.add_argument('--output', type=Path, default=Path('/tmp/wholebodyx-wbc-soak.json'))
     args = parser.parse_args()
-    run(args.seconds, args.output, args.joints, args.seed)
+    run(args.seconds, args.output, args.joints, args.seed, integrate=args.integrate, paced=args.paced)

@@ -43,10 +43,20 @@ def _state(module, state):
     return module.RobotState(state.q, state.v, state.stamp)
 
 
-def _result(result):
+def _result(result, command=None):
+    if not result.success:
+        solution = None
+    elif command is None:
+        solution = array(result.x, 1, "solution")
+    else:
+        # KinematicWBC copies the accepted, bound-corrected solution into
+        # the command. VelocityCommand already validated that vector. Keep
+        # the diagnostic snapshot independent, including its array metadata.
+        solution = command.velocity.copy()
+        solution.setflags(write=False)
     return QPResult(
         result.status,
-        array(result.x, 1, "solution") if result.success else None,
+        solution,
         result.iterations,
         result.violation,
         result.detail,
@@ -96,7 +106,7 @@ class NativeWBC:
             if native_command is not None
             else None
         )
-        return ControlResult(_result(native_result.solver), command)
+        return ControlResult(_result(native_result.solver, command), command)
 
 
 class _NativeMPC:

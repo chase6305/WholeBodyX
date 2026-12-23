@@ -29,6 +29,35 @@ def test_native_python_formulations_and_solutions(backend):
                                    py_m.solve(state, goal).plan.positions, atol=2e-6)
 
 
+@pytest.mark.parametrize("scale", [1., 2.**28])
+def test_native_wbc_diagnostics_are_independent_snapshots(scale):
+    pytest.importorskip("wholebodyx_native")
+    from wholebodyx.native import NativeWBC
+
+    bounds = JointLimits([-2., -2.], [2., 2.], [1., 1.])
+    controller = NativeWBC(bounds, regularization=1.)
+    state = RobotState([0., 0.], [0., 0.])
+    task = LinearTask([[1., 1.], [1., 0.], [0., 1.]], [0., 4., .1 / scale], [scale] * 3)
+    result = controller.step(state, [task], .1)
+    assert result.solver.success and result.command is not None
+    velocity, solution = result.command.velocity, result.solver.x
+    expected = velocity.copy()
+    np.testing.assert_array_equal(solution, expected)
+    assert not np.shares_memory(velocity, solution)
+    assert not velocity.flags.writeable and not solution.flags.writeable
+    solution.shape = (2, 1)
+    solution.setflags(write=True)
+    solution[:] = np.nan
+    np.testing.assert_array_equal(velocity, expected)
+    controller.reset()
+    repeated = controller.step(state, [task], .1)
+    np.testing.assert_allclose(repeated.solver.x, expected, rtol=0., atol=1e-6)
+
+    bad_state = RobotState([3., 0.], [0., 0.])
+    rejected = controller.step(bad_state, [task], .1)
+    assert rejected.command is None and rejected.solver.x is None
+
+
 def test_braking_boundary_formulations_and_commands_match(backend):
     if backend[0] is KinematicWBC:
         return
