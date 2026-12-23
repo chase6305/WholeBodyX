@@ -161,3 +161,16 @@ def test_validation_keeps_interior_zmp_controls():
     plan = CoMPlan(states, np.zeros((1, 2)), 0., 1., .8, 9.81)
     mpc = CoMPreviewMPC(np.array(SUPPORT) * .8, .8, margin=0.)
     assert mpc.validate_plan(plan) == pytest.approx(.4 * .8 / 9.81 + .2 / 3 - .08)
+
+
+def test_zmp_map_materializes_an_independent_writable_copy():
+    planner = CoMPreviewMPC(SUPPORT, .83, horizon=23)
+    assert "zmp_map" not in vars(planner)
+    n = planner.horizon
+    fixed = planner.problem._constraint[10*n:-len(planner.normals)]
+    expected = np.kron(planner.z_control, planner.normals)
+    np.testing.assert_array_equal(fixed, expected)
+    np.testing.assert_array_equal(planner.zmp_map, expected)
+    assert planner.zmp_map is planner.zmp_map
+    planner.zmp_map.fill(0.)
+    np.testing.assert_array_equal(fixed, expected)

@@ -6,6 +6,7 @@ centroidal momentum or contact-switching model.
 """
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Protocol
 from weakref import ref
 
@@ -173,11 +174,18 @@ class CoMPreviewMPC:
         self._direct_solves = self._interior_solves = self._qp_solves = 0
         self._prepare()
 
+    @cached_property
+    def zmp_map(self):
+        # Preserve the writable diagnostic array without retaining a second
+        # full copy of the support rows during normal planning.
+        return self._zmp_rows.copy()
+
     def _prepare(self):
         n = self.horizon
-        start, control = np.eye(3), np.zeros((3, n))
-        starts, controls, z_starts, z_controls = [], [], [], []
-        v_starts, v_controls = [], []
+        starts = np.empty((n + 1, 3, 3))
+        controls = np.empty((n + 1, 3, n))
+        starts[0] = np.eye(3)
+        controls[0] = 0.
         dt = self.dt
         height_ratio = self.height / self.gravity
         transition = np.array([[1.0, dt, 0.5 * dt**2], [0.0, 1.0, dt], [0.0, 0.0, 1.0]])
@@ -196,27 +204,37 @@ class CoMPreviewMPC:
             (np.array([0.0, 1.0, dt]), 0.5 * dt**2),
         )
         for k in range(n):
-            for coefficients, jerk_coefficient in zmp_coefficients:
-                z_starts.append(coefficients @ start)
-                z_map = coefficients @ control
-                z_map[k] += jerk_coefficient
-                z_controls.append(z_map)
-            for coefficients, jerk_coefficient in velocity_coefficients:
-                v_starts.append(coefficients @ start)
-                v_map = coefficients @ control
-                v_map[k] += jerk_coefficient
-                v_controls.append(v_map)
-            start, control = transition @ start, transition @ control
-            control[:, k] += injection
-            starts.append(start.copy())
-            controls.append(control.copy())
-        self.state_start, self.state_control = np.asarray(starts), np.asarray(controls)
-        self.z_start, self.z_control = np.asarray(z_starts), np.asarray(z_controls)
-        self.v_start, self.v_control = np.asarray(v_starts), np.asarray(v_controls)
-        self.position_map = np.kron(self.state_control[:, 0], np.eye(2))
-        self.velocity_map = np.kron(self.state_control[:, 1], np.eye(2))
-        self.acceleration_map = np.kron(self.state_control[:, 2], np.eye(2))
-        self.zmp_map = np.kron(self.z_control, self.normals)
+            starts[k + 1] = transition @ starts[k]
+            controls[k + 1] = transition @ controls[k]
+            controls[k + 1, :, k] += injection
+        self.state_start, self.state_control = starts[1:], controls[1:]
+
+        def bernstein_maps(points):
+            # Batch over intervals while keeping each control point in
+            # exactly the same order as the corresponding constraint rows.
+            width = len(points)
+            offset = np.empty((n * width, 3))
+            response = np.empty((n * width, n))
+            for i, (coefficients, jerk) in enumerate(points):
+                offset[i::width] = coefficients @ starts[:-1]
+                block = response[i::width]
+                block[:] = coefficients @ controls[:-1]
+                block.flat[::n + 1] += jerk
+            return offset, response
+
+        self.z_start, self.z_control = bernstein_maps(zmp_coefficients)
+        self.v_start, self.v_control = bernstein_maps(velocity_coefficients)
+
+        def planar_map(response):
+            # Each jerk axis influences only its own state components.
+            result = np.zeros((2 * len(response), 2 * n))
+            result[::2, ::2] = response
+            result[1::2, 1::2] = response
+            return result
+
+        self.position_map = planar_map(self.state_control[:, 0])
+        self.velocity_map = planar_map(self.state_control[:, 1])
+        self.acceleration_map = planar_map(self.state_control[:, 2])
         hessian = (
             1000 * self.position_map.T @ self.position_map
             + 10 * self.velocity_map.T @ self.velocity_map
@@ -225,16 +243,20 @@ class CoMPreviewMPC:
         capture = np.array([1.0, np.sqrt(self.height / self.gravity), 0.0])
         self.capture_start = capture @ self.state_start[-1]
         self.capture_control = np.kron((capture @ self.state_control[-1])[None], self.normals)
-        constraint = np.vstack(
-            (
-                np.eye(2 * n),
-                np.kron(self.v_control, np.eye(2)),
-                self.acceleration_map,
-                self.zmp_map,
-                self.capture_control,
-            )
-        )
+        edges = len(self.normals)
+        constraint = np.empty((10 * n + (4 * n + 1) * edges, 2 * n))
+        constraint[:2*n] = np.eye(2 * n)
+        constraint[2*n:8*n] = planar_map(self.v_control)
+        constraint[8*n:10*n] = self.acceleration_map
+        # Write kron(z_control, normals) into the final row block directly.
+        support = constraint[10*n:-edges].reshape(4*n, edges, n, 2)
+        for axis in range(2):
+            np.multiply(self.z_control[:, None, :], self.normals[None, :, axis, None],
+                        out=support[..., axis])
+        constraint[-edges:] = self.capture_control
         self.problem = _FixedQP(hessian / 1000.0, constraint)
+        self._zmp_rows = self.problem._constraint[10*n:-edges]
+        self.__dict__.pop("zmp_map", None)
         self._unconstrained_factor = None
         self._coordinates = None
         self._unconstrained_keys = (self.problem._hessian_key, self.problem._constraint_key)
