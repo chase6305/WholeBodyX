@@ -353,7 +353,7 @@ class CoMPreviewMPC:
         if not free:
             if self.horizon < 20:
                 return None
-            decision = _interior_decision(self, problem)
+            decision = _interior_decision(self, problem, initial, stamp)
             if decision is None:
                 return None
         # Independently evaluate the returned physical trajectory, including

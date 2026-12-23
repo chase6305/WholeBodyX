@@ -62,7 +62,7 @@ class _PreviewCoordinates:
         return normal
 
 
-def _certified(problem, decision, dual, *, refine=False):
+def _certified(problem, decision, dual):
     """Evaluate the original QP, independent of the transformed rollout."""
     if not np.isfinite(dual).all() or (dual < 0).any():
         return False
@@ -80,26 +80,64 @@ def _certified(problem, decision, dual, *, refine=False):
     # OSQP reads the upper triangle of the original Hessian.
     cost = dsymv(1., problem.hessian.T, decision, lower=True)
     stationarity = cost + problem.gradient + problem.constraint.T @ signed
-    if np.abs(stationarity).max() <= 1e-8:
-        return True
-    if not refine or not np.isfinite(stationarity).all():
-        return False
+    return np.abs(stationarity).max() <= 1e-8
 
-    # Very small slacks can make the Newton system ill-conditioned.
-    # Correct only the multipliers of likely active rows. The trajectory
-    # stays fixed and the adjusted multipliers must pass every check again.
-    active = np.flatnonzero(dual > 1e-5)
-    if not len(active):
-        return False
-    normals = problem.constraint[active % len(values)]
-    normals[active >= len(values)] *= -1
-    correction, *_ = lstsq(normals.T, -stationarity, lapack_driver="gelsy")
+
+def _refine(problem, transform, x, dual, stationarity):
+    """Reduce the stationarity error without moving along active normals."""
+    active = np.flatnonzero(dual > 1e-6)
+    if not len(active) or not np.isfinite(stationarity).all():
+        return None
+    rows = len(problem.upper)
+    normals = problem.constraint[active % rows]
+    normals[active >= rows] *= -1
+    for axis in range(2):
+        normals[:, axis::2] = normals[:, axis::2] @ transform
+
+    # In identity-cost coordinates the residual of this least-squares
+    # projection is tangent to the selected faces. Use it to correct x.
+    change, *_ = lstsq(normals.T, -stationarity, lapack_driver="gelsy")
     adjusted = dual.copy()
-    adjusted[active] += correction
-    return _certified(problem, decision, adjusted)
+    adjusted[active] += change
+    corrected = x - (stationarity + normals.T @ change)
+    decision = (transform @ corrected.reshape(-1, 2)).ravel()
+    return decision if _certified(problem, decision, adjusted) else None
 
 
-def _interior_decision(planner, problem):
+def _initial_jerks(initial, dt, horizon):
+    """Minimum-norm jerk sequence that brings velocity and acceleration to zero."""
+    # Sum(j) and the first moment of j determine terminal acceleration and
+    # velocity. The minimum-norm solution is affine in the step index.
+    count = max(2, round(min(horizon, .8 / dt)))
+    duration = count * dt
+    index = np.arange(count) - .5 * (count - 1)
+    slope = 12 * (initial[1] + .5 * duration * initial[2]) / (dt * duration * (count**2 - 1))
+    jerks = np.zeros((horizon, 2))
+    jerks[:count] = index[:, None] * slope - initial[2] / duration
+    return jerks
+
+
+def _starts(planner, initial, stamp):
+    """Prefer an on-time shift. Always have a history-independent seed."""
+    previous = planner.last_plan
+    if (previous is not None
+            and len(previous.jerks) == planner.horizon
+            and abs(float(stamp) - previous.stamp - planner.dt) <= 1e-6 * planner.dt
+            and np.abs(previous.states[1] - initial).max() <= 1e-6):
+        shifted = np.zeros_like(previous.jerks)
+        shifted[:-1] = previous.jerks[1:]
+        yield planner._unconstrained_factor @ shifted.ravel(), .001
+
+    # Without a matching plan, a zero-jerk rollout can drift far outside
+    # support. Start from a stopping sequence and retry with larger initial
+    # multipliers if the Newton system becomes ill-conditioned.
+    jerks = _initial_jerks(initial, planner.dt, planner.horizon)
+    start = planner._unconstrained_factor @ jerks.ravel()
+    yield start.copy(), .001
+    yield start, .01
+
+
+def _interior_decision(planner, problem, initial, stamp):
     """Try only the certified preview model. None requests normal QP fallback."""
     # Jerk, three velocity controls and acceleration have two-sided bounds.
     paired = 10 * planner.horizon
@@ -118,12 +156,20 @@ def _interior_decision(planner, problem):
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
             if planner._coordinates is None:
                 planner._coordinates = _PreviewCoordinates(planner)
-            return _predict_correct(planner._coordinates, problem, bounds)
+            for start, barrier in _starts(planner, initial, stamp):
+                try:
+                    decision = _predict_correct(planner._coordinates, problem, bounds,
+                                                start, barrier)
+                except (FloatingPointError, np.linalg.LinAlgError):
+                    continue
+                if decision is not None:
+                    return decision
+            return None
     except (FloatingPointError, np.linalg.LinAlgError):
         return None
 
 
-def _predict_correct(model, problem, bounds):
+def _predict_correct(model, problem, bounds, start, barrier):
     rows = len(problem.upper)
     paired = 2 * model.pairs
 
@@ -138,12 +184,23 @@ def _predict_correct(model, problem, bounds):
         return model.transpose(weights)
 
     gradient = (model.transform.T @ problem.gradient.reshape(-1, 2)).ravel()
-    x = np.zeros_like(gradient)
+    x = start
     # Leave roundoff room at active faces. Acceptance uses unshifted bounds.
     target = bounds - 1e-12
-    slack = np.maximum(.01, target)
-    dual = .001 / slack
-    for _ in range(30):
+    # A tiny time offset at the next sample changes v + dt*a/2 even
+    # with perfect tracking. Keep extra room on both velocity faces.
+    velocity = slice(len(x), 4 * len(x))
+    target[velocity] -= 1e-10
+    target[rows + velocity.start:rows + velocity.stop] -= 1e-10
+    # These already checked constant rows have zero response. A measured
+    # state on its bound need not be strictly interior for the Newton solve.
+    n = model.pairs // 5
+    target[2*n:2*n+4] = 1.
+    target[rows+2*n:rows+2*n+4] = 1.
+    target[paired:paired + len(model.normals)] = 1.
+    slack = np.maximum(.01, target - apply(x))
+    dual = barrier / slack
+    for _ in range(40):
         primal = apply(x) - target + slack
         stationarity = x + gradient + transpose(dual)
         gap = slack @ dual
@@ -151,8 +208,11 @@ def _predict_correct(model, problem, bounds):
             return None
         if gap <= 1e-9:
             decision = (model.transform @ x.reshape(-1, 2)).ravel()
-            if _certified(problem, decision, dual, refine=gap <= 1e-12):
+            if _certified(problem, decision, dual):
                 return decision
+            refined = _refine(problem, model.transform, x, dual, stationarity)
+            if refined is not None:
+                return refined
 
         # Eliminate the slack and multiplier steps. Both Newton directions
         # share the same factor of I + G.T diag(dual/slack) G.

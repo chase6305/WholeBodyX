@@ -120,20 +120,68 @@ def test_infeasible_initial_zmp_skips_trial_and_clears_plan():
     assert planner._qp_solves == 1 and planner.last_plan is None
 
 
-def test_multiplier_refinement_preserves_primal_and_rechecks_dual_sign():
-    from wholebodyx._preview_qp import _certified
+def test_refinement_rechecks_dual_sign_and_inactive_bounds():
+    from wholebodyx._preview_qp import _refine
     from wholebodyx.qp import QuadraticProgram
 
-    def problem(gradient):
-        return QuadraticProgram(np.eye(1), np.array([gradient]), np.eye(1),
-                                np.array([-1.]), np.array([1.]))
+    def refine(gradient):
+        qp = QuadraticProgram(np.eye(2), np.array(gradient), np.eye(2),
+                              -np.ones(2), np.ones(2))
+        x = np.array([1., 0.])
+        dual = np.array([1.000001, 0., 0., 0.])
+        stationarity = x + qp.gradient + dual[:2]
+        result = _refine(qp, np.eye(1), x, dual, stationarity)
+        np.testing.assert_array_equal(x, [1., 0.])
+        np.testing.assert_array_equal(dual, [1.000001, 0., 0., 0.])
+        return result
 
-    at_upper = np.ones(1)
-    dual = np.array([1.000001, 0.])
-    assert not _certified(problem(-2.), at_upper, dual)
-    assert _certified(problem(-2.), at_upper, dual, refine=True)
-    # A negative upper-bound multiplier would cancel the residual here.
-    assert not _certified(problem(0.), at_upper, dual, refine=True)
-    assert not _certified(problem(-2.), np.nextafter(at_upper, np.inf), dual, refine=True)
-    np.testing.assert_array_equal(at_upper, [1.])
-    np.testing.assert_array_equal(dual, [1.000001, 0.])
+    np.testing.assert_allclose(refine([-2., -.01]), [1., .01])
+    assert refine([0., -.01]) is None  # negative multiplier
+    assert refine([-2., -2.]) is None  # exceeds the second upper bound
+
+
+@pytest.mark.parametrize("dt, horizon", [(.02, 20), (.1, 60), (.15, 100), (.5, 20)])
+def test_interior_seed_stops_measured_motion(dt, horizon):
+    from wholebodyx._preview_qp import _initial_jerks
+
+    initial = np.array([[.05, .01], [-.14, .09], [.36, -.2]])
+    v, a = initial[1:]
+    for jerk in _initial_jerks(initial, dt, horizon):
+        v = v + dt*a + .5*dt**2*jerk
+        a = a + dt*jerk
+    np.testing.assert_allclose([v, a], 0., atol=1e-13)
+
+
+def test_retry_starts_with_fresh_jerks_and_keeps_qp_fallback(monkeypatch):
+    from wholebodyx import _preview_qp
+
+    planner = CoMPreviewMPC(SUPPORT, .8)
+    starts = []
+
+    def fail(model, problem, bounds, start, barrier):
+        starts.append(start.copy())
+        start.fill(np.nan)
+        raise np.linalg.LinAlgError("injected")
+
+    monkeypatch.setattr(_preview_qp, "_predict_correct", fail)
+    plan = planner.plan([0., 0.], [.02, -.01], [.05, .03], np.tile([.08, .04], (20, 1)))
+    assert len(starts) == 2
+    np.testing.assert_array_equal(starts[0], starts[1])
+    assert np.isfinite(starts[1]).all()
+    assert planner._qp_solves == 1 and planner.validate_plan(plan) <= 1e-6
+
+
+def test_shift_requires_matching_time_and_state():
+    from wholebodyx._preview_qp import _starts
+
+    planner = CoMPreviewMPC(SUPPORT, .8)
+    first = planner.plan(*np.zeros((3, 2)), np.tile([.08, .06], (20, 1)), stamp=1.)
+    state = first.states[1]
+    shifted = np.vstack((first.jerks[1:], [0., 0.]))
+    candidates = list(_starts(planner, state, 1.1))
+    np.testing.assert_allclose(candidates[0][0], planner._unconstrained_factor @ shifted.ravel())
+    assert len(candidates) == 3
+    assert len(list(_starts(planner, state, 1.05))) == 2
+    assert len(list(_starts(planner, state + .002, 1.1))) == 2
+    planner.reset()
+    assert len(list(_starts(planner, state, 1.1))) == 2
