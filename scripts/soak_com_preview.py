@@ -25,7 +25,7 @@ class Case:
         support = np.array([[-.12, -.09], [.12, -.09], [.12, .09], [-.12, .09]]) @ rotation.T
         self.planner = planner_factory(support, .8, horizon=horizon)
         self.report = dict(horizon=horizon, mode=mode, seed=seed, planner=planner_factory.__name__,
-            attempts=0, accepted=0, direct_accepts=0, backend_calls=0, resets=0,
+            attempts=0, accepted=0, direct_accepts=0, interior_accepts=0, backend_calls=0, resets=0,
             injected_infeasible=0, rejected_initial=0, cold_recoveries=0, rejected_cold=0,
             witnesses=0, max_physical_violation=0., max_direct_stationarity=0.,
             max_objective=0., max_plan_attempt_ms=0., rejection_samples=[])
@@ -52,11 +52,13 @@ class Case:
     def _call(self, initial, targets, velocities, stamp):
         planner, r = self.planner, self.report
         before_direct = getattr(planner, '_direct_solves', 0)
+        before_interior = getattr(planner, '_interior_solves', 0)
         before_backend = getattr(planner, '_qp_solves', 0)
         try:
             plan = planner.plan(*initial, targets, stamp=stamp, target_velocities=velocities)
         finally:
             r['direct_accepts'] += max(0, getattr(planner, '_direct_solves', 0)-before_direct)
+            r['interior_accepts'] += max(0, getattr(planner, '_interior_solves', 0)-before_interior)
             r['backend_calls'] += max(0, getattr(planner, '_qp_solves', 0)-before_backend)
         used_direct = getattr(planner, '_direct_solves', 0) > before_direct
         violation = planner.validate_plan(plan)
@@ -72,9 +74,9 @@ class Case:
         r['max_physical_violation'] = max(r['max_physical_violation'], violation)
         return plan
 
-    def step(self):
-        planner, rng, r = self.planner, self.rng, self.report
-        k, n = r['attempts'], planner.horizon
+    def next_input(self, k):
+        """Advance the seeded stream without requiring earlier solves."""
+        rng, n = self.rng, self.planner.horizon
         initial = rng.uniform(-.01, .01, (3, 2))
         phase = k*.03 + np.arange(n)*.1
         active = self.mode == 'active' or (self.mode == 'mixed' and (k//8) % 2 == 1)
@@ -85,7 +87,13 @@ class Case:
         else:
             targets = initial[0] + np.column_stack((.01*np.sin(phase), .01*np.cos(phase)))
             velocities = np.column_stack((.01*np.cos(phase), -.01*np.sin(phase)))
-        self.current_input = (initial, targets, velocities)
+        return initial, targets, velocities
+
+    def step(self):
+        planner, r = self.planner, self.report
+        k = r['attempts']
+        self.current_input = self.next_input(k)
+        initial, targets, velocities = self.current_input
         self._witness(initial)
         if k and k % 197 == 0:
             try:

@@ -15,6 +15,7 @@ from scipy.spatial import ConvexHull
 
 from .qp import (OSQPSolver, _FixedQP, _immutable, _immutable_matrix_key,
                  _same_immutable_key, _OSQP_SOLVE)
+from ._preview_qp import _interior_decision
 from .mpc import _time_window
 from .types import _snapshot, array
 
@@ -169,7 +170,7 @@ class CoMPreviewMPC:
         self._default_solver_ref = ref(self.solver)
         self.last_plan = None
         self.replans = 0
-        self._direct_solves = self._qp_solves = 0
+        self._direct_solves = self._interior_solves = self._qp_solves = 0
         self._prepare()
 
     def _prepare(self):
@@ -235,6 +236,7 @@ class CoMPreviewMPC:
         )
         self.problem = _FixedQP(hessian / 1000.0, constraint)
         self._unconstrained_factor = None
+        self._coordinates = None
         self._unconstrained_keys = (self.problem._hessian_key, self.problem._constraint_key)
         if self.unconstrained_fast_path:
             try:
@@ -253,7 +255,7 @@ class CoMPreviewMPC:
         self.solver.reset()
         self.last_plan = None
         self.replans = 0
-        self._direct_solves = self._qp_solves = 0
+        self._direct_solves = self._interior_solves = self._qp_solves = 0
 
     def validate_plan(self, plan):
         """Independent physical validation, including complete interval curves.
@@ -295,8 +297,8 @@ class CoMPreviewMPC:
         states = np.concatenate((initial[None], nominal + self.state_control @ jerks))
         return CoMPlan(states, jerks, float(stamp), self.dt, self.height, self.gravity)
 
-    def _unconstrained_plan(self, problem, initial, nominal, stamp):
-        """Accept the unique free optimum only for a certified, feasible model."""
+    def _fast_plan(self, problem, initial, nominal, stamp):
+        """Try fast candidates only for the original certified model and solver."""
         factor = self._unconstrained_factor
         if (
             factor is None
@@ -319,18 +321,22 @@ class CoMPreviewMPC:
                                  overwrite_b=True, check_finite=False)
         # The certified model starts with the jerk identity block. Avoid a
         # full matrix-vector product when this box already rejects the point.
-        if (not np.isfinite(decision).all()
-                or not (decision >= problem.lower[:decision.size]).all()
-                or not (decision <= problem.upper[:decision.size]).all()):
+        if not np.isfinite(decision).all():
             return None
-        with np.errstate(over="ignore", invalid="ignore"):
-            values = problem.constraint @ decision
-        if (
-            not np.isfinite(values).all()
-            or not (values >= problem.lower).all()
-            or not (values <= problem.upper).all()
-        ):
-            return None
+        free = (decision >= problem.lower[:decision.size]).all() and (
+            decision <= problem.upper[:decision.size]
+        ).all()
+        if free:
+            with np.errstate(over="ignore", invalid="ignore"):
+                values = problem.constraint @ decision
+            free = (np.isfinite(values).all() and (values >= problem.lower).all()
+                    and (values <= problem.upper).all())
+        if not free:
+            if self.horizon < 20:
+                return None
+            decision = _interior_decision(self, problem)
+            if decision is None:
+                return None
         # Independently evaluate the returned physical trajectory, including
         # Bernstein interval bounds and terminal capture, before bypassing QP.
         try:
@@ -340,7 +346,10 @@ class CoMPreviewMPC:
             return None
         if not np.isfinite(violation) or not 0 <= violation <= 1e-6:
             return None
-        self._direct_solves += 1
+        if free:
+            self._direct_solves += 1
+        else:
+            self._interior_solves += 1
         return plan
 
     def plan(self, position, velocity, acceleration, targets, stamp=0.0, *, target_velocities=None):
@@ -380,7 +389,7 @@ class CoMPreviewMPC:
         np.subtract(self.offsets, support, out=upper[support_start:capture_start].reshape(support.shape))
         upper[capture_start:] = self.offsets - self.normals @ (self.capture_start @ initial)
         problem = self.problem.problem(gradient / 1000.0, lower, upper)
-        plan = self._unconstrained_plan(problem, initial, nominal, stamp)
+        plan = self._fast_plan(problem, initial, nominal, stamp)
         if plan is None:
             self._qp_solves += 1
             result = self.solver.solve(problem)
