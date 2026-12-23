@@ -118,3 +118,22 @@ def test_infeasible_initial_zmp_skips_trial_and_clears_plan():
         planner.plan([.4, 0.], zero, zero, np.zeros((20, 2)))
     assert planner._coordinates is None
     assert planner._qp_solves == 1 and planner.last_plan is None
+
+
+def test_multiplier_refinement_preserves_primal_and_rechecks_dual_sign():
+    from wholebodyx._preview_qp import _certified
+    from wholebodyx.qp import QuadraticProgram
+
+    def problem(gradient):
+        return QuadraticProgram(np.eye(1), np.array([gradient]), np.eye(1),
+                                np.array([-1.]), np.array([1.]))
+
+    at_upper = np.ones(1)
+    dual = np.array([1.000001, 0.])
+    assert not _certified(problem(-2.), at_upper, dual)
+    assert _certified(problem(-2.), at_upper, dual, refine=True)
+    # A negative upper-bound multiplier would cancel the residual here.
+    assert not _certified(problem(0.), at_upper, dual, refine=True)
+    assert not _certified(problem(-2.), np.nextafter(at_upper, np.inf), dual, refine=True)
+    np.testing.assert_array_equal(at_upper, [1.])
+    np.testing.assert_array_equal(dual, [1.000001, 0.])

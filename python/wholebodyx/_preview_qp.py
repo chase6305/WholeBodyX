@@ -1,7 +1,7 @@
 """Bounded predictor-corrector trial for the condensed CoM preview QP."""
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve, solve_triangular
+from scipy.linalg import cho_factor, cho_solve, lstsq, solve_triangular
 from scipy.linalg.blas import dsymv
 
 
@@ -62,7 +62,7 @@ class _PreviewCoordinates:
         return normal
 
 
-def _certified(problem, decision, dual):
+def _certified(problem, decision, dual, *, refine=False):
     """Evaluate the original QP, independent of the transformed rollout."""
     if not np.isfinite(dual).all() or (dual < 0).any():
         return False
@@ -73,12 +73,30 @@ def _certified(problem, decision, dual):
     upper, lower = dual[:len(values)], dual[len(values):]
     gap = (problem.upper - values) @ upper
     gap += (values[:len(lower)] - problem.lower[:len(lower)]) @ lower
+    if not 0 <= gap <= 1e-9:
+        return False
     signed = upper.copy()
     signed[:len(lower)] -= lower
     # OSQP reads the upper triangle of the original Hessian.
     cost = dsymv(1., problem.hessian.T, decision, lower=True)
     stationarity = cost + problem.gradient + problem.constraint.T @ signed
-    return gap <= 1e-9 and np.abs(stationarity).max() <= 1e-8
+    if np.abs(stationarity).max() <= 1e-8:
+        return True
+    if not refine or not np.isfinite(stationarity).all():
+        return False
+
+    # Very small slacks can make the Newton system ill-conditioned.
+    # Correct only the multipliers of likely active rows. The trajectory
+    # stays fixed and the adjusted multipliers must pass every check again.
+    active = np.flatnonzero(dual > 1e-5)
+    if not len(active):
+        return False
+    normals = problem.constraint[active % len(values)]
+    normals[active >= len(values)] *= -1
+    correction, *_ = lstsq(normals.T, -stationarity, lapack_driver="gelsy")
+    adjusted = dual.copy()
+    adjusted[active] += correction
+    return _certified(problem, decision, adjusted)
 
 
 def _interior_decision(planner, problem):
@@ -131,9 +149,9 @@ def _predict_correct(model, problem, bounds):
         gap = slack @ dual
         if not np.isfinite(gap) or gap <= 0:
             return None
-        if gap <= 1e-9 and np.abs(stationarity).max() <= 1e-8:
+        if gap <= 1e-9:
             decision = (model.transform @ x.reshape(-1, 2)).ravel()
-            if _certified(problem, decision, dual):
+            if _certified(problem, decision, dual, refine=gap <= 1e-12):
                 return decision
 
         # Eliminate the slack and multiplier steps. Both Newton directions
