@@ -185,3 +185,18 @@ def test_shift_requires_matching_time_and_state():
     assert len(list(_starts(planner, state + .002, 1.1))) == 2
     planner.reset()
     assert len(list(_starts(planner, state, 1.1))) == 2
+
+
+def test_original_units_refinement_recovers_scaled_stationarity():
+    from wholebodyx._preview_qp import _refine
+    from wholebodyx.qp import QuadraticProgram
+
+    # A transformed residual rounded down to zero cannot account for the
+    # multiplier error. The original QP still exposes it at the active face.
+    problem = QuadraticProgram(np.eye(2), np.array([-2., 0.]), np.eye(2),
+                               -np.ones(2), np.ones(2))
+    x = np.array([1., 0.])
+    dual = np.array([1.000001, 0., 0., 0.])
+    result = _refine(problem, np.eye(1), x, dual, np.zeros(2))
+    np.testing.assert_array_equal(result, x)
+    np.testing.assert_array_equal(dual, [1.000001, 0., 0., 0.])

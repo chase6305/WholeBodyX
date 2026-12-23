@@ -75,12 +75,16 @@ def _certified(problem, decision, dual):
     gap += (values[:len(lower)] - problem.lower[:len(lower)]) @ lower
     if not 0 <= gap <= 1e-9:
         return False
-    signed = upper.copy()
-    signed[:len(lower)] -= lower
+    return np.abs(_stationarity(problem, decision, dual)).max() <= 1e-8
+
+
+def _stationarity(problem, decision, dual):
+    rows = len(problem.upper)
+    signed = dual[:rows].copy()
+    signed[:len(dual) - rows] -= dual[rows:]
     # OSQP reads the upper triangle of the original Hessian.
     cost = dsymv(1., problem.hessian.T, decision, lower=True)
-    stationarity = cost + problem.gradient + problem.constraint.T @ signed
-    return np.abs(stationarity).max() <= 1e-8
+    return cost + problem.gradient + problem.constraint.T @ signed
 
 
 def _refine(problem, transform, x, dual, stationarity):
@@ -101,6 +105,20 @@ def _refine(problem, transform, x, dual, stationarity):
     adjusted[active] += change
     corrected = x - (stationarity + normals.T @ change)
     decision = (transform @ corrected.reshape(-1, 2)).ravel()
+    if _certified(problem, decision, adjusted):
+        return decision
+
+    # On long horizons tiny residuals in transformed coordinates can be
+    # amplified in jerk units. Keep the original primal point and fit its
+    # multipliers directly against the untransformed stationarity residual.
+    decision = (transform @ x.reshape(-1, 2)).ravel()
+    residual = _stationarity(problem, decision, dual)
+    if not np.isfinite(residual).all():
+        return None
+    normals = problem.constraint[active % rows]
+    normals[active >= rows] *= -1
+    change, *_ = lstsq(normals.T, -residual, lapack_driver="gelsy")
+    adjusted[active] = dual[active] + change
     return decision if _certified(problem, decision, adjusted) else None
 
 
@@ -129,12 +147,12 @@ def _starts(planner, initial, stamp):
         yield planner._unconstrained_factor @ shifted.ravel(), .001
 
     # Without a matching plan, a zero-jerk rollout can drift far outside
-    # support. Start from a stopping sequence and retry with larger initial
+    # support. Start from a stopping sequence and retry with smaller initial
     # multipliers if the Newton system becomes ill-conditioned.
     jerks = _initial_jerks(initial, planner.dt, planner.horizon)
     start = planner._unconstrained_factor @ jerks.ravel()
     yield start.copy(), .001
-    yield start, .01
+    yield start, .0001
 
 
 def _interior_decision(planner, problem, initial, stamp):
