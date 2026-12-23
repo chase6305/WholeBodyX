@@ -6,6 +6,8 @@ centroidal momentum or contact-switching model.
 """
 
 from dataclasses import dataclass
+from functools import cached_property
+from math import isfinite
 from typing import Protocol
 from weakref import ref
 
@@ -15,6 +17,7 @@ from scipy.spatial import ConvexHull
 
 from .qp import (OSQPSolver, _FixedQP, _immutable, _immutable_matrix_key,
                  _same_immutable_key, _OSQP_SOLVE)
+from ._preview_qp import _interior_decision
 from .mpc import _time_window
 from .types import _snapshot, array
 
@@ -36,19 +39,18 @@ class CoMPlan:
         if jerks.shape[1:] != (2,) or not len(jerks) or states.shape != (len(jerks) + 1, 3, 2):
             raise ValueError("CoM plan dimensions must be (N+1, 3, 2) and (N, 2)")
         for value in (self.dt, self.height, self.gravity):
-            if not np.isfinite(value) or value <= 0:
+            if not isfinite(value) or value <= 0:
                 raise ValueError("plan timing, height and gravity must be positive")
         _time_window(self.stamp, self.dt, len(jerks))
         p, v, a = states[:-1, 0], states[:-1, 1], states[:-1, 2]
-        predicted = np.stack(
-            (
-                p + self.dt * v + 0.5 * self.dt**2 * a + self.dt**3 / 6 * jerks,
-                v + self.dt * a + 0.5 * self.dt**2 * jerks,
-                a + self.dt * jerks,
-            ),
-            axis=1,
-        )
-        if not np.allclose(predicted, states[1:], atol=1e-9, rtol=1e-8):
+        predicted = np.empty_like(states[1:])
+        predicted[:, 0] = p + self.dt * v + 0.5 * self.dt**2 * a + self.dt**3 / 6 * jerks
+        predicted[:, 1] = v + self.dt * a + 0.5 * self.dt**2 * jerks
+        predicted[:, 2] = a + self.dt * jerks
+        # The reference snapshot is finite. A nonfinite prediction also
+        # fails this comparison, with the same asymmetric allclose tolerance.
+        actual = states[1:]
+        if not (np.abs(predicted - actual) <= 1e-9 + 1e-8 * np.abs(actual)).all():
             raise ValueError("CoM plan must satisfy jerk integration")
         object.__setattr__(self, "states", states)
         object.__setattr__(self, "jerks", jerks)
@@ -166,14 +168,21 @@ class CoMPreviewMPC:
         self._default_solver_ref = ref(self.solver)
         self.last_plan = None
         self.replans = 0
-        self._direct_solves = self._qp_solves = 0
+        self._direct_solves = self._interior_solves = self._qp_solves = 0
         self._prepare()
+
+    @cached_property
+    def zmp_map(self):
+        # Preserve the writable diagnostic array without retaining a second
+        # full copy of the support rows during normal planning.
+        return self._zmp_rows.copy()
 
     def _prepare(self):
         n = self.horizon
-        start, control = np.eye(3), np.zeros((3, n))
-        starts, controls, z_starts, z_controls = [], [], [], []
-        v_starts, v_controls = [], []
+        starts = np.empty((n + 1, 3, 3))
+        controls = np.empty((n + 1, 3, n))
+        starts[0] = np.eye(3)
+        controls[0] = 0.
         dt = self.dt
         height_ratio = self.height / self.gravity
         transition = np.array([[1.0, dt, 0.5 * dt**2], [0.0, 1.0, dt], [0.0, 0.0, 1.0]])
@@ -192,27 +201,37 @@ class CoMPreviewMPC:
             (np.array([0.0, 1.0, dt]), 0.5 * dt**2),
         )
         for k in range(n):
-            for coefficients, jerk_coefficient in zmp_coefficients:
-                z_starts.append(coefficients @ start)
-                z_map = coefficients @ control
-                z_map[k] += jerk_coefficient
-                z_controls.append(z_map)
-            for coefficients, jerk_coefficient in velocity_coefficients:
-                v_starts.append(coefficients @ start)
-                v_map = coefficients @ control
-                v_map[k] += jerk_coefficient
-                v_controls.append(v_map)
-            start, control = transition @ start, transition @ control
-            control[:, k] += injection
-            starts.append(start.copy())
-            controls.append(control.copy())
-        self.state_start, self.state_control = np.asarray(starts), np.asarray(controls)
-        self.z_start, self.z_control = np.asarray(z_starts), np.asarray(z_controls)
-        self.v_start, self.v_control = np.asarray(v_starts), np.asarray(v_controls)
-        self.position_map = np.kron(self.state_control[:, 0], np.eye(2))
-        self.velocity_map = np.kron(self.state_control[:, 1], np.eye(2))
-        self.acceleration_map = np.kron(self.state_control[:, 2], np.eye(2))
-        self.zmp_map = np.kron(self.z_control, self.normals)
+            starts[k + 1] = transition @ starts[k]
+            controls[k + 1] = transition @ controls[k]
+            controls[k + 1, :, k] += injection
+        self.state_start, self.state_control = starts[1:], controls[1:]
+
+        def bernstein_maps(points):
+            # Batch over intervals while keeping each control point in
+            # exactly the same order as the corresponding constraint rows.
+            width = len(points)
+            offset = np.empty((n * width, 3))
+            response = np.empty((n * width, n))
+            for i, (coefficients, jerk) in enumerate(points):
+                offset[i::width] = coefficients @ starts[:-1]
+                block = response[i::width]
+                block[:] = coefficients @ controls[:-1]
+                block.flat[::n + 1] += jerk
+            return offset, response
+
+        self.z_start, self.z_control = bernstein_maps(zmp_coefficients)
+        self.v_start, self.v_control = bernstein_maps(velocity_coefficients)
+
+        def planar_map(response):
+            # Each jerk axis influences only its own state components.
+            result = np.zeros((2 * len(response), 2 * n))
+            result[::2, ::2] = response
+            result[1::2, 1::2] = response
+            return result
+
+        self.position_map = planar_map(self.state_control[:, 0])
+        self.velocity_map = planar_map(self.state_control[:, 1])
+        self.acceleration_map = planar_map(self.state_control[:, 2])
         hessian = (
             1000 * self.position_map.T @ self.position_map
             + 10 * self.velocity_map.T @ self.velocity_map
@@ -221,17 +240,22 @@ class CoMPreviewMPC:
         capture = np.array([1.0, np.sqrt(self.height / self.gravity), 0.0])
         self.capture_start = capture @ self.state_start[-1]
         self.capture_control = np.kron((capture @ self.state_control[-1])[None], self.normals)
-        constraint = np.vstack(
-            (
-                np.eye(2 * n),
-                np.kron(self.v_control, np.eye(2)),
-                self.acceleration_map,
-                self.zmp_map,
-                self.capture_control,
-            )
-        )
+        edges = len(self.normals)
+        constraint = np.empty((10 * n + (4 * n + 1) * edges, 2 * n))
+        constraint[:2*n] = np.eye(2 * n)
+        constraint[2*n:8*n] = planar_map(self.v_control)
+        constraint[8*n:10*n] = self.acceleration_map
+        # Write kron(z_control, normals) into the final row block directly.
+        support = constraint[10*n:-edges].reshape(4*n, edges, n, 2)
+        for axis in range(2):
+            np.multiply(self.z_control[:, None, :], self.normals[None, :, axis, None],
+                        out=support[..., axis])
+        constraint[-edges:] = self.capture_control
         self.problem = _FixedQP(hessian / 1000.0, constraint)
+        self._zmp_rows = self.problem._constraint[10*n:-edges]
+        self.__dict__.pop("zmp_map", None)
         self._unconstrained_factor = None
+        self._coordinates = None
         self._unconstrained_keys = (self.problem._hessian_key, self.problem._constraint_key)
         if self.unconstrained_fast_path:
             try:
@@ -250,7 +274,7 @@ class CoMPreviewMPC:
         self.solver.reset()
         self.last_plan = None
         self.replans = 0
-        self._direct_solves = self._qp_solves = 0
+        self._direct_solves = self._interior_solves = self._qp_solves = 0
 
     def validate_plan(self, plan):
         """Independent physical validation, including complete interval curves.
@@ -262,26 +286,26 @@ class CoMPreviewMPC:
             raise ValueError("CoM planner must return a CoMPlan")
         if plan.height != self.height or plan.gravity != self.gravity:
             raise ValueError("CoM plan uses a different height or gravity")
-        p, v, a = np.moveaxis(plan.states[:-1], 1, 0)
+        states = plan.states
+        v, a = states[:-1, 1], states[:-1, 2]
         j, dt, h = plan.jerks, plan.dt, self.height / self.gravity
-        z0 = p - h * a
-        zmp_controls = np.stack(
-            (
-                z0,
-                z0 + dt / 3 * (v - h * j),
-                z0 + 2 * dt / 3 * (v - h * j) + dt**2 / 6 * a,
-                plan.zmp[1:],
-            ),
-            axis=1,
-        )
-        velocity_controls = np.stack((v, v + dt / 2 * a, plan.states[1:, 1]), axis=1)
-        capture = plan.states[-1, 0] + np.sqrt(h) * plan.states[-1, 1]
+        # Consecutive Bernstein segments share an endpoint. Include each
+        # knot once, then append the interior controls of every segment.
+        zmp = states[:, 0] - h * states[:, 2]
+        slope = v - h * j
+        zmp_controls = np.concatenate((
+            zmp,
+            zmp[:-1] + dt / 3 * slope,
+            zmp[:-1] + 2 * dt / 3 * slope + dt**2 / 6 * a,
+        ))
+        velocity_controls = np.concatenate((states[:, 1], v + dt / 2 * a))
+        capture = states[-1, 0] + np.sqrt(h) * states[-1, 1]
         values = (
-            np.max(np.abs(j) - self.jerk_limit),
-            np.max(np.abs(velocity_controls) - self.velocity_limit),
-            np.max(np.abs(plan.states[:, 2]) - self.acceleration_limit),
-            np.max(zmp_controls @ self.normals.T - self.offsets),
-            np.max(self.normals @ capture - self.offsets),
+            np.abs(j).max() - self.jerk_limit,
+            np.abs(velocity_controls).max() - self.velocity_limit,
+            np.abs(states[:, 2]).max() - self.acceleration_limit,
+            (zmp_controls @ self.normals.T - self.offsets).max(),
+            (self.normals @ capture - self.offsets).max(),
         )
         if not np.isfinite(values).all():
             raise ValueError("nonfinite CoM plan constraint evaluation")
@@ -292,8 +316,8 @@ class CoMPreviewMPC:
         states = np.concatenate((initial[None], nominal + self.state_control @ jerks))
         return CoMPlan(states, jerks, float(stamp), self.dt, self.height, self.gravity)
 
-    def _unconstrained_plan(self, problem, initial, nominal, stamp):
-        """Accept the unique free optimum only for a certified, feasible model."""
+    def _fast_plan(self, problem, initial, nominal, stamp):
+        """Try fast candidates only for the original certified model and solver."""
         factor = self._unconstrained_factor
         if (
             factor is None
@@ -316,18 +340,22 @@ class CoMPreviewMPC:
                                  overwrite_b=True, check_finite=False)
         # The certified model starts with the jerk identity block. Avoid a
         # full matrix-vector product when this box already rejects the point.
-        if (not np.isfinite(decision).all()
-                or not (decision >= problem.lower[:decision.size]).all()
-                or not (decision <= problem.upper[:decision.size]).all()):
+        if not np.isfinite(decision).all():
             return None
-        with np.errstate(over="ignore", invalid="ignore"):
-            values = problem.constraint @ decision
-        if (
-            not np.isfinite(values).all()
-            or not (values >= problem.lower).all()
-            or not (values <= problem.upper).all()
-        ):
-            return None
+        free = (decision >= problem.lower[:decision.size]).all() and (
+            decision <= problem.upper[:decision.size]
+        ).all()
+        if free:
+            with np.errstate(over="ignore", invalid="ignore"):
+                values = problem.constraint @ decision
+            free = (np.isfinite(values).all() and (values >= problem.lower).all()
+                    and (values <= problem.upper).all())
+        if not free:
+            if self.horizon < 20:
+                return None
+            decision = _interior_decision(self, problem, initial, stamp)
+            if decision is None:
+                return None
         # Independently evaluate the returned physical trajectory, including
         # Bernstein interval bounds and terminal capture, before bypassing QP.
         try:
@@ -337,43 +365,51 @@ class CoMPreviewMPC:
             return None
         if not np.isfinite(violation) or not 0 <= violation <= 1e-6:
             return None
-        self._direct_solves += 1
+        if free:
+            self._direct_solves += 1
+        else:
+            self._interior_solves += 1
         return plan
 
     def plan(self, position, velocity, acceleration, targets, stamp=0.0, *, target_velocities=None):
-        initial = np.stack([array(x, 1, "CoM state") for x in (position, velocity, acceleration)])
+        initial = array((position, velocity, acceleration), 2, "CoM state")
         targets = array(targets, 2, "CoM targets")
         if initial.shape != (3, 2) or targets.shape != (self.horizon, 2):
             raise ValueError("CoM state must be 2-D and targets must match horizon")
         _time_window(stamp, self.dt, self.horizon)
-        if target_velocities is None:
-            target_velocities = np.zeros_like(targets)
-        else:
+        if target_velocities is not None:
             target_velocities = array(target_velocities, 2, "target velocities")
             if target_velocities.shape != targets.shape:
                 raise ValueError("target velocities must match horizon")
         nominal = self.state_start @ initial
         # Apply scalar weights to vectors, avoiding scaled copies of both maps.
         gradient = 1000 * (self.position_map.T @ (nominal[:, 0] - targets).ravel())
-        gradient += 10 * (self.velocity_map.T @ (nominal[:, 1] - target_velocities).ravel())
-        n = self.horizon * 2
+        velocity_error = nominal[:, 1]
+        if target_velocities is not None:
+            velocity_error = velocity_error - target_velocities
+        gradient += 10 * (self.velocity_map.T @ velocity_error.ravel())
+        # Fill fresh vectors in the row order of _prepare. A custom solver
+        # may retain the problem after this call, so never reuse its buffers.
         support = (self.z_start @ initial) @ self.normals.T
         velocity_offset = (self.v_start @ initial).ravel()
-        lower = np.r_[
-            np.full(n, -self.jerk_limit),
-            -self.velocity_limit - velocity_offset,
-            -self.acceleration_limit - nominal[:, 2].ravel(),
-            np.full(support.size + len(self.normals), -np.inf),
-        ]
-        upper = np.r_[
-            np.full(n, self.jerk_limit),
-            self.velocity_limit - velocity_offset,
-            self.acceleration_limit - nominal[:, 2].ravel(),
-            (self.offsets - support).ravel(),
-            self.offsets - self.normals @ (self.capture_start @ initial),
-        ]
+        acceleration_offset = nominal[:, 2].ravel()
+        jerk_end = 2 * self.horizon
+        velocity_end = jerk_end + velocity_offset.size
+        support_start = velocity_end + acceleration_offset.size
+        capture_start = support_start + support.size
+        lower = np.empty(capture_start + len(self.normals))
+        upper = np.empty_like(lower)
+        lower[:jerk_end] = -self.jerk_limit
+        upper[:jerk_end] = self.jerk_limit
+        lower[jerk_end:velocity_end] = -self.velocity_limit - velocity_offset
+        upper[jerk_end:velocity_end] = self.velocity_limit - velocity_offset
+        lower[velocity_end:support_start] = -self.acceleration_limit - acceleration_offset
+        upper[velocity_end:support_start] = self.acceleration_limit - acceleration_offset
+        lower[support_start:] = -np.inf
+        np.subtract(self.offsets, support, out=upper[support_start:capture_start].reshape(support.shape))
+        upper[capture_start:] = self.offsets - self.normals @ (self.capture_start @ initial)
         problem = self.problem.problem(gradient / 1000.0, lower, upper)
-        plan = self._unconstrained_plan(problem, initial, nominal, stamp)
+        plan = self._fast_plan(problem, initial, nominal, stamp)
         if plan is None:
             self._qp_solves += 1
             result = self.solver.solve(problem)

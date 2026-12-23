@@ -72,6 +72,7 @@ def worker(args):
                 wall, cpu, accepted_wall = [], [], []
                 rejections, accepted, warmup_rejected = [], 0, 0
                 direct = 0 if hasattr(planner, '_direct_solves') else None
+                interior = 0 if hasattr(planner, '_interior_solves') else None
                 max_violation = max_stationarity = max_objective = 0.
                 for k in range(args.warmup + args.iterations):
                     phase = k*.03 + np.arange(n)*.1
@@ -83,6 +84,7 @@ def worker(args):
                     else:
                         targets = np.column_stack((.015*np.sin(phase), .01*np.cos(phase)))
                         velocities = np.column_stack((.015*np.cos(phase), -.01*np.sin(phase)))
+                    before_interior = getattr(planner, '_interior_solves', 0)
                     before_direct = getattr(planner, '_direct_solves', 0)
                     start_w, start_c = time.perf_counter_ns(), time.thread_time_ns()
                     try:
@@ -116,22 +118,31 @@ def worker(args):
                             accepted_wall.append(elapsed_w)
                             if direct is not None:
                                 direct += int(used_direct)
+                            if interior is not None:
+                                interior += planner._interior_solves - before_interior
                     if k == 0:
                         first_call_us = elapsed_w
                     if k >= args.warmup:
                         wall.append(elapsed_w)
                         cpu.append(elapsed_c)
                 factor = getattr(planner, '_unconstrained_factor', None)
+                coordinates = getattr(planner, '_coordinates', None)
+                coordinate_bytes = 0 if coordinates is None else sum(
+                    value.nbytes for value in
+                    (coordinates.transform, coordinates.mapping, coordinates.products)
+                )
                 report['results'].append(dict(horizon=n, mode=mode, initialization_ms=initialization_ms,
                     first_call_us=first_call_us, accepted=accepted, rejected=len(rejections),
                     warmup_rejected=warmup_rejected, rejection_samples=rejections[:10], direct_accepts=direct,
+                    interior_accepts=interior,
                     wall_p50_us=float(np.median(wall)), wall_p95_us=float(np.percentile(wall, 95)), wall_max_us=max(wall),
                     cpu_p50_us=float(np.median(cpu)), cpu_p95_us=float(np.percentile(cpu, 95)),
                     accepted_wall_p50_us=float(np.median(accepted_wall)) if accepted_wall else None,
                     max_physical_violation=max_violation, max_free_stationarity=max_stationarity,
                     max_objective=max_objective, fast_path=getattr(planner, 'unconstrained_fast_path', False),
                     fixed_qp_bytes=planner.problem._hessian.nbytes + planner.problem._constraint.nbytes,
-                    factor_bytes=0 if factor is None else factor.nbytes))
+                    factor_bytes=0 if factor is None else factor.nbytes,
+                    coordinate_bytes=coordinate_bytes))
         report['status'] = 'completed'
     except BaseException as exc:
         report.update(status='failed', error=f'{type(exc).__name__}: {exc}')

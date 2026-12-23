@@ -289,7 +289,10 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 
 `CoMPreviewMPC` 默认先尝试固定代价的无约束极小值。一次缓存 Cholesky 分解后，
 每次只求解动态梯度对应的线性系统；候选值按原 QP 上下界逐值比较，不增加可行性松弛，
-并对返回轨迹独立检查 Bernstein 区间约束与终端捕获点。候选不可行时继续使用 OSQP。
+并对返回轨迹独立检查 Bernstein 区间约束与终端捕获点。自由解越界且预瞄至少 20 步时，
+先尝试有限次内点迭代，未通过原问题验收再调用 OSQP。
+`compare_com_preview.py` 分别报告自由解与内点解的接受次数，
+并用 `coordinate_bytes` 记录按需缓存的单轴变换、时间响应和法向量乘积占用的字节数。
 替换求解器、修改其求解方法或改变固定模型时，继续调用原求解接口。
 可设置 `unconstrained_fast_path=False` 关闭此路径；活动约束频繁时需测量额外尝试的成本。
 缓存分解占 `(2*N)^2*8` 字节，N=100 时约 313 KiB；这部分须与固定 H/A 分别报告。
