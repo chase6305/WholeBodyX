@@ -39,6 +39,7 @@ assert "wholebodyx.huber_wbc" not in sys.modules
 assert "wholebodyx.prediction" not in sys.modules
 assert "wholebodyx.task_scaling" not in sys.modules
 assert "wholebodyx.constrained_wbc" not in sys.modules
+assert "wholebodyx.interval_task" not in sys.modules
 assert "wholebodyx.sparse_mpc" not in sys.modules
 planner = wbx.JointMPC(wbx.JointLimits([-1.], [1.], [1.]), horizon=3)
 assert ("scipy.sparse.linalg" in sys.modules) == linear_algebra_loaded
@@ -76,6 +77,8 @@ assert TaskScalingWBC is wbx.TaskScalingWBC
 from wholebodyx.constrained_wbc import ConstrainedWBC, VelocityConstraint
 assert ConstrainedWBC is wbx.ConstrainedWBC
 assert VelocityConstraint is wbx.VelocityConstraint
+from wholebodyx.interval_task import IntervalTask
+assert IntervalTask is wbx.IntervalTask
 assert HuberWBC is wbx.HuberWBC
 assert SmoothJointMPC is wbx.SmoothJointMPC
 assert MinimaxWBC is wbx.MinimaxWBC

@@ -71,7 +71,7 @@ class BrakingBarrierWBC(ConstrainedWBC):
             if np.min(clearance) < -1e-9:
                 raise _Infeasible("state inside an obstacle")
             clearance = np.maximum(0., clearance)
-        rows = [r for group in levels if (r := _rows(group, len(q))) is not None]
+        rows = [r for group in levels if (r := _rows(group, len(q), intervals=True)) is not None]
         slew = None if limits.acceleration is None else limits.acceleration*dt
         counts = (1,)
         if slew is not None:
@@ -108,8 +108,11 @@ class BrakingBarrierWBC(ConstrainedWBC):
             except _Infeasible:
                 continue
             total += count
-            costs = [np.linalg.norm((matrix @ v - target)*(weights/weights.max()))
-                     for matrix, target, weights in rows]
+            costs = []
+            for matrix, lower, upper, weights in rows:
+                rate = matrix @ v
+                error = rate - np.clip(rate, lower, upper)
+                costs.append(np.linalg.norm(error*(weights/weights.max())))
             costs.append(np.linalg.norm(v))
             if not np.isfinite(costs).all():
                 raise ArithmeticError("invalid braking objective")

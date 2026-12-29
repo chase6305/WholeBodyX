@@ -4,45 +4,20 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .qp import QPResult, _immutable, _real_qp_array
+from .interval_task import _VelocityInterval
+from .qp import QPResult
 from .task_wbc import HierarchicalWBC, _fit, _priority_velocity
 from .types import positive
 from .wbc import ControlResult
 
 
-def _bound(value, rows):
-    if np.iscomplexobj(value):
-        raise ValueError("velocity bounds must be real")
-    value = np.asarray(value, dtype=float)
-    if value.ndim == 0:
-        value = np.full(rows, value.item())
-    if value.shape != (rows,) or np.isnan(value).any():
-        raise ValueError("expected one velocity bound per row without NaNs")
-    return _immutable(value)
-
-
 @dataclass(frozen=True)
-class VelocityConstraint:
+class VelocityConstraint(_VelocityInterval):
     """Hard rows lower <= jacobian @ v <= upper on joint velocity v.
 
     Scalar bounds apply to all rows. Use equal bounds for a prescribed rate,
     -inf for an open lower side and +inf for an open upper side.
     """
-
-    jacobian: np.ndarray
-    lower: np.ndarray | float
-    upper: np.ndarray | float
-
-    def __post_init__(self):
-        matrix = _real_qp_array(self.jacobian, 2, "constraint Jacobian")
-        if not matrix.size:
-            raise ValueError("velocity constraints need nonempty rows and columns")
-        lower, upper = _bound(self.lower, len(matrix)), _bound(self.upper, len(matrix))
-        if np.any(lower > upper) or np.isposinf(lower).any() or np.isneginf(upper).any():
-            raise ValueError("each velocity interval must contain a finite value")
-        object.__setattr__(self, "jacobian", _immutable(matrix))
-        object.__setattr__(self, "lower", lower)
-        object.__setattr__(self, "upper", upper)
 
 
 class _Infeasible(Exception):

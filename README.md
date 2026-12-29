@@ -82,6 +82,7 @@ uv run --extra viz wholebodyx view tracking
 
 默认 `python` 采用加权 WBC 和关节 MPC。可切换到分层 `hierarchical`、最坏误差 `minimax`、抗异常目标的 `huber`、保持任务方向的 `task-scaling`，
 或用 `constrained` 限制[双手相对速度](examples/python/relative_velocity.py)。
+分层控制还支持 [`IntervalTask`](docs/control_strategies.md#允许输出落在区间内)，让次级任务利用高优先级任务允许的误差范围。
 还可选用平滑 `smooth`、分块 `blocked`、末段静止 `stopping` 或参考速度前馈 `feedforward` MPC。
 这四种规划器支持未来轨迹。固定目标还可选择按可达范围尽早停车的 `reach`。
 对带非凸代价的路径，可选用交叉熵采样 `cem` 或路径积分采样 `mppi`。
@@ -169,7 +170,7 @@ CMake toolchain 或依赖查找配置。当前 wheel 为本机构建产物，尚
 | C++ 公共接口与算法 | `include/wholebodyx/control.hpp`、`cpp/` |
 | Python 状态与 QP | `python/wholebodyx/types.py`、`qp.py` |
 | Python WBC / MPC | `python/wholebodyx/wbc.py`、`mpc.py` |
-| 任务优先级与误差处理 | `task_wbc.py`、`huber_wbc.py`、`task_scaling.py`、`constrained_wbc.py` |
+| 任务优先级与误差处理 | `task_wbc.py`、`interval_task.py`、`huber_wbc.py`、`task_scaling.py`、`constrained_wbc.py` |
 | 轨迹预览、可达停车与空间跟踪 | `preview_mpc.py`、`tube_mpc.py`、`prediction.py`、`reach_mpc.py`、`frame_mpc.py` |
 | 定时位置约束与峰值误差反馈 | `corridor.py`、`minimax_mpc.py`、`include/wholebodyx/minimax_mpc.hpp` |
 | 采样规划、静态球形禁区与制动约束 | `sampling_mpc.py`、`obstacles.py`、`barrier_wbc.py` |

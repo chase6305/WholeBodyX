@@ -358,6 +358,34 @@ print(result.command.velocity)  # [0.5, -0.1]
 可能对应差别很大的关节速度。需要连续指令时应同时检查关节速度、加速度和真实任务误差。
 平移、转动和姿态的单位不同，比较行误差前要选择符合任务目的的权重。
 
+### 允许输出落在区间内
+
+当目标允许一定公差时，`IntervalTask(J, lower, upper, weight)` 只对超出区间的部分计算加权平方误差。
+可与 `LinearTask` 放在同一级，也可按优先级分组。`HierarchicalWBC`、`ConstrainedWBC`、
+`BrakingBarrierWBC` 和 `CorridorWBC` 均支持这种任务。上下界相等表示精确目标，
+负无穷下界或正无穷上界表示单侧要求。
+
+```python
+from wholebodyx import HierarchicalWBC, IntervalTask, JointLimits, LinearTask, RobotState
+
+limits = JointLimits([-2., -2.], [2., 2.], [1., 1.])
+state = RobotState([0., 0.], [0., 0.])
+band = IntervalTask([[1., 0.]], .2, .8)
+total = LinearTask([[1., 1.]], [1.])
+demand = LinearTask([[1., 0.]], [1.])
+result = HierarchicalWBC(limits).step_levels(state, [[band], [total], [demand]], .02)
+print(result.command.velocity)  # [0.8, 0.2]
+```
+
+前两级允许任意满足 `0.2 <= v[0] <= 0.8` 且 `v[0] + v[1] = 1` 的速度。
+第三级取区间上端。去掉第三级则最小速度范数给出 `[0.5, 0.5]`。
+实现为区间内每一行引入可变目标 `y`，最小化 `J v - y` 的加权平方和。
+后续层保持已达到的残差，所以误差为零时仍能在区间内移动。最后只最小化关节速度。
+
+区间任务相互矛盾时，控制器会按权重和优先级折中。任何情况下都必须满足的速度要求
+应使用 [`VelocityConstraint`](#限制多个关节或末端的组合速度)。需要对将来的位置设置容差时，
+见[双臂经过点与镜像任务](timed_waypoints.md#双臂对照)。
+
 ### 降低异常任务目标的影响
 
 `HuberWBC(limits, delta=.25, regularization=1e-6)` 最小化各行 Huber 损失的加权和，

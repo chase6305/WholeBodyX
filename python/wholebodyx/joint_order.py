@@ -89,6 +89,10 @@ class JointOrder:
         )
 
     def task_to_backend(self, task):
+        if not isinstance(task, LinearTask):
+            from .interval_task import IntervalTask
+            if isinstance(task, IntervalTask):
+                return IntervalTask(self.to_backend(task.jacobian), task.lower, task.upper, task.weight)
         return LinearTask(self.to_backend(task.jacobian), task.target_velocity, task.weight)
 
     def constraint_to_backend(self, constraint):

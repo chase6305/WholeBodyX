@@ -2,24 +2,41 @@
 
 import numpy as np
 
+from .interval_task import IntervalTask, _lift_intervals
 from .qp import QPResult
 from .types import VelocityCommand, array, positive
 from .wbc import ControlResult
 
 
-def _rows(tasks, joints):
+def _rows(tasks, joints, *, intervals=False):
     """Ignore zero-weight rows completely, including in subsequent locks."""
     active = []
     for task in tasks:
         if task.jacobian.shape[1] != joints:
             raise ValueError("task and state dimensions differ")
         mask = task.weight > 0.
-        if mask.any():
-            active.append((task.jacobian[mask], task.target_velocity[mask], task.weight[mask]))
+        if intervals:
+            # A constant loss cannot change a least-squares optimum. An
+            # auxiliary target for a zero row would introduce an arbitrary
+            # unit scale and can obscure the gradients of controllable rows.
+            mask &= np.any(task.jacobian != 0., axis=1)
+        if isinstance(task, IntervalTask):
+            if not intervals:
+                raise TypeError("interval tasks require a hierarchical task solver")
+            mask &= np.isfinite(task.lower) | np.isfinite(task.upper)
+            if mask.any():
+                active.append((task.jacobian[mask], task.lower[mask], task.upper[mask],
+                               task.weight[mask]))
+        elif mask.any():
+            target = task.target_velocity[mask]
+            if intervals:
+                active.append((task.jacobian[mask], target, target, task.weight[mask]))
+            else:
+                active.append((task.jacobian[mask], target, task.weight[mask]))
     if not active:
         return None
-    jacobian, target, weight = map(np.concatenate, zip(*active))
-    return jacobian, target, np.sqrt(weight)
+    *data, weight = map(np.concatenate, zip(*active))
+    return (*data, np.sqrt(weight))
 
 
 def _scaled(jacobian, target, scale):
@@ -113,11 +130,11 @@ def _nullspace(jacobian, basis, fixed):
     return basis @ vt[np.count_nonzero(singular > tol):].T
 
 
-def _minimum_norm(velocity, basis, lo, hi):
+def _minimum_norm(velocity, basis, lo, hi, *, joints=None):
     if not basis.shape[1]:
         return 0
-    step, count, _ = _fit(basis, -velocity, np.vstack((basis, -basis)),
-                       np.r_[hi - velocity, velocity - lo])
+    step, count, _ = _fit(basis[:joints], -velocity[:joints], np.vstack((basis, -basis)),
+                          np.r_[hi - velocity, velocity - lo])
     velocity += basis @ step
     return count
 
@@ -153,7 +170,8 @@ class HierarchicalWBC(_TaskController):
     """Lexicographic least squares with one priority level per input task.
 
     Use step_levels to group several tasks at the same priority. After each
-    level, preserve its achieved outputs, including when targets conflict.
+    level, preserve its achieved residuals, including when targets conflict.
+    IntervalTask rows can still move within an achieved zero-error band.
     Break any remaining ties by minimizing the joint velocity norm.
     """
 
@@ -175,13 +193,26 @@ def _priority_velocity(levels, lo, hi, velocity, basis, *, faces=None, bounds=No
     With coupled bounds, faces @ velocity <= bounds includes all joint boxes.
     Otherwise the joint boxes alone admit a simpler projection.
     """
+    joints = len(lo)
+    rows = [_rows(tasks, joints, intervals=True) for tasks in levels]
+    groups, extra = _lift_intervals([row for row in rows if row is not None], velocity)
+    if extra is not None:
+        lower, upper, initial = extra
+        m = len(initial)
+        lo, hi = np.r_[lo, lower], np.r_[hi, upper]
+        velocity = np.r_[velocity, initial]
+        basis = np.pad(basis, ((0, m), (0, m)))
+        basis[-m:, -m:] = np.eye(m)
+        if faces is not None:
+            box = np.eye(m, joints+m, k=joints)
+            above, below = np.isfinite(upper), np.isfinite(lower)
+            faces = np.vstack((np.pad(faces, ((0, 0), (0, m))), box[above], -box[below]))
+            bounds = np.r_[bounds, upper[above], -lower[below]]
     iterations = 0
     locks = []
-    for tasks in levels:
-        rows = _rows(tasks, len(lo))
-        if rows is None or not basis.shape[1]:
-            continue
-        jacobian, target, scale = rows
+    for jacobian, target, scale in groups:
+        if not basis.shape[1]:
+            break
         # A positive-weight posture target can be projected joint by
         # joint. It fixes every output, including saturated ones.
         if faces is None and not locks and np.array_equal(jacobian, np.eye(len(lo))):
@@ -212,17 +243,19 @@ def _priority_velocity(levels, lo, hi, velocity, basis, *, faces=None, bounds=No
             # A face with a positive multiplier binds at every optimum.
             fixed = np.vstack((jacobian, faces[binding])) if binding else jacobian
             basis = _nullspace(fixed, basis, [])
+    # Auxiliary interval targets have no cost in the final tie break.
     if faces is None:
-        iterations += _minimum_norm(velocity, basis, lo, hi)
+        iterations += _minimum_norm(velocity, basis, lo, hi, joints=joints)
     elif basis.shape[1]:
-        step, count, _ = _fit(basis, -velocity, faces @ basis, bounds - faces @ velocity)
+        step, count, _ = _fit(basis[:joints], -velocity[:joints],
+                              faces @ basis, bounds - faces @ velocity)
         velocity += basis @ step
         iterations += count
     command = np.clip(velocity, lo, hi)
     violation = np.max(np.abs(command - velocity))
     for jacobian, achieved in locks:
         violation = max(violation, np.max(np.abs(jacobian @ command - achieved)))
-    return command, iterations, violation
+    return command[:joints], iterations, violation
 
 
 class MinimaxWBC(_TaskController):

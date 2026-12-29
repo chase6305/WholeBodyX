@@ -549,9 +549,11 @@ def test_timed_waypoints_trade_peak_error_for_coordination_and_meet_hard_deadlin
             assert results["deadline_coordinated"]["mirror_rms_mrad"] < .65
             assert results["deadline"]["mirror_rms_mrad"] > 2.
             assert results["deadline_coordinated"]["tracking_rms_mrad"] < 5.
+            assert results["deadline_band"]["tracking_rms_mrad"] < 4.85
+            assert results["deadline_band"]["mirror_rms_mrad"] < .75
     # Last velocity is zero. Two consecutive offsets need at least 1 mrad.
     impossible = demo.run(backend, tolerance=.0009)
-    for name in ("waypoints", "deadline", "deadline_coordinated"):
+    for name in ("waypoints", "deadline", "deadline_coordinated", "deadline_band"):
         assert impossible[name] == {"status": "infeasible", "completed": 0}
 
 

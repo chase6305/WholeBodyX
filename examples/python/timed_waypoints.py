@@ -5,7 +5,7 @@ import json
 
 import numpy as np
 
-from wholebodyx import (ConstrainedWBC, CorridorWBC, JointCorridor, LinearTask,
+from wholebodyx import (ConstrainedWBC, CorridorWBC, IntervalTask, JointCorridor, LinearTask,
                         MinimaxJointMPC, RobotState)
 from wholebodyx.model import PlanarDualArm
 from wholebodyx.simulation import JointIntegrator
@@ -28,7 +28,7 @@ def references():
     return HOME + np.concatenate(parts)[:, None]*amplitude
 
 
-def _execute(limits, goals, offsets, *, policy=None, controller=None):
+def _execute(limits, goals, offsets, *, policy=None, controller=None, mirror_tolerance=0.):
     if policy is None and controller is None:
         raise ValueError("choose a feedback policy or a task controller")
     plant = JointIntegrator(limits, RobotState(HOME, np.zeros_like(HOME)), control_dt=DT)
@@ -42,7 +42,12 @@ def _execute(limits, goals, offsets, *, policy=None, controller=None):
             command = policy.command(state)
             target = command.velocity
         if controller is not None:
-            mirror = LinearTask(PAIR, -(PAIR @ state.q)/DT)
+            center = -(PAIR @ state.q)/DT
+            if mirror_tolerance:
+                half_width = mirror_tolerance/DT
+                mirror = IntervalTask(PAIR, center-half_width, center+half_width)
+            else:
+                mirror = LinearTask(PAIR, center)
             posture = LinearTask(np.eye(len(target)), target)
             result = controller.step_levels(state, [[mirror], [posture]], DT)
             if result.solver.status == "infeasible":
@@ -78,10 +83,10 @@ def _execute(limits, goals, offsets, *, policy=None, controller=None):
     return metrics
 
 
-def compare(backend, seeds, *, waypoint_scale=.04, tolerance=.001):
+def compare(backend, seeds, *, waypoint_scale=.04, tolerance=.001, mirror_tolerance=.001):
     """Prepare each plan once, then replay identical offsets across policies."""
-    if not np.isfinite(tolerance) or tolerance < 0.:
-        raise ValueError("expected a nonnegative finite tolerance")
+    if any(not np.isfinite(t) or t < 0. for t in (tolerance, mirror_tolerance)):
+        raise ValueError("expected nonnegative finite tolerances")
     if backend == "native":
         from wholebodyx.native import NativeJointCorridor, NativeMinimaxJointMPC
         corridor, planner = NativeJointCorridor, NativeMinimaxJointMPC
@@ -116,6 +121,8 @@ def compare(backend, seeds, *, waypoint_scale=.04, tolerance=.001):
         if name != "uniform":
             wbc = CorridorWBC(mpc.corridor) if mpc.corridor is not None else None
             policies[name+"_coordinated"] = (mpc, wbc)
+            if name == "deadline":
+                policies["deadline_band"] = (mpc, wbc)
 
     for seed in seeds:
         if seed is None:
@@ -130,12 +137,16 @@ def compare(backend, seeds, *, waypoint_scale=.04, tolerance=.001):
                 continue
             if controller is not None:
                 controller.reset()
-            results[name] = _execute(limits, goals, offsets, policy=policy, controller=controller)
+            results[name] = _execute(
+                limits, goals, offsets, policy=policy, controller=controller,
+                mirror_tolerance=mirror_tolerance if name == "deadline_band" else 0.
+            )
         yield seed, results
 
 
-def run(backend="python", *, waypoint_scale=.04, seed=None, tolerance=.001):
-    return next(compare(backend, [seed], waypoint_scale=waypoint_scale, tolerance=tolerance))[1]
+def run(backend="python", *, waypoint_scale=.04, seed=None, tolerance=.001, mirror_tolerance=.001):
+    return next(compare(backend, [seed], waypoint_scale=waypoint_scale, tolerance=tolerance,
+                        mirror_tolerance=mirror_tolerance))[1]
 
 
 if __name__ == "__main__":
@@ -145,15 +156,17 @@ if __name__ == "__main__":
     parser.add_argument("--cases", type=int, help="stream consecutive random seeds as JSON lines")
     parser.add_argument("--waypoint-scale", type=float, default=.04)
     parser.add_argument("--tolerance", type=float, default=.001, help="hard waypoint tolerance in rad")
+    parser.add_argument("--mirror-tolerance", type=float, default=.001,
+                        help="soft mirror tolerance in rad for the deadline_band policy")
     args = parser.parse_args()
+    options = dict(waypoint_scale=args.waypoint_scale, tolerance=args.tolerance,
+                   mirror_tolerance=args.mirror_tolerance)
     if args.cases is None:
-        print(json.dumps(run(args.backend, waypoint_scale=args.waypoint_scale, seed=args.seed,
-                             tolerance=args.tolerance), allow_nan=False, indent=2))
+        print(json.dumps(run(args.backend, seed=args.seed, **options), allow_nan=False, indent=2))
     else:
         if args.cases < 1:
             parser.error("--cases must be positive")
         start = args.seed or 0
-        for seed, metrics in compare(args.backend, range(start, start+args.cases),
-                                     waypoint_scale=args.waypoint_scale, tolerance=args.tolerance):
-            print(json.dumps(dict(seed=seed, tolerance_rad=args.tolerance, scale=args.waypoint_scale,
-                                  results=metrics), allow_nan=False), flush=True)
+        for seed, metrics in compare(args.backend, range(start, start+args.cases), **options):
+            print(json.dumps(dict(seed=seed, backend=args.backend, **options, results=metrics),
+                             allow_nan=False), flush=True)
