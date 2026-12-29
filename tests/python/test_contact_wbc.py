@@ -68,6 +68,20 @@ def test_projection_with_only_equalities():
     np.testing.assert_allclose(x, [.4, .2, .2], atol=1.e-12)
 
 
+def test_warm_projection_releases_redundant_faces_and_handles_new_equalities():
+    # Two parallel constraints can be tight together. They should not
+    # prevent leaving that face in the next problem.
+    matrix = np.array([[1., 0.], [2., 0.], [1., 1.], [0., 1.]])
+    qp = ScaledContactQP(np.eye(2), np.array([1., -.2]), matrix, np.full(4, -np.inf),
+                         np.array([.1, .2, .5, .8]))
+    hint = np.array([.1, .4]), np.array([1., 1., 1., 0.])
+    optimum, _ = _project_contact(qp, None, None, hint)
+    np.testing.assert_allclose(optimum, [-1., .2], atol=1.e-12)
+    changed = qp._replace(lower=np.array([.1, -np.inf, -np.inf, -np.inf]))
+    optimum, _ = _project_contact(changed, None, None, hint)
+    np.testing.assert_allclose(optimum, [.1, .2], atol=1.e-12)
+
+
 @pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC])
 def test_force_box_tightening_matches_all_independent_forward_corners(stance, kind):
     robot, state = stance
@@ -133,6 +147,40 @@ def test_exact_com_and_projected_requests_have_no_feasible_descent(stance, seria
                                      faces, np.zeros(len(faces)), bounds=(-1., 1.))
             assert descent.success and descent.fun >= -1.e-7
             faces = np.vstack((faces, a, -a))
+
+
+def test_contact_projection_rechecks_the_warm_start_and_retries_cold(stance, monkeypatch):
+    import wholebodyx.contact_wbc as contact
+
+    robot, state = stance
+    target = robot.terms(state).com
+    controller = PriorityContactWBC(robot, state)
+    attempts = []
+
+    def solve(acceleration):
+        return controller.solve(state, target, target_acceleration=[0., acceleration, 0.])
+
+    def project(*args):
+        attempts.append(args[-1] is not None)
+        if attempts == [True]:
+            raise ArithmeticError("stale projection")
+        return _project_contact(*args)
+
+    first = solve(5.)
+    monkeypatch.setattr(contact, "_project_contact", project)
+    retry = solve(5.)
+    assert attempts == [True, False]
+    np.testing.assert_allclose(retry.solver.x, first.solver.x, atol=1.e-8)
+    warm = solve(5.)
+    assert attempts[-1] is True
+    assert warm.solver.iterations < first.solver.iterations
+    np.testing.assert_allclose(warm.solver.x, first.solver.x, atol=1.e-8)
+    reverse = solve(-5.)
+    assert attempts[-1] is False
+    controller.reset()
+    assert controller._last_gradient is controller._last_dual is controller.previous is None
+    cold = solve(-5.)
+    np.testing.assert_allclose(reverse.solver.x, cold.solver.x, atol=1.e-8)
 
 
 @pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC])

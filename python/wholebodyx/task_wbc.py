@@ -49,18 +49,19 @@ def _scaled(jacobian, target, scale):
     return matrix / size, (target * scale) / size
 
 
-def _fit(a, b, c, d, *, resolution=0.):
+def _fit(a, b, c, d, *, resolution=0., initial_active=()):
     """Minimize ||a x - b|| with c x <= d, starting at feasible x = 0.
 
     Each iteration works on the face of the current blocking inequalities.
     A full least-squares step minimizes the objective on that face. A negative
     face multiplier then releases a constraint. Shorter steps add a blocker.
+    Any initial active rows must be independent and tight at the origin.
     """
     n = a.shape[1]
     x = np.zeros(n)
     if n == 0:
         return x, 0, []
-    active = []
+    active = list(initial_active)
     identity = np.eye(n)
     scale = max(1., np.max(np.abs(a)))
     tol = 64 * np.finfo(float).eps * max(a.shape) * scale

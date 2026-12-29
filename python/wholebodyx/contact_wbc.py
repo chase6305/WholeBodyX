@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import numpy as np
+from scipy.linalg import qr
 
 from ._contact_qp import ACTIVE_TOLERANCE, constraint_violation
 from .constrained_wbc import _find_feasible, _Infeasible
@@ -66,7 +67,32 @@ def _affine_space(matrix, rhs):
     return point, vt[rank:].T
 
 
-def _project_contact(scaled, task, target):
+def _warm_position(faces, room, guess, active):
+    """Project a previous decision onto the current candidate faces."""
+    if active.any():
+        rows = faces[active]
+        step = np.linalg.lstsq(rows, room[active]-rows @ guess, rcond=1.e-9)[0]
+        trial = guess + step
+        if np.max(faces @ trial-room, initial=0.) <= 1.e-12:
+            return trial
+    # When the active set changed, prefer the less violated starting point
+    # for phase I. The old decision is never assumed to be feasible.
+    if np.max(faces @ guess-room, initial=0.) < np.max(-room, initial=0.):
+        return guess
+    return np.zeros_like(guess)
+
+
+def _tight_faces(matrix, room):
+    """Independent tight inequalities in the current task's free space."""
+    tight = np.flatnonzero(np.abs(room) <= 1.e-12)
+    if not len(tight) or not matrix.shape[1]:
+        return ()
+    _, r, pivots = qr(matrix[tight].T, mode="economic", pivoting=True)
+    rank = np.count_nonzero(np.abs(np.diag(r)) > 1.e-9)
+    return tight[pivots[:rank]]
+
+
+def _project_contact(scaled, task, target, warm=None):
     """Optionally project and lock the CoM request before solving the weighted QP."""
     hessian, gradient, matrix, lower, upper = scaled
     fixed = (lower == upper) & np.isfinite(lower)
@@ -82,14 +108,24 @@ def _project_contact(scaled, task, target):
         raise _Infeasible("a fixed inverse-dynamics row exceeds its bound")
     faces, room = faces[free]/size[free, None], room[free]/size[free]
 
-    position = np.zeros(basis.shape[1])
-    iterations = _find_feasible(position, faces, room)
+    if warm is None:
+        position = np.zeros(basis.shape[1])
+    else:
+        previous, seed = warm
+        active = np.r_[seed[above] > 0., seed[below] < 0.][free]
+        position = _warm_position(faces, room, basis.T @ (previous-origin), active)
+    iterations = 0
+    if warm is None or np.max(faces @ position-room, initial=0.) > 1.e-12:
+        iterations = _find_feasible(position, faces, room)
     if task is None:
         remaining = np.eye(basis.shape[1])
     else:
         primary = task @ basis
-        step, count, binding = _fit(primary, target-task @ (origin+basis @ position),
-                                    faces, room-faces @ position)
+        slack = room-faces @ position
+        step, count, binding = _fit(
+            primary, target-task @ (origin+basis @ position), faces, slack,
+            initial_active=() if warm is None else _tight_faces(faces, slack)
+        )
         position += step
         iterations += count
 
@@ -105,7 +141,12 @@ def _project_contact(scaled, task, target):
         directions = basis @ remaining
         factor = np.linalg.cholesky(directions.T @ hessian @ directions)
         rhs = np.linalg.solve(factor, -directions.T @ (hessian @ decision + gradient))
-        step, count, _ = _fit(factor.T, rhs, faces @ remaining, room-faces @ position)
+        secondary = faces @ remaining
+        slack = room-faces @ position
+        step, count, _ = _fit(
+            factor.T, rhs, secondary, slack,
+            initial_active=() if warm is None else _tight_faces(secondary, slack)
+        )
         iterations += count
         decision += directions @ step
     if task is not None and not np.max(np.abs(task @ decision-achieved)) <= ACTIVE_TOLERANCE:
@@ -132,9 +173,14 @@ class RobustContactWBC(ContactWBC):
         self._force_basis = force_basis
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
+        self._last_gradient = None
 
     force_basis = property(lambda self: self._force_basis)
     posture_radius = property(lambda self: self._posture_radius)
+
+    def reset(self):
+        super().reset()
+        self._last_gradient = None
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         robot = self.robot
@@ -187,28 +233,50 @@ class RobustContactWBC(ContactWBC):
                 constraint=np.vstack((scaled.constraint, task)),
                 lower=np.r_[scaled.lower, target], upper=np.r_[scaled.upper, target]
             )
-        seed = self._last_dual if self._last_dual is not None else np.zeros_like(exact.lower)
+        # A large target reversal can require dropping every old constraint.
+        # Reuse only if the change in the scaled linear objective is smaller
+        # than both the previous and current objectives' linear terms.
+        old, new = self._last_gradient, scaled.gradient
+        reuse = old is not None and np.linalg.norm(old-new) <= min(
+            np.linalg.norm(old), np.linalg.norm(new)
+        )
+        seed = self._last_dual if reuse else np.zeros_like(exact.lower)
         candidate = self._try_working_set(problem, exact, seed)
         if candidate is not None:
             result, dual = candidate
             if task is not None:
                 result = replace(result, detail="exact CoM working set")
         else:
-            try:
-                with np.errstate(invalid="raise", over="raise", divide="raise"):
-                    decision, count = _project_contact(scaled, task, target)
-                    physical = decision*self._scale
-                    violation = constraint_violation(
-                        problem.constraint, problem.lower, problem.upper, physical
-                    )
-            except (_Infeasible, ArithmeticError, np.linalg.LinAlgError) as exc:
-                raise RuntimeError(f"contact projection failed: {exc}") from exc
-            if not violation <= ACTIVE_TOLERANCE:
-                raise RuntimeError(f"contact constraint violation: {violation}")
+            rows = len(scaled.lower)
+            starts = [None]
+            if reuse:
+                starts.insert(0, (self.previous/self._scale, seed[:rows]))
+            for start in starts:
+                try:
+                    with np.errstate(invalid="raise", over="raise", divide="raise"):
+                        decision, count = _project_contact(scaled, task, target, start)
+                        physical = decision*self._scale
+                        violation = constraint_violation(
+                            problem.constraint, problem.lower, problem.upper, physical
+                        )
+                        if not violation <= ACTIVE_TOLERANCE:
+                            raise ArithmeticError(f"contact constraint violation: {violation}")
+                    break
+                except (_Infeasible, ArithmeticError, np.linalg.LinAlgError) as exc:
+                    # A stale guess cannot establish infeasibility. Retry cold.
+                    if start is None:
+                        raise RuntimeError(f"contact projection failed: {exc}") from exc
             detail = "projected CoM" if task is not None else "projected contact QP"
             result = QPResult("solved", physical, count, violation, detail)
-            dual = None
-        return self._control_result(state, dt, terms, contact_rhs, result, dual)
+            # The next working set only uses the signs of the seed. Recover
+            # those from the checked solution after a projection as well.
+            values = scaled.constraint @ decision
+            dual = np.zeros_like(exact.lower)
+            dual[:rows] = np.where(abs(values-scaled.lower) < 1.e-9, -1.,
+                                   np.where(abs(values-scaled.upper) < 1.e-9, 1., 0.))
+        outcome = self._control_result(state, dt, terms, contact_rhs, result, dual)
+        self._last_gradient = scaled.gradient
+        return outcome
 
 
 class PriorityContactWBC(RobustContactWBC):
