@@ -9,24 +9,8 @@ import numpy as np
 from scipy import sparse
 from scipy.linalg import cho_solve_banded, cholesky_banded
 
+from ._banded import _gram_map, _predictor_corrector
 from .qp import QPResult
-
-
-def _step(value, delta):
-    """Largest step in [0, 1] keeping each column nonnegative."""
-    return 1. / np.maximum(1., np.max(-delta / value, axis=0))
-
-
-def _gram_map(c):
-    """Map row weights to the three lower bands of C.T @ diag(w) @ C."""
-    rows, n = c.shape
-    bands = []
-    for i in range(min(n, 3)):
-        products = c[:, :n-i].multiply(c[:, i:]).T
-        bands.extend((products, sparse.csr_matrix((i, rows))))
-    if n < 3:
-        bands.append(sparse.csr_matrix(((3-n)*n, rows)))
-    return sparse.vstack(bands, format="csr")
 
 
 class _BandedPreview:
@@ -117,14 +101,12 @@ class _BandedPreview:
         z = np.ones_like(s)
         delta = 1e-10
 
-        def direction(complement):
-            k = primal * weights - complement / denominator
-            rhs = -stationarity - ct @ (k[:m] - k[m:])
-            dx = cho_solve_banded((factor, True), rhs.T.ravel()).reshape(-1, n).T
-            change = self.c @ dx
-            signed = np.vstack((change, -change))
-            dz = k + signed * weights
-            return dx, -primal - signed + delta * dz, dz
+        def factorize(weights):
+            # Pack independent systems end-to-end with zero cross-joint
+            # subdiagonals. Share the factor between the two directions.
+            curvature = self.gram @ weights
+            bands = self.bands[:, :, None] + curvature.reshape(3, n, -1)
+            return cholesky_banded(bands.transpose(0, 2, 1).reshape(3, -1), lower=True)
 
         for iteration in range(61):
             a = self.c @ x
@@ -154,19 +136,9 @@ class _BandedPreview:
             # on weak rows also avoids excess curvature in free directions.
             if retry:
                 delta = 1e-12 / np.maximum(.01, z)
-            denominator = s + delta * z
-            weights = z / denominator
-            curvature = self.gram @ (weights[:m] + weights[m:])
-            # Pack independent systems end-to-end with zero cross-joint
-            # subdiagonals. Reuse their Cholesky factor in both directions.
-            bands = self.bands[:, :, None] + curvature.reshape(3, n, -1)
-            factor = cholesky_banded(bands.transpose(0, 2, 1).reshape(3, -1), lower=True)
-            _, ds, dz = direction(product)
-            mu = np.mean(product, axis=0)
-            affine = np.mean((s + _step(s, ds)*ds) * (z + _step(z, dz)*dz), axis=0)
-            sigma = np.clip(affine / mu, 0., 1.)**3
-            dx, ds, dz = direction(product + ds*dz - sigma*mu)
-            step = .995 * np.minimum(_step(s, ds), _step(z, dz))
+            step, dx, ds, dz = _predictor_corrector(
+                self.c, ct, factorize, s, z, primal, stationarity, product, delta
+            )
             x += step * dx
             s += step * ds
             z += step * dz
