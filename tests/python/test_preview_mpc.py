@@ -345,13 +345,55 @@ def test_banded_certificate_checks_original_velocity_model_and_dual_signs():
     model = planner._banded
     dual = np.zeros((2 * len(model.scale), 2))
     # A feasible command can still be suboptimal.
-    assert not model._check(qp, np.full_like(qp.gradient, .001), dual, 3).success
+    assert np.isinf(model._violations(qp, np.full_like(qp.gradient, .001), dual)).all()
     # Equal upper/lower multipliers cancel in stationarity, but both
     # constraints are slack at the origin.
     dual[:, 1] = .01
-    assert not model._check(qp, np.zeros_like(qp.gradient), dual, 3).success
+    np.testing.assert_array_equal(model._violations(qp, np.zeros_like(qp.gradient), dual), [0., np.inf])
     dual[:, 1] = -1e-12
-    assert not model._check(qp, np.zeros_like(qp.gradient), dual, 3).success
+    np.testing.assert_array_equal(model._violations(qp, np.zeros_like(qp.gradient), dual), [0., np.inf])
+
+
+@pytest.mark.parametrize("margin", [1e-8, 1e-10, 1e-12])
+def test_reversing_at_the_braking_boundary_preserves_other_joints(margin):
+    limits = JointLimits([-1.]*3, [1.]*3, [4.]*3, [24.]*3)
+    planner = FeedforwardJointMPC(limits, horizon=15, dt=.02)
+    # The two moving joints can only just brake before a position limit.
+    # Keep an unconstrained joint between them in the packed solve.
+    direction = np.array([1., 0., -1.])
+    minimum = np.maximum(-4., 2.5 - .48*np.arange(1, 16))
+    brake = np.maximum(0., minimum)
+    q = 1. - .02*brake.sum() - margin
+    state = RobotState(q*direction, 2.5*direction)
+    qp = planner.formulate(state, -direction)
+    expected = np.outer(minimum, direction).ravel()
+    # At the componentwise minimum, the gradient points out of the
+    # feasible descent cone. Convexity makes this the exact solution.
+    assert np.all((qp.hessian @ expected + qp.gradient).reshape(-1, 3) * direction >= 0.)
+    result = planner._solve_banded(qp, np.outer(brake, direction).ravel())
+    assert result.success and result.violation < 1e-8
+    np.testing.assert_allclose(result.x, expected, atol=1e-8, rtol=0.)
+
+
+def test_recovery_only_recomputes_uncertified_joints(monkeypatch):
+    planner = FeedforwardJointMPC(LIMITS, horizon=12, dt=.02)
+    qp = planner.formulate(STATE, [-1., 1.])
+    assert planner._solve_banded(qp, None).success
+    model = planner._banded
+    solve = model._constrained
+    calls = []
+
+    def corrupt_one(solution, dual, active, *args, retry):
+        steps, pending = solve(solution, dual, active, *args, retry=retry)
+        calls.append((active.tolist(), steps))
+        if not retry:
+            dual[0, 1] = -1.
+        return steps, pending
+
+    monkeypatch.setattr(model, "_constrained", corrupt_one)
+    result = planner._solve_banded(qp, None)
+    assert result.success and [indices for indices, _ in calls] == [[0, 1], [1]]
+    assert result.iterations == sum(steps for _, steps in calls)
 
 
 def test_overridden_problem_does_not_reuse_banded_factors(monkeypatch):
