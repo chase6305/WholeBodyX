@@ -18,7 +18,7 @@ def task_commands(tasks):
     limits = JointLimits([-2.], [2.], [1.])
     state = RobotState([0.], [0.])
     commands = {}
-    for name in ("python", "hierarchical", "minimax", "huber"):
+    for name in ("python", "hierarchical", "minimax", "huber", "task-scaling"):
         controller = registry.create_controller(name, limits)
         result = controller.step(state, tasks, .02)
         if result.command is None:
@@ -33,6 +33,28 @@ def task_conflict():
 
 def task_outlier():
     return task_commands([LinearTask([[1.]], [v]) for v in (.1, .1, 10.)])
+
+
+def preserve_direction():
+    """Two outputs share three joints with different speed limits."""
+    limits = JointLimits([-1.]*3, [1.]*3, [.2, 1., .8])
+    task = LinearTask([[1., 1., 0.], [0., 0., 1.]], [2., 1.])
+    state = RobotState([0.]*3, [0.]*3)
+    registry = BackendRegistry()
+    results = {}
+    for name in ("python", "task-scaling"):
+        controller = registry.create_controller(name, limits)
+        result = controller.step(state, [task], .02)
+        if result.command is None:
+            raise RuntimeError(result.solver.detail)
+        velocity = result.command.velocity
+        results[name] = {
+            "velocity_rad_s": velocity.tolist(),
+            "task_output": (task.jacobian @ velocity).tolist(),
+        }
+        if name == "task-scaling":
+            results[name]["scale"] = controller.last_scale
+    return results
 
 
 def rest_target():
@@ -101,6 +123,7 @@ def run(backend="python"):
     return {
         "conflict_velocity_rad_s": task_conflict(),
         "outlier_velocity_rad_s": task_outlier(),
+        "direction": preserve_direction(),
         "rest_target": rest_target(),
         "tracking_wbc": backend,
         "tracking": {name: track(name, backend) for name in names},

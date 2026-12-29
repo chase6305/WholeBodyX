@@ -346,7 +346,7 @@ def test_close_during_real_pending_solve_reaps_child_and_relay():
         worker.close()
     assert not worker._relay.is_alive() and not Path(f"/proc/{worker.pid}").exists()
 
-@pytest.mark.parametrize("name", ["hierarchical", "minimax", "huber", "other"])
+@pytest.mark.parametrize("name", ["hierarchical", "minimax", "huber", "task-scaling", "other"])
 def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
     with pytest.raises(ValueError, match="built-in joint MPC"):
         ProcessMPCWorker(limits(), backend=name)

@@ -8,8 +8,9 @@ uv run python examples/python/control_strategies.py
 uv run wholebodyx run disturbance_recovery --backend hierarchical --mpc-backend blocked
 uv run wholebodyx run coordination --backend minimax
 uv run python examples/python/control_strategies.py --backend huber
+uv run wholebodyx run coordination --backend task-scaling
 uv run wholebodyx run mpc_retargeting --mpc-backend reach
-uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hierarchical minimax huber
+uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hierarchical minimax huber task-scaling
 ```
 
 ## 选择 MPC
@@ -121,6 +122,7 @@ print(reference.position, reference.velocity)
 | 分层 `HierarchicalWBC` | `hierarchical` | 1.00 | 先最小化第一层误差，再保持已达到的输出求下一层 |
 | 最小化最坏误差 `MinimaxWBC` | `minimax` | 约 0.33 | 最小化所有行中最大的 `sqrt(weight) * abs(J v - target)` |
 | Huber 损失 `HuberWBC` | `huber` | 约 0.94 | 误差超过 `delta` 后，各行对目标函数的斜率保持不变 |
+| 统一任务缩放 `TaskScalingWBC` | `task-scaling` | 0.60 | 先按权重消解冲突，再尽量按统一的比例完成任务变化 |
 
 `hierarchical.step(state, tasks, dt)` 按列表顺序逐项降低优先级。要让多个任务同级，
 用 `step_levels` 显式分组。同层的权重决定平方误差的相对重要性。高优先级任务即使因饱和未达到目标，
@@ -164,6 +166,41 @@ print(result.command.velocity)  # [0.5, -0.1]
 实现用重加权拟合估计较大问题的初值，随后在关节边界和误差阈值之间求解分段二次问题。
 每次跨过阈值都更新线性区与二次区。验收时使用对偶下界检查目标差距。
 数值失败或无法通过验收时不会输出命令。
+
+### 在关节饱和时保持任务方向
+
+`TaskScalingWBC` 适合需要保持多个速度分量之比的任务，例如手部沿给定方向运动。
+在三关节示例中，第一项任务取前两轴的速度之和，第二项取第三轴速度，目标为 `[2, 1]`。
+三轴速度上限为 `[0.2, 1, 0.8]` rad/s。第一项最多达到 1.2，因而统一比例至多为 60%。
+
+| 方法 | 关节速度，rad/s | 实际任务输出 |
+| --- | --- | --- |
+| 加权最小二乘 | 0.2，1，0.8 | 1.2，0.8 |
+| 将最小范数解 `[1, 1, 1]` 直接缩小到可行范围 | 0.2，0.2，0.2 | 0.4，0.2 |
+| `task-scaling` 利用冗余关节重分配 | 0.2，1，0.6 | 1.2，0.6 |
+
+```python
+from wholebodyx import JointLimits, LinearTask, RobotState, TaskScalingWBC
+
+limits = JointLimits([-1.] * 3, [1.] * 3, [.2, 1., .8])
+controller = TaskScalingWBC(limits)
+task = LinearTask([[1., 1., 0.], [0., 0., 1.]], [2., 1.])
+result = controller.step(RobotState([0.] * 3, [0.] * 3), [task], .02)
+if result.command is None:
+    raise RuntimeError(result.solver.detail)
+print(result.command.velocity, controller.last_scale)
+```
+
+每个周期先计算满足限位和制动条件、离零最近的关节速度 `v0`。可调关节的目标增量来自
+`target - J @ v0` 的加权最小二乘拟合。用奇异值分解消除任务冲突，默认忽略不超过最大奇异值
+`1e-8` 倍的方向，可用 `rcond` 修改相对阈值。得到最小范数增量 `d` 和保留任务的零空间基 `Z`。
+在关节范围内选择 `v = v0 + alpha * d + Z @ z`，先将 `alpha` 在 0 到 1 之间最大化，
+再最小化关节速度范数。末尾重新检查关节边界与保留的方向。
+
+`last_scale` 表示本次完成了多少**投影后的任务变化**。若任务冲突、某轴被锁定或矩阵接近奇异，
+比例为 1 也可能存在原始任务误差。当没有保留的变化量时比例按 1 计，复位或失败后为 `None`。
+若需要制动，缩放从 `v0` 对应的输出开始。某个分量完全无法按要求前进时，两个分量都可能暂停推进。
+若需要独立追踪其他目标，应考虑分层或加权最小二乘。
 
 ## 可复现实验
 

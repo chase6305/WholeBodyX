@@ -411,6 +411,10 @@ def test_control_strategies_compare_conflict_and_full_resolution_plans():
     outlier = results["outlier_velocity_rad_s"]
     assert outlier["python"] == pytest.approx(1.)
     assert outlier["huber"] == pytest.approx(.225)
+    direction = results["direction"]
+    assert direction["python"]["task_output"] == pytest.approx([1.2, .8], abs=1e-6)
+    assert direction["task-scaling"]["task_output"] == pytest.approx([1.2, .6])
+    assert direction["task-scaling"]["scale"] == pytest.approx(.6)
     rest = results["rest_target"]
     assert rest["python"]["velocities_rad_s"][-1][0] > .1
     assert rest["stopping"]["velocities_rad_s"][-1] == [0., 0.]
@@ -428,12 +432,13 @@ def test_control_strategies_compare_conflict_and_full_resolution_plans():
 
 
 @pytest.mark.parametrize("motion", ["march", "pickup"])
-def test_h1_known_motion_preview_reuses_references_and_settles(motion):
+@pytest.mark.parametrize("backend", ["hierarchical", "task-scaling"])
+def test_h1_known_motion_preview_reuses_references_and_settles(motion, backend):
     pytest.importorskip("pinocchio")
     module = example("h1_mpc_wbc")
     if not module.DEFAULT_URDF.is_file():
         pytest.skip("external H1 asset is not present")
-    result = module.run(backend="hierarchical", motion=motion, preview=True)
+    result = module.run(backend=backend, motion=motion, preview=True)
     assert result["mpc_backend"] == "feedforward" and result["replans"] == 80
     assert result["max_constraint_violation"] <= 1e-6
     assert result["final_joint_error_rad"] < 1e-5

@@ -32,7 +32,7 @@ def _scaled(jacobian, target, scale):
     return matrix / size, (target * scale) / size
 
 
-def _fit(a, b, c, d):
+def _fit(a, b, c, d, *, resolution=0.):
     """Minimize ||a x - b|| with c x <= d, starting at feasible x = 0.
 
     Each iteration works on the face of the current blocking inequalities.
@@ -65,7 +65,14 @@ def _fit(a, b, c, d):
             fraction = np.full_like(d, np.inf)
             # Ignore only roundoff along a face parallel to this step.
             parallel = 1e-12 * np.linalg.norm(step)
-            np.divide(np.maximum(d - c @ x, 0.), rate, out=fraction, where=rate > parallel)
+            room = d - c @ x
+            blocking = rate > parallel
+            if resolution:
+                # A numerically projected direction can graze two opposing
+                # faces. Block only resolvable crossings. The caller clips
+                # and checks the physical command after solving.
+                blocking &= rate > room + resolution
+            np.divide(np.maximum(room, 0.), rate, out=fraction, where=blocking)
             blocker = np.argmin(fraction)
             if fraction[blocker] < 1.:
                 x += fraction[blocker] * step

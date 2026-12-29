@@ -68,6 +68,11 @@ def _huber_controller(limits, **settings):
     return HuberWBC(limits, **settings)
 
 
+def _task_scaling_controller(limits, **settings):
+    from .task_scaling import TaskScalingWBC
+    return TaskScalingWBC(limits, **settings)
+
+
 def _check_native():
     from .native import _extension
     _extension()
@@ -113,6 +118,7 @@ _BUILTINS = {
     "hierarchical": _Backend(_hierarchical_controller, None, None),
     "minimax": _Backend(_minimax_controller, None, None),
     "huber": _Backend(_huber_controller, None, None),
+    "task-scaling": _Backend(_task_scaling_controller, None, None),
 }
 
 
