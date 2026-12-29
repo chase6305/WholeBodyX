@@ -27,6 +27,9 @@ assert "hierarchical" in registry.names("controller")
 assert "wholebodyx.preview_mpc" not in sys.modules
 assert "wholebodyx.reach_mpc" not in sys.modules
 assert "wholebodyx.tube_mpc" not in sys.modules
+assert "wholebodyx.sampling_mpc" not in sys.modules
+assert "wholebodyx.obstacles" not in sys.modules
+assert "wholebodyx.barrier_wbc" not in sys.modules
 assert "wholebodyx.frame_mpc" not in sys.modules
 assert "wholebodyx.points" not in sys.modules
 assert "wholebodyx.task_wbc" not in sys.modules
@@ -48,6 +51,12 @@ from wholebodyx.prediction import KernelJointPredictor
 assert KernelJointPredictor is wbx.KernelJointPredictor
 from wholebodyx.reach_mpc import ReachabilityJointMPC
 assert ReachabilityJointMPC is wbx.ReachabilityJointMPC
+from wholebodyx.barrier_wbc import BrakingBarrierWBC
+from wholebodyx.obstacles import BallObstacle, ClearanceCost
+from wholebodyx.sampling_mpc import CrossEntropyMPC, PathIntegralMPC
+assert BrakingBarrierWBC is wbx.BrakingBarrierWBC
+assert BallObstacle is wbx.BallObstacle and ClearanceCost is wbx.ClearanceCost
+assert CrossEntropyMPC is wbx.CrossEntropyMPC and PathIntegralMPC is wbx.PathIntegralMPC
 from wholebodyx.tube_mpc import TubeJointMPC
 assert TubeJointMPC is wbx.TubeJointMPC
 from wholebodyx.frame_mpc import FrameTrackingMPC
