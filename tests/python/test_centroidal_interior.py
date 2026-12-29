@@ -200,3 +200,69 @@ def test_original_units_refinement_recovers_scaled_stationarity():
     result = _refine(problem, np.eye(1), x, dual, np.zeros(2))
     np.testing.assert_array_equal(result, x)
     np.testing.assert_array_equal(dual, [1.000001, 0., 0., 0.])
+
+
+@pytest.mark.parametrize("n, dt, edges", [(32, .02, 3), (60, .1, 5), (100, .15, 8)])
+def test_banded_newton_matches_full_normal_equation(n, dt, edges):
+    from wholebodyx._preview_qp import _PreviewCoordinates
+
+    theta = np.arange(edges) * 2 * np.pi / edges + .25
+    support = np.column_stack((.15*np.cos(theta), .12*np.sin(theta)))
+    planner = CoMPreviewMPC(support, .82, horizon=n, dt=dt)
+    model = _PreviewCoordinates(planner)
+    band = model.band
+    rng = np.random.default_rng(n)
+    weights = rng.uniform(.01, 2., len(planner.problem._constraint))
+    packed = band.normal_matrix(weights)
+    full = np.zeros((2*n, 2*n))
+    for lag in range(8):
+        j = np.arange(2*n-lag)
+        full[j+lag, j] = full[j, j+lag] = packed[lag, :len(j)]
+
+    # Compare every entry, including the truncated first three stages,
+    # off-band zeros and the terminal capture contribution.
+    change = np.kron(band.change, np.eye(2))
+    dense = model.normal_matrix(weights)
+    np.testing.assert_allclose(full, change.T @ dense @ change, rtol=1e-9, atol=1e-9)
+    solve = band.factor(weights)
+    for rhs in rng.normal(size=(2, 2*n)):
+        np.testing.assert_allclose(solve(rhs), np.linalg.solve(dense, rhs),
+                                   atol=1e-8, rtol=1e-8)
+
+
+@pytest.mark.parametrize("failure", ["factor", "certificate"])
+def test_banded_failure_retries_dense_from_fresh_seed(monkeypatch, failure):
+    from wholebodyx import _preview_qp
+
+    planner = CoMPreviewMPC(SUPPORT, .8, horizon=60)
+    original = _preview_qp._predict_correct
+    starts = []
+
+    def trial(model, problem, bounds, start, barrier, *, band=None):
+        starts.append(start.copy())
+        if band is not None:
+            start.fill(np.nan)
+            if failure == "factor":
+                raise np.linalg.LinAlgError("injected")
+            return None
+        return original(model, problem, bounds, start, barrier)
+
+    monkeypatch.setattr(_preview_qp, "_predict_correct", trial)
+    plan = planner.plan([0., 0.], [.02, -.01], [.05, .03], np.tile([.08, .04], (60, 1)))
+    assert len(starts) >= 2
+    np.testing.assert_array_equal(starts[0], starts[1])
+    assert planner._interior_solves == 1 and planner._qp_solves == 0
+    assert planner.validate_plan(plan) <= 1e-6
+
+
+def test_long_active_preview_uses_banded_factor(monkeypatch):
+    from wholebodyx import _preview_qp
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected dense retry")
+
+    monkeypatch.setattr(_preview_qp, "cho_factor", unexpected)
+    planner = CoMPreviewMPC(SUPPORT, .8, horizon=100)
+    plan = planner.plan(*np.zeros((3, 2)), np.tile([.08, .04], (100, 1)))
+    assert planner._interior_solves == 1
+    assert planner.validate_plan(plan) == 0

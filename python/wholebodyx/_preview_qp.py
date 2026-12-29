@@ -1,8 +1,75 @@
 """Bounded predictor-corrector trial for the condensed CoM preview QP."""
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve, lstsq, solve_triangular
+from scipy.linalg import (
+    cho_factor, cho_solve, cho_solve_banded, cholesky_banded, lstsq, solve_triangular,
+)
 from scipy.linalg.blas import dsymv
+
+
+class _BandedNewton:
+    """Solve the same Newton equation in third-difference coordinates.
+
+    Write jerk = D u where D is the third backward difference with zero
+    prehistory. Each integrated jerk response is quadratic in lag or lower,
+    so multiplying by D cancels all but the four latest time slots. With
+    x = R D u the normal matrix therefore has lower bandwidth seven for
+    interleaved planar coordinates. Only the Newton solve changes basis.
+    """
+
+    def __init__(self, planner):
+        n = planner.horizon
+        difference = np.diff(np.eye(n), n=3, axis=0, prepend=np.zeros((3, n)))
+        self.change = planner._unconstrained_factor[::2, ::2] @ difference
+        cost = self.change.T @ self.change
+        self.cost = np.zeros((n, 2, 8))
+        for lag in range(4):
+            self.cost[:n-lag, :, 2*lag] = cost.diagonal(lag)[:, None]
+
+        # Time invariance lets us use the final interval as a template.
+        # Earlier intervals simply drop columns preceding the first input.
+        edges = len(planner.normals)
+        a = planner.problem._constraint
+        rows = np.vstack((a[2*n-2:2*n, -8:], a[8*n-6:8*n, -8:],
+                          a[10*n-2:10*n, -8:], a[-5*edges:, -8:]))
+        local = rows @ np.kron(difference[-4:, -4:], np.eye(2))
+        # Store each row's outer product in LAPACK lower-band order,
+        # grouped by the four possible offsets from the current time.
+        i, j = np.tril_indices(8)
+        packed = np.zeros((len(rows), 8, 8))
+        packed[:, j, i-j] = local[:, i] * local[:, j]
+        self.stage = packed[:-edges].reshape(-1, 64)
+        self.terminal = packed[-edges:].reshape(-1, 64)
+
+    def normal_matrix(self, weights):
+        n = len(self.cost)
+        edges = len(self.terminal)
+        by_time = np.hstack((weights[:2*n].reshape(n, 2), weights[2*n:8*n].reshape(n, 6),
+                             weights[8*n:10*n].reshape(n, 2), weights[10*n:-edges].reshape(n, -1)))
+        blocks = by_time @ self.stage
+        blocks[-1] += weights[-edges:] @ self.terminal
+        blocks = blocks.reshape(n, 4, 2, 8)
+        band = self.cost.copy()
+        for lag in range(4):
+            band[:n-lag] += blocks[lag:, 3-lag]
+        return band.reshape(-1, 8).T
+
+    def factor(self, weights):
+        normal = self.normal_matrix(weights)
+        if not np.isfinite(normal).all():
+            raise FloatingPointError
+        factor = cholesky_banded(normal, lower=True, overwrite_ab=True, check_finite=False)
+        if not np.isfinite(factor).all():
+            raise FloatingPointError
+
+        def solve(rhs):
+            b = self.change.T @ rhs.reshape(-1, 2)
+            if not np.isfinite(b).all():
+                raise FloatingPointError
+            u = cho_solve_banded((factor, True), b.ravel(), check_finite=False)
+            return (self.change @ u.reshape(-1, 2)).ravel()
+
+        return solve
 
 
 def _step(value, delta):
@@ -20,6 +87,13 @@ class _PreviewCoordinates:
 
     def __init__(self, planner):
         n = planner.horizon
+        # Below this crossover dense BLAS is already inexpensive.
+        self.band = None
+        if n >= 32:
+            try:
+                self.band = _BandedNewton(planner)
+            except FloatingPointError:
+                pass  # The original dense coordinates may still be usable.
         factor = planner._unconstrained_factor[::2, ::2]
         self.transform = solve_triangular(factor, np.eye(n))
         capture = np.array([1., np.sqrt(planner.height / planner.gravity), 0.])
@@ -60,6 +134,19 @@ class _PreviewCoordinates:
         normal[::2, 1::2] = support.T @ (support * blocks[:, 2, None])
         normal[1::2, ::2] = normal[::2, 1::2].T
         return normal
+
+    def factor(self, weights):
+        normal = self.normal_matrix(weights)
+        if not np.isfinite(normal).all():
+            raise FloatingPointError
+        factor = cho_factor(normal, overwrite_a=True, check_finite=False)
+        if not np.isfinite(factor[0]).all():
+            raise FloatingPointError
+
+        def solve(rhs):
+            return cho_solve(factor, rhs, check_finite=False)
+
+        return solve
 
 
 def _certified(problem, decision, dual):
@@ -174,10 +261,21 @@ def _interior_decision(planner, problem, initial, stamp):
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
             if planner._coordinates is None:
                 planner._coordinates = _PreviewCoordinates(planner)
+            model = planner._coordinates
+            if model.band is not None:
+                # Try the preferred seed once. Regenerate all dense seeds on
+                # failure, since the iteration updates its start in place.
+                start, barrier = next(_starts(planner, initial, stamp))
+                try:
+                    decision = _predict_correct(model, problem, bounds, start, barrier,
+                                                band=model.band)
+                except (FloatingPointError, np.linalg.LinAlgError):
+                    decision = None
+                if decision is not None:
+                    return decision
             for start, barrier in _starts(planner, initial, stamp):
                 try:
-                    decision = _predict_correct(planner._coordinates, problem, bounds,
-                                                start, barrier)
+                    decision = _predict_correct(model, problem, bounds, start, barrier)
                 except (FloatingPointError, np.linalg.LinAlgError):
                     continue
                 if decision is not None:
@@ -187,7 +285,8 @@ def _interior_decision(planner, problem, initial, stamp):
         return None
 
 
-def _predict_correct(model, problem, bounds, start, barrier):
+def _predict_correct(model, problem, bounds, start, barrier, *, band=None):
+    newton = model if band is None else band
     rows = len(problem.upper)
     paired = 2 * model.pairs
 
@@ -237,18 +336,13 @@ def _predict_correct(model, problem, bounds, start, barrier):
         ratio = dual / slack
         weights = ratio[:rows].copy()
         weights[:paired] += ratio[rows:]
-        normal = model.normal_matrix(weights)
-        if not np.isfinite(normal).all():
-            return None
-        factor = cho_factor(normal, overwrite_a=True, check_finite=False)
-        if not np.isfinite(factor[0]).all():
-            return None
+        solve = newton.factor(weights)
 
         def direction(product):
             rhs = transpose((product - dual * primal) / slack) - stationarity
             if not np.isfinite(rhs).all():
                 raise FloatingPointError
-            dx = cho_solve(factor, rhs, check_finite=False)
+            dx = solve(rhs)
             ds = -primal - apply(dx)
             dy = -(product + dual * ds) / slack
             return dx, ds, dy
