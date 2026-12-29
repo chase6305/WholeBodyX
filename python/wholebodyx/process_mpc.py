@@ -17,12 +17,14 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .backends import _builtin_planner
+from .backends import _PREVIEW_PLANNERS, _builtin_planner
 from .mpc import (
     JointPlan,
+    JointTrajectory,
     PlanResult,
     _check_plan_acceptance,
     _MPCSettings,
+    _preview_positions,
     _time_window,
     _validated_joint_plan,
 )
@@ -38,6 +40,8 @@ class PlanningToken:
 
 @dataclass(frozen=True)
 class PlanningReply:
+    """Owner-side snapshots. A path goal contains sampled numeric positions."""
+
     token: PlanningToken
     state: RobotState
     goal: np.ndarray
@@ -103,7 +107,39 @@ def _snapshot_solution(value):
         if not np.isfinite(value).all():
             raise ValueError("worker solution must be a finite 1-D array")
         return value.view()
+    if np.iscomplexobj(value):
+        raise ValueError("worker solution must be real-valued")
     return _snapshot(value, 1, "worker solution")
+
+
+def _worker_preview(worker, state, goal):
+    if worker.backend not in _PREVIEW_PLANNERS:
+        raise ValueError("JointTrajectory requires a preview planner")
+    return _immutable(_preview_positions(
+        state, goal, worker.dt, worker.horizon, include_current=worker.backend == "feedforward"
+    ))
+
+
+def _decision_size(backend, horizon, joints):
+    if backend == "blocked":
+        from .preview_mpc import _default_blocks
+        return len(_default_blocks(horizon)) * joints
+    return horizon * joints * (2 if "sparse" in backend else 1)
+
+
+def _check_preview_decision(backend, plan, decision):
+    """Validate preview-specific invariants even on a custom relay path."""
+    if backend not in _PREVIEW_PLANNERS:
+        return
+    velocities = plan.velocities
+    blocks = decision.reshape(-1, velocities.shape[1])
+    if backend == "blocked":
+        from .preview_mpc import _default_blocks
+        blocks = np.repeat(blocks, _default_blocks(len(velocities)), axis=0)
+    if not np.array_equal(velocities, blocks):
+        raise ValueError("worker returned inconsistent block velocities")
+    if backend == "stopping" and np.any(velocities[-1] != 0.):
+        raise ValueError("worker returned a nonzero terminal velocity")
 
 
 def _child_main(connection, backend, settings):
@@ -155,7 +191,11 @@ def _child_main(connection, backend, settings):
                 generation = token.generation
             started = perf_counter()
             try:
-                outcome = planner.solve(RobotState(q, v, stamp), goal)
+                state = RobotState(q, v, stamp)
+                if goal.ndim == 2:
+                    outcome = planner.solve_trajectory(state, goal)
+                else:
+                    outcome = planner.solve(state, goal)
             except (ValueError, RuntimeError) as exc:
                 outcome = PlanResult(QPResult("error", detail=str(exc)[:1000]))
             solve_ms = (perf_counter() - started) * 1000
@@ -294,17 +334,27 @@ class ProcessMPCWorker:
         return self.runtime_info
 
     def submit(self, state, goal):
-        """Snapshot inputs; return a token, or None if the relay slot is busy."""
+        """Return a token, or None if the relay slot is busy.
+
+        Preview backends also accept a JointTrajectory or an array of N
+        future positions, optionally preceded by the current target. The
+        caller samples the trajectory before attempting the mailbox lock.
+        """
         if self.error is not None:
             raise RuntimeError(self.error)
         self._settings.limits.check_state(state)
         state = RobotState(state.q, state.v, state.stamp)
         object.__setattr__(state, "q", _immutable(state.q))
         object.__setattr__(state, "v", _immutable(state.v))
-        goal = _snapshot(goal, 1, "goal")
-        if goal.shape != state.q.shape:
-            raise ValueError("goal and state dimensions differ")
-        _time_window(state.stamp, self.dt, self.horizon)
+        if isinstance(goal, JointTrajectory) or np.ndim(goal) == 2:
+            goal = _worker_preview(self, state, goal)
+        else:
+            if np.iscomplexobj(goal):
+                raise ValueError("goal must be real-valued")
+            goal = _snapshot(goal, 1, "goal")
+            if goal.shape != state.q.shape:
+                raise ValueError("goal and state dimensions differ")
+            _time_window(state.stamp, self.dt, self.horizon)
         if not self._lock.acquire(blocking=False):
             return None
         try:
@@ -370,12 +420,7 @@ class ProcessMPCWorker:
             )
         shape = (self.horizon, state.q.size)
         velocity_count = shape[0] * shape[1]
-        if self.backend == "blocked":
-            from .preview_mpc import _default_blocks
-            blocks = _default_blocks(self.horizon)
-            size = len(blocks) * state.q.size
-        else:
-            size = velocity_count * (2 if "sparse" in self.backend else 1)
+        size = _decision_size(self.backend, self.horizon, state.q.size)
         x = _snapshot_solution(result.x)
         if x.shape != (size,):
             raise ValueError("worker returned an invalid solution shape or missing plan")
@@ -391,12 +436,7 @@ class ProcessMPCWorker:
             plan = _validated_joint_plan(outcome.plan, state, self._settings.limits, self.dt)
         if plan.velocities.shape != shape or plan.dt != self.dt:
             raise ValueError("worker returned a different planning model")
-        if self.backend == "blocked":
-            expanded = np.repeat(x.reshape(-1, state.q.size), blocks, axis=0)
-            if not np.array_equal(plan.velocities, expanded):
-                raise ValueError("worker returned inconsistent block velocities")
-        if self.backend == "stopping" and np.any(plan.velocities[-1] != 0.):
-            raise ValueError("worker returned a nonzero terminal velocity")
+        _check_preview_decision(self.backend, plan, x)
         return PlanResult(
             QPResult("solved", x, result.iterations, result.violation, result.detail), plan
         )
@@ -440,7 +480,7 @@ class ProcessMPCWorker:
                                 self._counts["discarded"] += 1
                         # The mailbox now owns the accepted reply. Release
                         # the wire data and local references before idling.
-                        del message, outcome, reply
+                        del message, outcome, reply, state, goal
                         sent = None
                     else:
                         raise ValueError("unexpected planner worker message")
@@ -458,6 +498,7 @@ class ProcessMPCWorker:
                                 ("solve", token, state.q, state.v, state.stamp, goal)
                             )
                             sent = request
+                        del request, state, goal
                 if not self._process.is_alive():
                     raise RuntimeError("planner worker exited unexpectedly")
         except BaseException as exc:

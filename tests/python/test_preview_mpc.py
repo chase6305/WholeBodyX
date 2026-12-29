@@ -402,3 +402,20 @@ def test_nearly_fixed_velocity_recovers_from_stale_opposite_motion(kind):
         result = planner._solve_banded(problem, warm)
         assert result.success
         np.testing.assert_allclose(result.x, .8, atol=1e-8)
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+def test_current_plus_future_array_matches_timed_samples_without_guessing_first_slope(kind):
+    planner = kind(LIMITS, horizon=7, dt=.05)
+    path = JointTrajectory(lambda t: [.8 + .01*t, -.6 + .003*t*t])
+    positions = np.array([path.sample(STATE.stamp + i*.05) for i in range(8)])
+    positions[0] += [.03, -.1]
+    timed = JointTrajectory(lambda t: positions[round((t - STATE.stamp)/.05)])
+    expected = planner.formulate_trajectory(STATE, timed)
+    numeric = planner.formulate_trajectory(STATE, positions)
+    np.testing.assert_array_equal(numeric.gradient, expected.gradient)
+    future_only = planner.formulate_trajectory(STATE, positions[1:])
+    if kind is FeedforwardJointMPC:
+        assert not np.array_equal(numeric.gradient[:2], future_only.gradient[:2])
+    else:
+        np.testing.assert_array_equal(numeric.gradient, future_only.gradient)

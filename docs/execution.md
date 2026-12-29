@@ -100,8 +100,9 @@ PYTHONPATH=build/native uv run --extra urdf python examples/python/urdf_tracking
 
 ## 独立进程关节 MPC
 
-`ProcessMPCWorker` 在 `spawn` 子进程中运行内置 `python`、`native`、`sparse`
-或 `native-sparse` 关节规划器。父进程的 relay 线程负责全部管道收发、结果快照和物理校验；
+`ProcessMPCWorker` 在 `spawn` 子进程中运行内置 `python`、`native`、`sparse`、
+`native-sparse` 关节规划器或[轨迹预览规划器](control_strategies.md)。
+父进程的 relay 线程负责全部管道收发、结果快照和物理校验。
 控制线程的 `submit/poll/cancel` 不等待管道、求解器或被占用的 relay 锁。
 速度轨迹和求解器决策中的速度分量逐位一致时，子进程只发送一份速度数据。
 relay 重建速度轨迹并验收其维度、积分、边界和速度变化率。大决策在收到不可写数据时
@@ -116,6 +117,17 @@ relay 重建速度轨迹并验收其维度、积分、边界和速度变化率�
 标准进程 worker 的回复可直接移交其已验收的轨迹快照。控制线程核对请求、验收时使用的限位
 和当前控制区间。使用自定义 worker、替换轮询方法，或接收时的限位与 worker 不一致时，
 控制线程对回复执行完整验收。
+
+使用 `smooth`、`blocked`、`stopping` 或 `feedforward` 时，可在 `seed` 与后续的
+`session.step` 中传入同一个 `JointTrajectory` 实例。新实例会隔离旧请求。申请重规划时，
+调用方按预测状态的时间采样，未来 N 个位置构成一份数值快照。前馈规划器还采样该预测起点。
+`PlanningReply.goal` 保留本次请求的数值快照，`references.active_goal` 返回已接续的轨迹实例
+或固定目标副本。直接调用 `worker.submit` 时也可传入形状为 `(N, joints)` 或
+`(N+1, joints)` 的数组，后者第 1 行是当前目标。采样函数本身不会发送到子进程。
+
+采样发生在请求进入邮箱前。调用方需要为采样和复制预留时间，避免在回调中等待外部数据。
+若邮箱忙，下一次尝试会按新的预测起点重新采样。子进程求解耗时不包括这些步骤。
+采样失败或回复中的目标与请求不符会清空参考并要求重新复位和设置种子。
 
 ```mermaid
 flowchart LR
@@ -158,6 +170,7 @@ flowchart LR
 
 ```bash
 OPENBLAS_NUM_THREADS=1 uv run python examples/python/process_mpc_wbc.py
+OPENBLAS_NUM_THREADS=1 uv run python examples/python/process_mpc_wbc.py --preview --wbc-backend huber
 OPENBLAS_NUM_THREADS=1 PYTHONPATH=build/native uv run python examples/python/process_mpc_wbc.py --backend native-sparse
 ```
 

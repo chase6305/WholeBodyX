@@ -112,7 +112,7 @@ class _MPCSettings:
 
 @dataclass(frozen=True, eq=False)
 class JointTrajectory:
-    """A time-indexed joint position reference for synchronous preview.
+    """A time-indexed joint position reference for preview planning.
 
     Keep the same instance while following one trajectory. A new instance
     requests an immediate replan, even when the function object is reused.
@@ -129,6 +129,25 @@ class JointTrajectory:
         if not isfinite(stamp) or stamp < 0:
             raise ValueError("invalid trajectory stamp")
         return _real_qp_array(self.position_at(float(stamp)), 1, "trajectory position")
+
+
+def _preview_positions(state, targets, dt, horizon, *, include_current):
+    """Snapshot a numeric preview, sampling callbacks only in the owner."""
+    _time_window(state.stamp, dt, horizon)
+    if isinstance(targets, JointTrajectory):
+        start = 0 if include_current else 1
+        knots = np.empty((horizon + 1 - start, state.q.size))
+        for i in range(start, horizon + 1):
+            sample = targets.sample(state.stamp + i*dt)
+            if sample.shape != state.q.shape:
+                raise ValueError("trajectory and state dimensions differ")
+            knots[i - start] = sample
+        knots.setflags(write=False)
+        return knots
+    knots = _real_qp_array(targets, 2, "targets")
+    if len(knots) not in (horizon, horizon + 1) or knots.shape[1] != state.q.size:
+        raise ValueError("targets must contain every future position and optionally the current one")
+    return knots
 
 
 @dataclass(frozen=True)

@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from wholebodyx import (AsyncMPCReferenceManager, JointLimits, JointPlan, KinematicWBC,
+from wholebodyx import (AsyncMPCReferenceManager, BackendRegistry, JointLimits, JointPlan,
+                        JointTrajectory, KinematicWBC,
                         PlanningReply, PlanningToken, PlanResult, QPResult, RobotState,
                         VelocitySession)
 from wholebodyx.simulation import JointIntegrator
@@ -501,3 +502,99 @@ def test_session_rejects_ambiguous_or_mismatched_reference_manager():
     manager.limits = JointLimits([-2.], [2.], [.8], [2.])
     with pytest.raises(ValueError, match="limits differ"):
         VelocitySession(*args, reference_manager=manager)
+
+
+def finish_preview(worker):
+    token, start, targets = worker.request
+    planner = BackendRegistry().create_planner(
+        worker.backend, worker.limits, horizon=worker.horizon, dt=worker.dt
+    )
+    outcome = planner.solve_trajectory(start, targets)
+    assert outcome.plan is not None
+    worker.request = None
+    worker.reply = PlanningReply(token, start, targets, outcome, 1.)
+    return worker.reply
+
+
+@pytest.mark.parametrize("backend", ["smooth", "blocked", "stopping", "feedforward"])
+def test_preview_samples_predicted_time_only_on_submission_and_preserves_handle(backend):
+    worker = Worker()
+    worker.backend = backend
+    manager = AsyncMPCReferenceManager(worker, lookahead=.2, replan_period=.4)
+    hold = JointPlan(np.zeros((21, 1)), np.zeros((20, 1)), 1., .1)
+    visits, buffer = [], np.empty(1)
+
+    def position(stamp):
+        visits.append(stamp)
+        buffer[0] = .08*(stamp - 1.2)**2
+        return buffer
+
+    path = JointTrajectory(position)
+    manager.seed(hold, state(1.), path, .02)
+    assert not visits and manager.active_goal is path
+    assert manager.update(state(1.), path, .02).success
+    _, predicted, targets = worker.request
+    start = 0 if backend == "feedforward" else 1
+    expected = predicted.stamp + np.arange(start, 21)*.1
+    np.testing.assert_array_equal(visits, expected)
+    buffer[:] = 100.
+    np.testing.assert_allclose(targets[:, 0], .08*(expected - 1.2)**2, atol=1e-12)
+    with pytest.raises(ValueError):
+        targets.setflags(write=True)
+    assert manager.update(state(1.02), path, .02).success
+    reply = finish_preview(worker)
+    assert not manager.update(state(1.1), path, .02).replanned
+    adopted = manager.update(state(1.2), path, .02)
+    assert adopted.replanned and manager.active_goal is path
+    np.testing.assert_allclose(adopted.velocity, reply.outcome.plan.velocities[0], atol=1e-7)
+    if backend == "feedforward":
+        assert adopted.velocity[0] == pytest.approx(.008, abs=1e-7)
+    np.testing.assert_array_equal(visits, expected)
+
+
+def test_same_callable_new_trajectory_fences_early_reply_and_can_return_to_point():
+    manager, worker = runtime(replan_period=.4)
+    worker.backend = "feedforward"
+    first = JointTrajectory(lambda t: [.1*np.sin(t)])
+    second = JointTrajectory(first.position_at)
+    assert manager.update(state(), first, .02).reason == "goal_changed"
+    old = finish_preview(worker)
+    assert not manager.update(state(.04), first, .02).replanned
+    assert manager.update(state(.06), second, .02).reason == "goal_changed"
+    assert worker.request[0].generation > old.token.generation
+    np.testing.assert_array_equal(manager.active_goal, [.3])
+    finish_preview(worker)
+    assert manager.update(state(.26), second, .02).replanned
+    assert manager.active_goal is second
+    assert manager.update(state(.28), [.2], .02).reason == "goal_changed"
+    assert manager.active_goal is second
+    np.testing.assert_array_equal(worker.request[2], [.2])
+
+
+@pytest.mark.parametrize("corrupt", ["samples", "block", "complex"])
+def test_preview_does_not_adopt_changed_sample_window_or_wrong_block_decisions(corrupt):
+    manager, worker = runtime()
+    worker.backend = "blocked"
+    path = JointTrajectory(lambda t: [.1*t])
+    assert manager.update(state(), path, .02).success
+    reply = finish_preview(worker)
+    if corrupt == "samples":
+        worker.reply = replace(reply, goal=reply.goal + 1e-4)
+    else:
+        result = reply.outcome.solver
+        x = result.x + 1e-4 if corrupt == "block" else result.x.astype(complex)
+        worker.reply = replace(reply, outcome=replace(reply.outcome, solver=replace(result, x=x)))
+    failed = manager.update(state(.2), path, .02)
+    assert not failed.success and failed.reason == "worker_result"
+    assert manager.plan is None and not manager.pending
+
+
+def test_bad_sampler_invalidates_approved_seed_before_worker_submission():
+    manager, worker = runtime()
+    path = JointTrajectory(lambda t: [np.nan])
+    with pytest.raises(ValueError, match="preview planner"):
+        manager.update(state(), path, .02)
+    worker.backend = "smooth"
+    result = manager.update(state(), path, .02)
+    assert not result.success and result.reason == "trajectory"
+    assert manager.plan is None and worker.request is None

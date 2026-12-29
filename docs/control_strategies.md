@@ -24,6 +24,8 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward hierarchi
 和位置跟踪基线的目标函数一致。需要提前跟踪运动时，向 `solve_trajectory` 传入
 `JointTrajectory`，或者传形状为 `(horizon, joints)` 的数组。数组第 1 行对应
 `state.stamp + dt`，末行对应 `state.stamp + horizon * dt`。
+也可以在第一行之前提供当前目标，数组形状为 `(horizon + 1, joints)`。
+前馈规划器用它计算第一段参考速度，其余规划器只使用未来位置。
 
 ```python
 import numpy as np
@@ -44,7 +46,8 @@ print(reference.position, reference.velocity)
 在同步调度器或 `VelocitySession.step(path)` 中反复传入同一个 `path`，只有重规划时才调用采样函数。
 采样时钟与 `RobotState.stamp` 一致，每次返回一维关节位置。改变轨迹时传入新的
 `JointTrajectory` 实例，或主动调用 `invalidate()`。如果参考只定义在一段时间内，采样器需要明确
-终点后的行为，例如保持最后的姿态。异步进程示例使用固定目标，后台规划只传递数值数据。
+终点后的行为，例如保持最后的姿态。[独立进程示例](execution.md#独立进程关节-mpc) 可以通过 `--preview` 使用时间函数。
+主进程在预测的未来起点采样，子进程只接收数值数据。
 
 规划器假设每个速度指令保持一个间隔，按 `q[k+1] = q[k] + dt * v[k]` 积分。
 代价包括每个预测位置的平方误差和速度平方项，末位置用 `terminal_weight` 代替

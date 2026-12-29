@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 from scipy import sparse
 
-from .mpc import JointTrajectory, PlanResult, _JointMPC, _MPCSettings, _time_window
+from .mpc import PlanResult, _JointMPC, _MPCSettings, _preview_positions, _time_window
 from .qp import (OSQPSolver, QPResult, _OSQP_SOLVE, _immutable_matrix_key,
                  _real_qp_array, _same_immutable_key)
 from .sparse_qp import _SparseFixedQP, _sparse_template_bytes
@@ -113,25 +113,14 @@ class _PreviewJointMPC(_JointMPC):
         return self._problem(state, goal)
 
     def formulate_trajectory(self, state, targets):
-        """Track a JointTrajectory or an array of N future positions."""
-        initial = None
-        if isinstance(targets, JointTrajectory):
-            self.limits.check_state(state)
-            _time_window(state.stamp, self.dt, self.horizon)
-            start = 0 if self._feedforward else 1
-            # Snapshot each sample before evaluating the callback again.
-            knots = [targets.sample(state.stamp + i * self.dt)
-                     for i in range(start, self.horizon + 1)]
-            if any(q.shape != state.q.shape for q in knots):
-                raise ValueError("trajectory and state dimensions differ")
-            if self._feedforward:
-                initial = knots.pop(0)
-            targets = np.stack(knots)
-        else:
-            targets = _real_qp_array(targets, 2, "targets")
-            if targets.shape != (self.horizon, state.q.size):
-                raise ValueError("targets must have one position per future knot")
-        return self._problem(state, targets, initial)
+        """Track N future positions, optionally prefixed by the current target."""
+        self.limits.check_state(state)
+        knots = _preview_positions(
+            state, targets, self.dt, self.horizon, include_current=self._feedforward
+        )
+        if len(knots) == self.horizon + 1:
+            return self._problem(state, knots[1:], knots[0])
+        return self._problem(state, knots)
 
     def _problem(self, state, targets, initial=None):
         self.limits.check_state(state)

@@ -7,7 +7,7 @@ from time import perf_counter
 import numpy as np
 
 from .mpc import JointTrajectory, PlanResult, _validated_joint_plan
-from .qp import QPResult
+from .qp import QPResult, _real_qp_array
 from .types import array, positive
 
 
@@ -42,6 +42,21 @@ class ReferenceUpdate:
     @property
     def replanned(self):
         return self.success and self.solve_ms is not None
+
+
+def _reference_goal(state, goal):
+    if isinstance(goal, JointTrajectory):
+        return goal
+    goal = _real_qp_array(goal, 1, "goal")
+    if goal.shape != state.q.shape:
+        raise ValueError("goal and state dimensions differ")
+    return goal
+
+
+def _same_goal(left, right):
+    if isinstance(left, JointTrajectory) or isinstance(right, JointTrajectory):
+        return left is right
+    return np.array_equal(left, right)
 
 
 class MPCReferenceManager:
@@ -80,11 +95,7 @@ class MPCReferenceManager:
         """Hide outdated references at a display boundary without running a solver."""
         stamp = float(stamp)
         if self.plan is not None:
-            if isinstance(goal, JointTrajectory) or isinstance(self._goal, JointTrajectory):
-                changed = goal is not self._goal
-            else:
-                changed = not np.array_equal(goal, self._goal)
-            if changed:
+            if not _same_goal(goal, self._goal):
                 self.invalidate("goal_changed")
             elif stamp < self.plan.stamp or stamp >= self.plan.valid_until:
                 self.invalidate("expired")
@@ -92,10 +103,7 @@ class MPCReferenceManager:
     def update(self, state, goal, control_dt):
         self.limits.check_state(state)
         control_dt = positive(control_dt, "control dt")
-        if not isinstance(goal, JointTrajectory):
-            goal = array(goal, 1, "goal")
-            if goal.shape != state.q.shape:
-                raise ValueError("goal and state dimensions differ")
+        goal = _reference_goal(state, goal)
         control_end = state.stamp + control_dt
         if not isfinite(control_end) or control_end <= state.stamp:
             raise ValueError("control interval cannot be represented")

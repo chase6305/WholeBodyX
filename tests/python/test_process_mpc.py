@@ -12,7 +12,8 @@ from weakref import ref
 import numpy as np
 import pytest
 
-from wholebodyx import AsyncMPCReferenceManager, JointLimits, JointPlan, ProcessMPCWorker, RobotState
+from wholebodyx import (AsyncMPCReferenceManager, BackendRegistry, JointLimits, JointPlan,
+                        JointTrajectory, ProcessMPCWorker, RobotState)
 
 
 def limits(n=3):
@@ -271,6 +272,7 @@ def test_idle_relay_releases_wire_and_consumed_reply_buffers(monkeypatch):
         assert token is not None
         reply = receive(worker, timeout=3.)
         assert reply.token == token and len(buffers) == 2
+        buffers.append(ref(reply.goal))
         del reply
         while any(buffer() is not None for buffer in buffers) and time.monotonic() < deadline:
             time.sleep(.001)
@@ -346,3 +348,60 @@ def test_close_during_real_pending_solve_reaps_child_and_relay():
 def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
     with pytest.raises(ValueError, match="built-in joint MPC"):
         ProcessMPCWorker(limits(), backend=name)
+
+
+@pytest.mark.parametrize("backend", ["smooth", "blocked", "stopping", "feedforward"])
+def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(backend):
+    state = RobotState([.1, -.2, .3], [0.]*3, 4.)
+    shared = np.zeros(3)
+    visits = []
+
+    # This local function cannot be passed to a spawned child.
+    def position(stamp):
+        visits.append(stamp)
+        shared[:] = state.q + (stamp - 4.)**2 * np.array([.2, -.3, .1])
+        return shared
+
+    path = JointTrajectory(position)
+    with ProcessMPCWorker(limits(), backend=backend, horizon=12, dt=.05) as worker:
+        token = worker.submit(state, path)
+        shared[:] = 1e6
+        assert token is not None
+        reply = receive(worker)
+        assert reply.token == token
+        assert len(visits) == 12 + (backend == "feedforward")
+        np.testing.assert_allclose(
+            reply.goal, state.q + (np.array(visits)[:, None] - 4.)**2 * [.2, -.3, .1]
+        )
+        with pytest.raises(ValueError):
+            reply.goal.setflags(write=True)
+        direct = BackendRegistry().create_planner(backend, limits(), horizon=12, dt=.05)
+        reference = direct.solve_trajectory(state, path)
+        np.testing.assert_allclose(reply.outcome.plan.velocities, reference.plan.velocities, atol=1e-7)
+        assert worker.error is None
+
+        # A matrix provided by the owner must also be a submission-time snapshot.
+        samples = reply.goal.copy()
+        assert worker.submit(state, samples) is not None
+        samples[:] = -1e6
+        for invalid in (np.zeros((11, 3)), np.zeros((12, 2)),
+                        np.zeros((14, 3)), np.full((12, 3), 1j)):
+            with pytest.raises(ValueError):
+                worker.submit(state, invalid)
+        repeated = receive(worker)
+        np.testing.assert_array_equal(repeated.goal, reply.goal)
+        np.testing.assert_allclose(repeated.outcome.plan.velocities,
+                                   reference.plan.velocities, atol=1e-7)
+        assert worker.statistics["submitted"] == 2
+    assert not worker._relay.is_alive() and not Path(f"/proc/{worker.pid}").exists()
+
+
+def test_fixed_goal_backend_rejects_path_without_sampling_or_replacing_request():
+    state = RobotState([0.]*3, [0.]*3)
+    with ProcessMPCWorker(limits(), backend="python", horizon=3) as worker:
+        token = worker.submit(state, [.01]*3)
+        path = JointTrajectory(lambda _: pytest.fail("unsupported sampler was called"))
+        for unsupported in (path, np.zeros((3, 3))):
+            with pytest.raises(ValueError, match="preview planner"):
+                worker.submit(state, unsupported)
+        assert receive(worker).token == token
