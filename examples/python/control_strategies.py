@@ -19,7 +19,7 @@ def task_commands(tasks):
     limits = JointLimits([-2.], [2.], [1.])
     state = RobotState([0.], [0.])
     commands = {}
-    for name in ("python", "hierarchical", "minimax", "huber", "task-scaling", "constrained"):
+    for name in ("python", "hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier"):
         controller = registry.create_controller(name, limits)
         result = controller.step(state, tasks, .02)
         if result.command is None:

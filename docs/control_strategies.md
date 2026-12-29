@@ -10,7 +10,7 @@ uv run wholebodyx run coordination --backend minimax
 uv run python examples/python/control_strategies.py --backend huber
 uv run wholebodyx run coordination --backend task-scaling
 uv run wholebodyx run mpc_retargeting --mpc-backend reach
-uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hierarchical minimax huber task-scaling constrained
+uv run wholebodyx doctor --require smooth blocked stopping feedforward reach cem mppi hierarchical minimax huber task-scaling constrained barrier
 ```
 
 ## 选择 MPC
@@ -24,12 +24,14 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hie
 | 多个关节尽早在固定目标处停住 | `reach` | `ReachabilityJointMPC` | 优先减小停车位置误差，再最小化共同停车步数。只能用于固定目标 |
 | 给定一个或多个空间目标 | 需传入机器人模型 | [`FrameTrackingMPC`](#直接预览空间位置) | 直接优化末端位置误差，使用有限次局部迭代 |
 | 每个控制间隔都可能产生有界位置偏移 | 需使用配套反馈 | [`TubeJointMPC`](#每个周期都有位置扰动时) | 给扰动和 WBC 调整留出余量，降低可用速度或加速度 |
+| 有不可微代价或多个绕行方向 | `cem` | [`CrossEntropyMPC`](sampled_navigation.md) | 用低代价样本更新均值和方差，可能过早集中到一侧 |
+| 希望用所有合格样本更新搜索方向 | `mppi` | [`PathIntegralMPC`](sampled_navigation.md) | 按代价和采样密度加权，温度要和代价尺度匹配 |
 
 以上规划器都接受 `solve(state, goal)`。`reach` 的用法见下文。
 
 ### 预览未来轨迹
 
-前四种关节规划器和 `TubeJointMPC` 支持预览。使用固定目标时，`feedforward` 的参考速度为零，
+前四种关节规划器、`TubeJointMPC`、`cem` 和 `mppi` 支持预览。使用固定目标时，`feedforward` 的参考速度为零，
 和位置跟踪基线的目标函数一致。需要提前跟踪运动时，向 `solve_trajectory` 传入
 `JointTrajectory`，或者传形状为 `(horizon, joints)` 的数组。数组第 1 行对应
 `state.stamp + dt`，末行对应 `state.stamp + horizon * dt`。
@@ -320,6 +322,7 @@ if not reference.success:
 | Huber 损失 `HuberWBC` | `huber` | 约 0.94 | 误差超过 `delta` 后，各行对目标函数的斜率保持不变 |
 | 统一任务缩放 `TaskScalingWBC` | `task-scaling` | 0.60 | 先按权重消解冲突，再尽量按统一的比例完成任务变化 |
 | 线性速度约束 `ConstrainedWBC` | `constrained` | 0.60 | 本例没有额外硬约束，两个软任务同级 |
+| [制动约束 `BrakingBarrierWBC`](sampled_navigation.md) | `barrier` | 0.60 | 同级任务按平方误差求解，命令还需保留一条可按比例减速的直线路径 |
 
 `hierarchical.step(state, tasks, dt)` 按列表顺序逐项降低优先级。要让多个任务同级，
 用 `step_levels` 显式分组。同层的权重决定平方误差的相对重要性。高优先级任务即使因饱和未达到目标，

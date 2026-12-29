@@ -31,9 +31,10 @@ MPC + WBC 示例，支持原始网格浏览器显示、WBC 单独运行和 CSV �
 | 10 | [custom_backends.py](python/custom_backends.py) | 独立注册 WBC/MPC 工厂，共用运行器与 GUI | 8 s；使用自定义参数，检查两次偏移恢复 |
 | 11 | [joint_order_adapter.py](python/joint_order_adapter.py) | 模型、WBC、MPC 使用不同关节排列 | 8 s；逐步比较转换前后的关节/末端轨迹和恢复事件 |
 | 12 | [process_mpc_wbc.py](python/process_mpc_wbc.py) | 独立进程 MPC、未来状态预测、显式种子与 WBC 接续，`--preview` 跟踪已知轨迹 | 按墙钟运行 6 s；规划与控制分别计时并回收 worker |
-| 13 | [control_strategies.py](python/control_strategies.py) | 冲突任务与未来位置预览 | 对照六种 WBC 和五组 MPC 配置的误差、速度变化和决策数 |
+| 13 | [control_strategies.py](python/control_strategies.py) | 冲突任务与未来位置预览 | 对照七种 WBC 和五组 MPC 配置的误差、速度变化和决策数 |
 | 14 | [relative_velocity.py](python/relative_velocity.py) | 双手相对速度的硬约束 | 对比软任务、速度区间和等式对相对位置及中点跟踪的影响 |
 | 15 | [tube_tracking.py](python/tube_tracking.py) | 管束 MPC 与 WBC 协同 | 每步加入有界位置偏移，对照规划完成率、镜像误差与到达时间 |
+| 16 | [sampled_navigation.py](python/sampled_navigation.py) | 双轴滑台的静态障碍绕行 | 对照制动 WBC、CEM 和 MPPI，支持 `--scene center/slalom/offset` 和离线 HTML 回放 |
 
 第 4–6、9 个示例支持 `--viewer`、`--steps`、`--csv`、`--backend`、`--mpc-backend`。
 `--steps` 和 `--csv` 用于无界面运行。其他示例的参数以各自 `--help` 为准。
@@ -44,6 +45,7 @@ uv run python examples/python/task_weight_tradeoff.py
 uv run python examples/python/control_strategies.py
 uv run python examples/python/relative_velocity.py
 uv run python examples/python/tube_tracking.py
+uv run python examples/python/sampled_navigation.py --scene slalom --html /tmp/slalom.html
 uv run python examples/python/joint_limit_handling.py
 uv run python examples/python/cartesian_circle.py --csv /tmp/wholebodyx-circle.csv
 uv run python examples/python/dual_arm_coordination.py --csv /tmp/wholebodyx-coordination.csv
@@ -98,7 +100,7 @@ PYTHONPATH=build/native uv run --extra viz python -m wholebodyx.visualization \
   --scenario mpc_retargeting --backend python --mpc-backend native
 ```
 
-分层、最坏误差与 Huber WBC、四种轨迹预览 MPC 的选择和验收方法见[策略对照](../docs/control_strategies.md)。
+各类 WBC、轨迹预览和采样 MPC 的选择和验收方法见[策略对照](../docs/control_strategies.md)。
 MPC 菜单和上述命令也接受 `--mpc-backend sparse` 与 `--mpc-backend native-sparse`。
 后者使用新 C++ 稀疏规划器，需要重建原生扩展；WBC 后端仍单独选择。
 不同预测规模的测量见 [性能说明](../docs/performance.md)，

@@ -408,6 +408,7 @@ def test_control_strategies_compare_conflict_and_full_resolution_plans():
     assert velocities["hierarchical"] == pytest.approx(1.)
     assert velocities["minimax"] == pytest.approx(1/3)
     assert velocities["constrained"] == pytest.approx(.6)
+    assert velocities["barrier"] == pytest.approx(.6)
     assert velocities["huber"] == pytest.approx(3.75 / (4. + 1e-6))
     outlier = results["outlier_velocity_rad_s"]
     assert outlier["python"] == pytest.approx(1.)
@@ -524,3 +525,34 @@ def test_tube_tracking_keeps_feedback_and_mirror_corrections_feasible():
     paired = results["mirrored"]
     assert paired["pair_rms_mrad"] < results["reserved"]["pair_rms_mrad"]
     assert paired["first_within_10_mrad_s"] > results["feedback"]["first_within_10_mrad_s"]
+
+
+@pytest.mark.parametrize("scene", ["center", "slalom", "offset"])
+def test_sampled_navigation_replays_the_executed_and_predicted_segments(tmp_path, scene):
+    demo = example("sampled_navigation")
+    path = tmp_path / "replay.html"
+    metrics = demo.run(scene=scene, html=path)
+    html = path.read_text(encoding="utf8")
+    data = json.loads(html.split('id="data">', 1)[1].split('</script>', 1)[0])
+    assert data["results"] == metrics
+    assert set(metrics) == {"barrier", "cem", "mppi"}
+    for method, row in metrics.items():
+        log = data["paths"][method]
+        q, v, stops = map(np.asarray, (log["positions"], log["velocities"], log["stops"]))
+        np.testing.assert_allclose(np.diff(q, axis=0), v*demo.DT, atol=1e-12)
+        assert row["peak_speed_m_s"] <= 1.1 + 1e-8
+        assert row["peak_acceleration_m_s2"] <= 3. + 1e-8
+        assert row["min_clearance_mm"] == pytest.approx(1000.*min(log["clearance"]))
+        assert row["min_clearance_mm"] >= 30. - 1e-6
+        for ball in demo.SCENES[scene]:
+            assert ball.segment_clearance(np.stack([q[:-1], stops], axis=1)).min() >= -1e-8
+        if method == "barrier":
+            assert not log["plans"]
+            assert (row["settled_s"] is None) == (scene == "center")
+        else:
+            plans = np.asarray(log["plans"])
+            np.testing.assert_allclose(plans[:, 0], q[:-1:demo.REPLAN])
+            for ball in demo.SCENES[scene]:
+                assert ball.segment_clearance(plans).min() >= -1e-10
+            assert row["settled_s"] is not None and row["settled_s"] < 3.
+            assert row["final_error_mm"] <= 10.
