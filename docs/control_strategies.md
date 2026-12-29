@@ -7,7 +7,8 @@
 uv run python examples/python/control_strategies.py
 uv run wholebodyx run disturbance_recovery --backend hierarchical --mpc-backend blocked
 uv run wholebodyx run coordination --backend minimax
-uv run wholebodyx doctor --require smooth blocked stopping feedforward hierarchical minimax
+uv run python examples/python/control_strategies.py --backend huber
+uv run wholebodyx doctor --require smooth blocked stopping feedforward hierarchical minimax huber
 ```
 
 ## 选择 MPC
@@ -78,6 +79,7 @@ print(reference.position, reference.velocity)
 | 加权最小二乘 `KinematicWBC` | `python` | 约 0.60 | 加权平方和加正则项 |
 | 分层 `HierarchicalWBC` | `hierarchical` | 1.00 | 先最小化第一层误差，再保持已达到的输出求下一层 |
 | 最小化最坏误差 `MinimaxWBC` | `minimax` | 约 0.33 | 最小化所有行中最大的 `sqrt(weight) * abs(J v - target)` |
+| Huber 损失 `HuberWBC` | `huber` | 约 0.94 | 误差超过 `delta` 后，各行对目标函数的斜率保持不变 |
 
 `hierarchical.step(state, tasks, dt)` 按列表顺序逐项降低优先级。要让多个任务同级，
 用 `step_levels` 显式分组。同层的权重决定平方误差的相对重要性。高优先级任务即使因饱和未达到目标，
@@ -99,12 +101,28 @@ print(result.command.velocity)  # [0.5, -0.1]
 ```
 
 `minimax` 在保持最优最大误差的前提下继续减小加权平方误差，避免单个不可达任务掩盖其他目标。
-两种控制器都跳过零权重行，最终在剩余自由度中求最小速度范数。关节速度可行区间沿用
+分层和最坏误差控制器在剩余自由度中求最小速度范数。所有策略都跳过零权重行。关节速度可行区间沿用
 `JointLimits.velocity_bounds` 的离散制动检查，区间矛盾时不输出命令。
 
 分层和最坏误差控制器在每个控制周期独立求解。雅可比行接近线性相关时，任务误差很接近的解
 可能对应差别很大的关节速度。需要连续指令时应同时检查关节速度、加速度和真实任务误差。
 平移、转动和姿态的单位不同，比较行误差前要选择符合任务目的的权重。
+
+### 降低异常任务目标的影响
+
+`HuberWBC(limits, delta=.25, regularization=1e-6)` 最小化各行 Huber 损失的加权和，
+另加 `regularization * ||v||² / 2`。当行误差绝对值不超过 `delta` 时，损失是误差平方的一半。
+更大时，损失为 `delta * (abs(error) - delta / 2)`。权重乘在损失外，阈值沿用每行原始速度单位。
+混合平移、旋转等任务时，应先统一各行的误差尺度。
+
+同一个关节的三个任务分别要求 0.1、0.1 和 10 rad/s，权重相同，速度上限为 1 rad/s。
+加权最小二乘和最坏误差控制器都达到上限。分层控制器服从第一个任务，输出 0.1 rad/s。
+默认 Huber 控制器输出约 0.225 rad/s。若把第三个目标改成 1000 rad/s，该输出保持不变。
+高权重或较大的雅可比系数仍会放大异常行的影响。需要保证任务优先级时应显式分层。
+
+实现用重加权拟合估计较大问题的初值，随后在关节边界和误差阈值之间求解分段二次问题。
+每次跨过阈值都更新线性区与二次区。验收时使用对偶下界检查目标差距。
+数值失败或无法通过验收时不会输出命令。
 
 ## 可复现实验
 

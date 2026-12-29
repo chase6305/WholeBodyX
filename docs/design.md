@@ -29,7 +29,9 @@ WholeBodyX 负责统一契约、任务构造、算法适配和控制链路。自
 | 自有 WBC/MPC 仓库接入 | 独立后端注册、运行器和诊断已实现；具体 adapter 待仓库确定 | `backends.py` / `runner.py` / `diagnostics.py` |
 | 硬件驱动、ROS/MuJoCo adapter | 待实现 | 明确机器人接口后接入 |
 | 浮动基座动力学 WBC、恒高质心/ZMP MPC | 实验性 Python 实现 | `dynamics.py` / `centroidal.py`；固定双脚接触，见 [H1 指南](h1_dynamics.md) |
-| 严格任务优先级、碰撞 | 待实现 | 独立 formulation 和约束接口 |
+| 严格任务分层、最坏误差与 Huber 损失 | Python 速度级 WBC 已实现 | `task_wbc.py` / `huber_wbc.py` |
+| 平滑、分块、末段静止与速度前馈预览 | Python 关节 MPC 已实现 | `preview_mpc.py` / `_preview_banded.py`，见[控制策略](control_strategies.md) |
+| 碰撞 | 待实现 | 独立几何模型和约束接口 |
 | 非线性 MPC、接触切换 | 待实现 | 专用预测模型与接触调度 |
 | 独立进程关节 MPC 与参考交换 | 可选 Python 实现 | `process_mpc.py` / `async_runtime.py`；有界队列、未来状态预测、显式种子与故障锁存 |
 | 确定周期部署 | 待实现 | 独立处理操作系统、设备驱动、内存与调度边界 |

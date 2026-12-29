@@ -75,7 +75,7 @@ uv run --extra viz wholebodyx view tracking
 `doctor --require native urdf viz` 可检查指定的可选能力。WBC/MPC 的创建统一经过
 `BackendRegistry`，支持分别注册自己的工厂并交给运行器或浏览器。
 
-默认 `python` 采用加权 WBC 和关节 MPC。可切换到分层 `hierarchical`、最坏误差 `minimax`，
+默认 `python` 采用加权 WBC 和关节 MPC。可切换到分层 `hierarchical`、最坏误差 `minimax` 或抗异常目标的 `huber`，
 也可选用平滑 `smooth`、分块 `blocked`、末段静止 `stopping` 或参考速度前馈 `feedforward` MPC。
 四种规划器均支持未来轨迹，详见[策略对照](docs/control_strategies.md)。
 

@@ -8,9 +8,9 @@ from .types import Controller, JointLimits, Planner
 from .wbc import KinematicWBC
 
 
-def _native_controller(limits):
+def _native_controller(limits, **settings):
     from .native import NativeWBC
-    return NativeWBC(limits)
+    return NativeWBC(limits, **settings)
 
 
 def _native_planner(limits, **settings):
@@ -58,6 +58,11 @@ def _minimax_controller(limits):
     return MinimaxWBC(limits)
 
 
+def _huber_controller(limits, **settings):
+    from .huber_wbc import HuberWBC
+    return HuberWBC(limits, **settings)
+
+
 def _check_native():
     from .native import _extension
     _extension()
@@ -97,6 +102,7 @@ _BUILTINS = {
     "feedforward": _Backend(None, _feedforward_planner, None),
     "hierarchical": _Backend(_hierarchical_controller, None, None),
     "minimax": _Backend(_minimax_controller, None, None),
+    "huber": _Backend(_huber_controller, None, None),
 }
 
 
@@ -171,8 +177,9 @@ class BackendRegistry:
             raise TypeError(f"backend {name!r} must implement {role} methods: {', '.join(methods)}")
         return instance
 
-    def create_controller(self, name, limits) -> Controller:
-        return self._create(name, limits, "controller")
+    def create_controller(self, name, limits, **settings) -> Controller:
+        """Pass explicitly requested settings to the selected controller factory."""
+        return self._create(name, limits, "controller", **settings)
 
     def create_planner(self, name, limits, **settings) -> Planner:
         """Pass explicitly requested settings to the selected planner factory."""

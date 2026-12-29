@@ -31,7 +31,7 @@ Pinocchio、Viser uPlot 能否导入。缺少可选依赖仍可通过基础检�
 内置 `sparse` 只提供 MPC，可通过 `--mpc-backend sparse` 配合任一 WBC。
 `wholebodyx doctor --require sparse` 会检查稀疏 MPC 与 Python WBC 的组合求解。
 内置 `native-sparse` 同样只提供 MPC，使用 C++ 未消元稀疏问题；
-可通过 `--mpc-backend native-sparse` 与两种 WBC 组合。
+可通过 `--mpc-backend native-sparse` 与任一速度级 WBC 组合。
 `wholebodyx doctor --require native-sparse` 实际检查该组合，旧扩展缺少此能力时需要重建。
 注册名不能重复；新后端可以只提供其中一项。工厂接收 `JointLimits`，每次调用必须创建
 独立实例，使求解器工作区、warm start 和重置状态不会跨控制循环共享。
@@ -62,8 +62,9 @@ metrics = run("disturbance_recovery", backend="my_wbc", mpc_backend="my_mpc",
 WBC 模式不需要调用任何 MPC 工厂。
 
 `registry.names("controller")` 和 `registry.names("planner")` 列出各自的注册名。
+`registry.create_controller("huber", limits, delta=.2)` 和
 `registry.create_planner("smooth", limits, horizon=20, dt=.02, slew_weight=.5)`
-会把显式指定的参数传给工厂。轨迹采样、任务分层及完整的注册名对照见
+会把显式指定的参数传给各自的工厂。轨迹采样、任务分层及完整的注册名对照见
 [关节 MPC 与速度级 WBC](control_strategies.md)。
 
 `TrackingSession` 是自带场景的运行器；接入其他模型或驱动时使用

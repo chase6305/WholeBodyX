@@ -12,20 +12,27 @@ from wholebodyx.model import PlanarDualArm
 from wholebodyx.simulation import JointIntegrator
 
 
-def task_conflict():
-    """Two tasks request opposite velocities on the same joint."""
+def task_commands(tasks):
+    """Compare controllers on identical requests for one joint."""
     registry = BackendRegistry()
     limits = JointLimits([-2.], [2.], [1.])
     state = RobotState([0.], [0.])
-    tasks = [LinearTask([[1.]], [1.], 4.), LinearTask([[1.]], [-1.])]
     commands = {}
-    for name in ("python", "hierarchical", "minimax"):
+    for name in ("python", "hierarchical", "minimax", "huber"):
         controller = registry.create_controller(name, limits)
         result = controller.step(state, tasks, .02)
         if result.command is None:
             raise RuntimeError(result.solver.detail)
         commands[name] = float(result.command.velocity[0])
     return commands
+
+
+def task_conflict():
+    return task_commands([LinearTask([[1.]], [1.], 4.), LinearTask([[1.]], [-1.])])
+
+
+def task_outlier():
+    return task_commands([LinearTask([[1.]], [v]) for v in (.1, .1, 10.)])
 
 
 def position_at(stamp):
@@ -75,6 +82,7 @@ def run(backend="python"):
     names = ("full", "smooth", "blocked", "stopping", "feedforward")
     return {
         "conflict_velocity_rad_s": task_conflict(),
+        "outlier_velocity_rad_s": task_outlier(),
         "tracking_wbc": backend,
         "tracking": {name: track(name, backend) for name in names},
     }

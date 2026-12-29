@@ -94,7 +94,7 @@ PYTHONPATH=build/native uv run --extra viz python -m wholebodyx.visualization \
   --scenario mpc_retargeting --backend python --mpc-backend native
 ```
 
-分层与最坏误差 WBC、四种轨迹预览 MPC 的选择和验收方法见[策略对照](../docs/control_strategies.md)。
+分层、最坏误差与 Huber WBC、四种轨迹预览 MPC 的选择和验收方法见[策略对照](../docs/control_strategies.md)。
 MPC 菜单和上述命令也接受 `--mpc-backend sparse` 与 `--mpc-backend native-sparse`。
 后者使用新 C++ 稀疏规划器，需要重建原生扩展；WBC 后端仍单独选择。
 不同预测规模的测量见 [性能说明](../docs/performance.md)，

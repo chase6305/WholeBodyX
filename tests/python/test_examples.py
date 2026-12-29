@@ -407,6 +407,10 @@ def test_control_strategies_compare_conflict_and_full_resolution_plans():
     assert velocities["python"] == pytest.approx(.6, abs=1e-6)
     assert velocities["hierarchical"] == pytest.approx(1.)
     assert velocities["minimax"] == pytest.approx(1/3)
+    assert velocities["huber"] == pytest.approx(3.75 / (4. + 1e-6))
+    outlier = results["outlier_velocity_rad_s"]
+    assert outlier["python"] == pytest.approx(1.)
+    assert outlier["huber"] == pytest.approx(.225)
     summaries = results["tracking"]
     assert summaries["blocked"]["decisions"] < summaries["full"]["decisions"]
     assert summaries["smooth"]["delta_v_rms_rad_s"] < summaries["full"]["delta_v_rms_rad_s"]
