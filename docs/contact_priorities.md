@@ -23,6 +23,7 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push
 uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push 0 5 0 --backend priority --posture-radius .5
 uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push 0 5 0 --backend tube --com-radius .004 --posture-radius .35
 uv run --extra urdf python scripts/compare_contact_wbc.py --push .5 -4 2 --budget 1 5 3
+uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push 0 5 0 --posture-radius .5 --html /tmp/h1-contact.html
 ```
 
 脚本每个控制器输出一行 JSON。默认每 5 ms 更新一次，8 s 内完成左右各一次侧移。
@@ -34,6 +35,16 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --push .5 -4 2 --budge
 `com_rms_mm` 和 `com_peak_mm` 对照积分后相同时刻的原始解析位置，统计三维差的范数。
 `reference_axis_peak_mm` 则按本周期的 WBC 参考位置、速度和加速度外推一步，
 分别统计各轴的最大绝对误差。启用 MPC 后两条参考会有差别。
+
+最后一条命令还会生成离线回放。用浏览器直接打开 HTML，点击表格中的方案，在相同时刻
+比较姿态和足底法向力。选择“力矩”或“关节偏移”后，曲线下方会标注该时刻绝对值最大的关节。
+点击“定位峰值”跳到该控制器在当前指标下的极值时刻。侧移曲线以初始质心位置为零点。
+若控制器提前停止，曲线在最后一个成功周期结束，姿态停在最后一帧。
+
+![50 mm 侧移，定位到质心优先控制在 1.665 s 时的左膝力矩峰值](assets/contact-replay.png)
+
+回放按实测状态做正向运动学，前臂、传感器和外壳使用简化几何。
+超过 3200 步时按固定步数间隔抽样，并保留首尾及各指标峰值帧。汇总统计仍覆盖每个成功周期。
 
 下表为本地解析参考下的结果，峰值关节偏移指任一驱动关节相对初始角度的最大绝对变化。
 

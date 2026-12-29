@@ -193,7 +193,7 @@ uv run --extra urdf python examples/python/urdf_tracking.py --mpc --mpc-backend 
 uv run --extra urdf python examples/python/torque_control.py --csv /tmp/torque.csv
 uv run --extra urdf python examples/python/torque_control.py --backend robust
 uv run --extra urdf python examples/python/torque_control.py --backend priority
-uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --posture-radius .35
+uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --posture-radius .35 --html /tmp/h1-contact.html
 ```
 
 使用 [standing_robot.urdf](models/standing_robot.urdf) 的惯性数据，经 `TorqueControlLoop`
@@ -201,7 +201,7 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --post
 接触为预先固定的刚性接触，不模拟脱离、冲击或滑动；接口与边界见
 [执行组件](../docs/execution.md)。
 
-最后一条命令使用仓库内的 H1 测试模型，在同一侧移和外力下比较四种控制器。
+最后一条命令使用仓库内的 H1 测试模型，在同一侧移和外力下比较四种控制器，并生成可在浏览器打开的离线回放。
 [固定接触 WBC 对照](../docs/contact_priorities.md) 给出了跟踪精度、峰值力矩和关节偏移的取舍。
 
 ## 后续示例设计

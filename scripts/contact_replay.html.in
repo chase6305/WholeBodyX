@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>H1 力矩控制对照 · WholeBodyX</title>
+<style>
+* {box-sizing:border-box}
+:root {--ink:#102d38; --muted:#556b77; --line:#dae4e5; --teal:#067a71}
+body {margin:0; color:var(--ink); background:#f2f6f6; font:14px/1.55 system-ui,"Noto Sans CJK SC",sans-serif;
+      font-variant-numeric:tabular-nums}
+main {width:min(1120px,94%); margin:22px auto}
+header, .title, .head, .transport, .loads, .options, .metrics {display:flex; align-items:center; gap:12px}
+header, .title, .head, .loads, .metrics {justify-content:space-between}
+header {font-size:13px; color:var(--muted); padding-bottom:14px; border-bottom:1px solid #cfdcdc}
+.brand {display:flex; align-items:center; gap:8px; font:700 20px system-ui; letter-spacing:-.5px; color:var(--ink)}
+.title {margin:16px 0 20px; flex-wrap:wrap}
+h1,h2,p {margin:0}
+h1 {font-size:28px; letter-spacing:-.5px}
+h2 {font-size:17px}
+p {color:var(--muted)}
+button, input, select {font:inherit; cursor:pointer; color:inherit; margin:0; accent-color:var(--teal)}
+button, select {background:none; border:1px solid transparent; border-radius:7px; padding:6px 10px}
+button:focus-visible,input:focus-visible,select:focus-visible {outline:3px solid #17a2ae; outline-offset:2px}
+button:disabled,input:disabled {cursor:default; opacity:.6}
+.columns {display:grid; grid-template-columns:40% minmax(0,1fr); gap:16px}
+.panel {border-radius:16px; border:1px solid var(--line); background:white; min-width:0}
+.stage {position:relative; overflow:hidden; display:flex; flex-direction:column; color:#f2fafb; border:0;
+        background:radial-gradient(ellipse at 45% 34%,#245056,#142e3c 58%,#0e222e)}
+.stage .head {padding:15px 19px 0}
+.options {gap:1px; border-radius:9px; padding:3px; background:#eff4f4; font-size:13px}
+.options button {padding:4px 9px; color:var(--muted)}
+.options button[aria-pressed=true] {background:white; color:var(--ink); box-shadow:0 1px 4px #19313d18; font-weight:600}
+.stage .options {background:#0b2631; font-size:12px}
+.stage .options button {color:#bbd3d8}
+.stage .options button[aria-pressed=true] {background:#355360; color:white}
+.stage h2 {display:flex; align-items:center; gap:9px}
+.dot {display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--color)}
+.scene {flex:1; min-height:352px; position:relative}
+canvas {position:absolute; width:100%; height:100%; left:0; top:0; touch-action:pan-y}
+#robot {cursor:grab}
+#robot:active {cursor:grabbing}
+.loads {padding:11px 0 15px; border-top:1px solid #ffffff26; margin:0 20px; color:#acccd3; font-size:13px}
+.loads b {color:white; font-size:17px; font-weight:550; margin-left:6px}
+#event {color:#ffcf88; font-weight:600}
+.stage .caption {position:absolute; top:12px; left:20px; font-size:12px; color:#bbd1d8; pointer-events:none}
+aside {display:grid; gap:14px; min-width:0; grid-template-rows:auto 1fr}
+.summary,.plot {padding:16px 19px}
+.summary .head {margin-bottom:10px}
+.summary p,.metrics p,footer {font-size:12px; color:var(--muted)}
+.row {display:grid; grid-template-columns:1.2fr 1fr 1fr 1fr; align-items:center; text-align:right;
+      width:100%; gap:3px; padding:9px 10px}
+.row span:first-child {display:flex; align-items:center; gap:9px; text-align:left; font-weight:550}
+.labels {font-size:12px; color:var(--muted); padding-top:0; padding-bottom:6px}
+button.row {border:1px solid transparent; font-size:14px}
+button.row:hover {background:#f4f7f8}
+button.row[aria-pressed=true] {border-color:var(--color); background:color-mix(in srgb,var(--color) 7%,white)}
+.failure {grid-column:2 / -1; color:#a84a23; font-size:13px}
+.plot {display:flex; flex-direction:column}
+.chart {position:relative; flex:1; min-height:164px; margin:8px 0 0}
+#chart {cursor:crosshair}
+#reading {font-size:18px; font-weight:650}
+.metrics {gap:6px; flex-wrap:wrap}
+#peak {color:var(--teal); font-size:12px; background:#e8f5f1; padding:4px 7px}
+.transport {padding:12px 17px; margin-top:14px; gap:16px}
+#time {min-width:70px; flex:1}
+#play {color:white; background:#11695f; min-width:85px; font-weight:600}
+select {border:1px solid var(--line); background:white}
+#stamp {min-width:108px; text-align:center; font-weight:550}
+#cue {background:#fdf0dc; color:#8b491e}
+#note {font-size:13px; color:var(--muted)}
+footer {margin:10px 3px 0}
+#fault {color:#a04422; overflow-wrap:anywhere}
+@media (max-width:925px) {
+  .columns {grid-template-columns:38% minmax(0,1fr); gap:10px}
+  .stage .head,.summary,.plot {padding:12px}
+  .options button {padding:4px 6px}
+  .row {padding:8px 4px}
+  .loads {margin:0 10px; font-size:12px}
+  .loads b {font-size:14px}
+  .labels {font-size:11px}
+  #event {display:none}
+}
+@media (max-width:770px) {
+  main {width:min(96%,560px); margin:12px auto; display:flex; flex-direction:column}
+  header,.title,footer {padding-left:5px; padding-right:5px}
+  .brand {font-size:17px}
+  header {padding-bottom:10px; font-size:12px}
+  h1 {font-size:23px}
+  .columns {display:contents}
+  .title {display:block; margin:10px 0; font-size:12px}
+  .scene {height:clamp(290px,78vw,410px); min-height:0; flex:auto}
+  .stage .head {padding-bottom:0}
+  .loads {margin:0 14px; padding:9px 0}
+  .summary .head {margin-bottom:8px}
+  aside {order:2; gap:10px; margin-top:10px}
+  footer {order:3}
+  .transport {order:1; flex-wrap:wrap; gap:8px; padding:8px; margin-top:10px}
+  #time {order:-1; flex-basis:100%}
+  #stamp {flex:1; font-size:12px; min-width:0}
+  #play {min-width:56px; padding:5px}
+  #cue,select {padding:5px; font-size:12px}
+  .head {flex-wrap:wrap; gap:5px}
+  .stage .caption {top:7px; left:14px}
+  .plot .head {align-items:flex-start}
+  .plot .options {font-size:12px}
+  .row {font-size:11px; grid-template-columns:1.18fr 1fr 1fr 1fr}
+  .row span:first-child {gap:4px}
+  button.row {font-size:13px}
+}
+@media (max-width:390px) {
+  .row {font-size:10px}
+  #cue {padding:4px; font-size:11px}
+  #cue span {display:none}
+  #speed {padding:4px 1px; max-width:58px}
+  .summary,.plot {padding:10px 8px}
+  .dot {width:7px; height:7px}
+  button.row {font-size:12px}
+  .summary p {display:none}
+}
+</style>
+<main>
+  <header>
+    <span class="brand">
+      <svg width="28" height="28" viewBox="0 0 30 30" aria-hidden="true">
+        <rect width="30" height="30" rx="8" fill="#0a756b"/>
+        <path fill="none" stroke="#fff" stroke-width="2.5" stroke-linejoin="round" d="M5 9l5 13 5-13 5 13 5-13"/>
+        <circle cx="15" cy="9" r="3.2" fill="#91ead2"/>
+      </svg>WholeBodyX
+    </span>
+    <span id="model"></span>
+  </header>
+  <div class="title">
+    <div><h1>H1 双脚支撑侧移</h1><p id="scenario"></p></div>
+    <p id="note"></p>
+  </div>
+  <div class="columns">
+    <section class="panel stage">
+      <div class="head">
+        <h2><i class="dot" id="color"></i><span id="name"></span></h2>
+        <div class="options" id="camera" aria-label="姿态视角">
+          <button data-angle="0">正视</button><button data-angle="-17">斜视</button><button data-angle="-90">侧视</button>
+        </div>
+      </div>
+      <div class="scene">
+        <canvas id="robot" aria-label="由测量姿态重建的 H1 连杆示意图，可横向拖动旋转"></canvas>
+        <div class="caption" id="phase"></div>
+      </div>
+      <div class="loads"><span>左足<b id="left"></b></span><span id="event"></span><span>右足<b id="right"></b></span></div>
+    </section>
+    <aside>
+      <section class="panel summary">
+        <div class="head"><h2>全程对照</h2><p>选择控制器，同步切换姿态和曲线</p></div>
+        <div class="row labels"><span>力矩 WBC</span><span>质心 RMS<br>mm</span><span>峰值力矩<br>N·m</span><span>关节偏移峰值<br>rad</span></div>
+        <div id="methods"></div>
+      </section>
+      <section class="panel plot">
+        <div class="head"><h2>时间曲线</h2><div class="options" id="signals" aria-label="曲线指标">
+          <button data-key="error">质心误差</button><button data-key="shift">侧移</button>
+          <button data-key="torque">力矩</button><button data-key="motion">关节偏移</button>
+        </div></div>
+        <div class="chart"><canvas id="chart" aria-label="所有控制器的时间序列，点击定位到指定时刻"></canvas></div>
+        <div class="metrics">
+          <output id="reading"></output><p id="hint"></p><button id="peak">定位峰值</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+  <div class="panel transport">
+    <button id="play">▶ 播放</button>
+    <select id="speed" aria-label="播放速度">
+      <option value=".25">0.25×</option><option value=".5">0.5×</option>
+      <option value="1" selected>1×</option><option value="2">2×</option>
+    </select>
+    <input type="range" id="time" min="0" step="1" aria-label="仿真时间">
+    <output id="stamp"></output>
+    <button id="cue"><span>定位</span>推力</button>
+  </div>
+  <footer>
+    <div id="fault"></div>
+    关节中心来自正向运动学，连杆和外壳为示意。足底数值是仿真计算的局部法向力。质心误差相对原始轨迹计算。
+  </footer>
+</main>
+<script type="application/json" id="data">__WBX_DATA__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const {dt,duration,runs} = JSON.parse($("data").textContent);
+const names = {weighted:"加权基线", robust:"外力鲁棒", priority:"质心优先", tube:"质心误差带"};
+const colors = {weighted:"#6e7893", robust:"#2965c8", priority:"#008675", tube:"#b35c18"};
+const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
+const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
+const magnitude = Math.hypot(...push), pushStep = Math.round(2/dt), pushEnd = Math.round(2.2/dt);
+const period = Math.round(duration/dt);
+const seconds = i => (i*dt).toFixed(3);
+const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
+const unit = {error:"mm", shift:"mm", torque:"N·m", motion:"rad"};
+let selected = runs.find(r=>r.report.backend==="priority") || longest;
+let step = end>=pushStep && magnitude ? Math.min(end,Math.round(2.1/dt)) : Math.floor(end/4);
+let angle = -17, key = "error", playing = false, last, cursor;
+$("model").textContent = "固定接触仿真 · " + 1/dt + " Hz";
+$("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC" : "解析参考") +
+  "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
+$("note").textContent = magnitude ? "骨盆推力 ["+push.join(", ")+"] N　·　每 "+duration+" s 的 2.0–2.2 s" : "无外力";
+$("time").max = end;
+$("cue").hidden = !magnitude || end < pushStep;
+$("time").disabled = $("play").disabled = !end;
+function pressed(el, on) {el.setAttribute("aria-pressed",String(on))}
+function label(parent, value, className="") {
+  const el = document.createElement("span");
+  el.textContent = value; el.className = className;
+  parent.appendChild(el);
+  return el;
+}
+for (const run of runs) {
+  const r = run.report, button = document.createElement("button");
+  run.color = colors[r.backend]; run.name = names[r.backend];
+  button.className = "row"; button.id = "choose-"+r.backend;
+  button.style.setProperty("--color",run.color);
+  const title = label(button,run.name);
+  const dot = document.createElement("i"); dot.className = "dot"; title.prepend(dot);
+  if (r.status==="stopped") label(button,seconds(r.completed_steps)+" s 停止", "failure");
+  else {
+    label(button,r.com_rms_mm.toFixed(3)); label(button,r.peak_torque_Nm.toFixed(2));
+    label(button,r.peak_joint_change_rad.toFixed(3));
+  }
+  button.onclick = () => {selected = run; draw()};
+  run.button = button;
+  $("methods").appendChild(button);
+}
+function frameAt(run,i) {
+  const frames = run.frames;
+  let l = 0, h = frames.length;
+  while (l+1 < h) {
+    const mid = Math.floor((l+h)/2);
+    if (frames[mid].step<=i) l = mid; else h = mid;
+  }
+  return frames[l];
+}
+function jointName(name) {
+  const side=name.startsWith("left_") ? "左" : name.startsWith("right_") ? "右" : "";
+  const joint=name.replace(/^(left|right)_/,"").replace(/_joint$/,"");
+  const parts={hip_yaw:"髋偏航",hip_roll:"髋横滚",hip_pitch:"髋俯仰",knee:"膝",ankle:"踝",
+               shoulder_yaw:"肩偏航",shoulder_pitch:"肩俯仰",shoulder_roll:"肩横滚",
+               elbow:"肘",torso:"躯干"};
+  return parts[joint] ? side+parts[joint] : name;
+}
+function canvas(id) {
+  const el=$(id), w=el.clientWidth, h=el.clientHeight, dpr=Math.min(2,window.devicePixelRatio||1);
+  const W=Math.round(w*dpr), H=Math.round(h*dpr);
+  if (el.width!==W || el.height!==H) {el.width=W; el.height=H}
+  const g=el.getContext("2d");
+  g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,h);
+  g.lineCap="round"; g.lineJoin="round"; g.textAlign="left";
+  return [g,w,h];
+}
+function robot(f, pushing) {
+  const [g,w,h] = canvas("robot");
+  const s=Math.min(h/2.04,w/1.54), a=angle*Math.PI/180, c=Math.cos(a), d=Math.sin(a);
+  const project=([x,y,z])=>[w*.5+s*(y*c-x*d),h*.901+s*(.18*(x*c+y*d)-.984*z),x*c+y*d];
+  const point=p=>project(p.map(v=>v/10000));
+  const p=f.pose.map(point);
+  const mix=(a,b,t)=>a.map((v,i)=>v*(1-t)+b[i]*t);
+  function path(coords, fill) {
+    g.fillStyle=fill; g.beginPath();
+    for (const [x,y] of coords) g.lineTo(x,y);
+    g.closePath(); g.fill();
+  }
+  function line(a,b,size,color) {
+    g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]);
+    g.lineWidth=size; g.strokeStyle=color; g.stroke();
+  }
+  function disk([x,y],r,color) {
+    g.beginPath(); g.arc(x,y,r,0,2*Math.PI); g.fillStyle=color; g.fill();
+  }
+  const grid="#86b9c12a";
+  for (let i=-5;i<=5;i++) {
+    line(project([i/5,-1,0]),project([i/5,1,0]),.8,grid);
+    line(project([-1,i/5,0]),project([1,i/5,0]),.8,grid);
+  }
+  const base=p[0], head=p[1], shoulders=mix(p[5],p[13],.5);
+  const dark="#0c202d", edge="#466679", glow="#64e2ce";
+  function pin(v,r) {
+    disk(v,r*s,dark); disk(v,r*s*.79,"#7999a8"); disk(v,r*s*.62,"#1b3444");
+    disk(v,r*s*.29,glow);
+  }
+  function shell(a,b,width) {
+    const radius=width*s*.5, dx=b[0]-a[0], dy=b[1]-a[1], len=Math.hypot(dx,dy)||1;
+    const x=dy*radius/len,y=-dx*radius/len;
+    const shade=g.createLinearGradient(a[0]-x,a[1]-y,a[0]+x,a[1]+y);
+    shade.addColorStop(0,"#6c8a99"); shade.addColorStop(.35,"#dbecf1");
+    shade.addColorStop(.56,"#f6fafa"); shade.addColorStop(1,"#9ab5c3");
+    line(a,b,width*s*.69,dark);
+    line(mix(a,b,.18),mix(a,b,.82),width*s+1.4,edge);
+    line(mix(a,b,.18),mix(a,b,.82),width*s,shade);
+  }
+  function leg(i) {
+    const [hip,knee,ankle]=p.slice(i,i+3), heel=p[i+6], toe=p[i+7];
+    const move=(p,dy)=>[p[0],p[1]+dy*s];
+    line(heel,toe,.112*s,"#0b1d2780");
+    line(heel,toe,.068*s,dark);
+    line(move(heel,-.028),move(toe,-.028),.061*s,"#a7bcc7");
+    line(move(heel,-.04),ankle,.076*s,edge);
+    line(heel,toe,1.5,glow);
+    line(base,hip,.125*s,"#5d7e91");
+    shell(hip,knee,.123); shell(knee,ankle,.098);
+    line(mix(hip,knee,.65),mix(hip,knee,.77),s*.02,"#597e89");
+    line(mix(knee,ankle,.25),mix(knee,ankle,.51),s*.018,"#668b95");
+    pin(hip,.072); pin(knee,.067); pin(ankle,.046);
+  }
+  function arm(i) {
+    const [shoulder,elbow,hand]=p.slice(i+3,i+6);
+    shell(shoulder,elbow,.094); shell(elbow,hand,.077);
+    pin(shoulder,.066); pin(elbow,.052);
+    line(mix(elbow,hand,.85),hand,.076*s,dark); disk(hand,.022*s,"#94acbb");
+  }
+  for (const i of [2,10].sort((i,j)=>p[i][2]-p[j][2])) leg(i);
+  const arms=[2,10].sort((i,j)=>p[i+3][2]-p[j+3][2]);
+  arm(arms[0]);
+  const hips=mix(p[2],p[10],.5);
+  line(base,hips,.18*s,"#243c4b");
+  line(mix(p[2],p[10],.23),mix(p[2],p[10],.77),.11*s,"#476575");
+  // A rigid shell following the shoulder line and the measured torso axis.
+  const sub=(p,q)=>p.map((n,i)=>n-q[i]);
+  const unit=p=>p.map(n=>n/(Math.hypot(...p)||1));
+  const origin=f.pose[0];
+  const up=unit(sub(mix(f.pose[5],f.pose[13],.5),origin));
+  const side=unit(sub(f.pose[5],f.pose[13]));
+  const front=unit(up.map((_,i)=>side[(i+1)%3]*up[(i+2)%3]-side[(i+2)%3]*up[(i+1)%3]));
+  const body=(x,y,z)=>point(origin.map((v,i)=>v+10000*(x*front[i]+y*side[i]+z*up[i])));
+  function ring(z,depth,width) {
+    return [[1,.68],[.58,1],[-.58,1],[-1,.68],[-1,-.68],[-.58,-1],[.58,-1],[1,-.68]]
+      .map(([x,y])=>body(x*depth,y*width,z));
+  }
+  function casing(bottom,top,palette) {
+    const faces=bottom.map((v,i)=>[v,bottom[(i+1)%8],top[(i+1)%8],top[i]]);
+    const light=["#dbe8ef","#829fae","#aec3cc","#668696","#d2e2e9","#93adb9","#e6f1f5","#f8fcfd"];
+    const depth=face=>face.reduce((v,p)=>v+p[2],0);
+    faces.map((face,i)=>({face,color:palette||light[i]})).sort((a,b)=>depth(a.face)-depth(b.face))
+      .forEach(({face,color})=>path(face,color));
+    path(top,palette||"#c6dbe3");
+  }
+  line(p[5],p[13],.114*s,edge);
+  casing(ring(-.052,.074,.09),ring(.074,.083,.095),"#496677");
+  casing(ring(.069,.083,.095),ring(.29,.122,.143));
+  casing(ring(.29,.122,.143),ring(.463,.101,.159));
+  casing(ring(.463,.101,.159),ring(.51,.08,.113));
+  if (body(.1,0,0)[2]>base[2]) {
+    line(body(.113,-.067,.38),body(.113,.067,.38),s*.05,dark);
+    line(body(.116,-.047,.38),body(.116,.047,.38),s*.01,glow);
+    for (let i=0;i<3;i++) line(body(.11,-.042,.23-i*.025),body(.11,.042,.23-i*.025),1.6,"#648495");
+  }
+  line(body(0,0,.525),head,.092*s,dark);
+  disk(head,.094*s,"#adbec9"); disk(head,.073*s,dark);
+  line([head[0]-.046*s,head[1]],[head[0]+.046*s,head[1]],.011*s,glow);
+  arm(arms[1]);
+  const com=point(f.com);
+  g.font="600 12px system-ui";
+  g.beginPath(); g.arc(com[0],com[1],9,0,2*Math.PI); g.lineWidth=1.7; g.strokeStyle="#ffd175"; g.stroke();
+  disk(com,6,"#3a3230"); disk(com,3.5,"#ffca66");
+  const tip=[Math.min(w-41,com[0]+Math.min(w*.22,87)),com[1]+24];
+  line([com[0]+8,com[1]+5],tip,1.2,"#ffd175");
+  g.fillStyle="#ffd175"; g.fillText("CoM",tip[0]+4,tip[1]+4);
+  if (pushing) {
+    const [x,y,z]=push, dx=y*c-x*d, dy=.18*(x*c+y*d)-.984*z;
+    const norm=Math.hypot(dx,dy);
+    if (norm>1.e-4*magnitude) {
+      const u=dx/norm,v=dy/norm;
+      const end=[base[0]-u*18,base[1]-v*18], a=[end[0]-u*12,end[1]-v*12];
+      const tail=[end[0]-u*.3*w,end[1]-v*.3*w];
+      line(tail,a,3.5,"#ffa568");
+      path([end,[a[0]+v*7,a[1]-u*7],[a[0]-v*7,a[1]+u*7]],"#ffa568");
+      g.textAlign="center"; g.fillStyle="#ffbd81";
+      g.fillText(+magnitude.toFixed(2)+" N",clamp(tail[0],26,w-26),tail[1]-10);
+    }
+  }
+}
+let limits, chartWidth=0;
+const margin=46;
+function rescale() {
+  let lo=0, hi=0;
+  for (const run of runs) for (const f of run.frames) {
+    const v=f[key]||0;
+    lo=Math.min(lo,v,key==="shift"?f.goal:0);
+    hi=Math.max(hi,v,key==="shift"?f.goal:0);
+  }
+  const raw=Math.max(hi-lo,.00001)/4, scale=10**Math.floor(Math.log10(raw));
+  const delta=[1,2,2.5,5,10].find(n=>n*scale>=raw)*scale;
+  limits=[Math.floor(lo/delta),Math.ceil(hi/delta)||1,delta];
+}
+function chart(frame, stale) {
+  const [g,w,h]=canvas("chart");
+  const [low,high,delta]=limits, top=17,bottom=h-26;
+  chartWidth=w-margin-13;
+  const X=i=>margin+i/Math.max(1,end)*chartWidth;
+  const Y=v=>bottom-(v/delta-low)/(high-low)*(bottom-top);
+  g.font="11px system-ui"; g.textAlign="right";
+  for(let j=low;j<=high;j++) {
+    const y=Y(j*delta);
+    g.strokeStyle="#e2ebed"; g.lineWidth=1; g.beginPath();
+    g.moveTo(margin,y); g.lineTo(w-13,y); g.stroke();
+    g.fillStyle="#586e79"; g.fillText(+(j*delta).toPrecision(4),margin-7,y+4);
+  }
+  g.textAlign="left"; g.fillText(unit[key],3,10);
+  g.textAlign="center";
+  const ticks=Math.min(end, w>420 ? 8 : 4);
+  for (let j=0;j<=ticks;j++) {
+    const i=Math.round(end*j/Math.max(1,ticks));
+    g.fillText(+seconds(i)+(j===ticks?" s":""),X(i),h-6);
+  }
+  if (magnitude && end/period<200) {
+    g.fillStyle="#eba1372e";
+    for (let i=0;i+pushStep<end;i+=period)
+      g.fillRect(X(i+pushStep),top,X(Math.min(end,i+pushEnd))-X(i+pushStep),bottom-top);
+  }
+  function trace(run,field,color,thickness) {
+    g.beginPath();
+    for (const f of run.frames) if(f[field]!=null) g.lineTo(X(f.step),Y(f[field]));
+    g.lineWidth=thickness; g.strokeStyle=color; g.stroke();
+  }
+  for (const run of runs) if (run!==selected) trace(run,key,run.color,1.45);
+  trace(selected,key,selected.color,2.8);
+  if (key==="shift") {
+    g.setLineDash([5,5]); trace(longest,"goal","#243945",1.5); g.setLineDash([]);
+  }
+  g.strokeStyle="#47647090"; g.lineWidth=1;
+  g.beginPath(); g.moveTo(X(step),top-4); g.lineTo(X(step),bottom); g.stroke();
+  if (!stale && frame[key]!=null) {
+    g.fillStyle=selected.color; g.strokeStyle="white"; g.lineWidth=2;
+    g.beginPath(); g.arc(X(frame.step),Y(frame[key]),5,0,Math.PI*2); g.fill(); g.stroke();
+  }
+}
+function draw() {
+  const r=selected.report, f=frameAt(selected,step);
+  const stopped=r.status==="stopped" && step>=r.completed_steps;
+  const stale=step>r.completed_steps;
+  const phase=(step+period-1)%period;
+  const pushing=!stale && step>0 && magnitude && phase>=pushStep && phase<pushEnd;
+  $("time").value=step;
+  $("stamp").textContent=seconds(step)+" / "+seconds(end)+" s";
+  $("name").textContent=selected.name;
+  $("color").style.setProperty("--color",selected.color);
+  for (const run of runs) pressed(run.button,run===selected);
+  for (const b of $("camera").children) pressed(b,angle===+b.dataset.angle);
+  for (const b of $("signals").children) pressed(b,key===b.dataset.key);
+  const extra=[];
+  if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
+  if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
+  $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :
+      (extra.join(" · ") || "拖动旋转视角");
+  $("event").textContent=stopped ? "已停止" : pushing ? "推力施加中" : "足底法向力";
+  $("left").textContent=!stale && f.normal ? f.normal[0].toFixed(1)+" N" : "—";
+  $("right").textContent=!stale && f.normal ? f.normal[1].toFixed(1)+" N" : "—";
+  $("fault").textContent=r.detail ? selected.name+"在 "+seconds(r.completed_steps)+" s 停止。"+r.detail : "";
+  $("reading").textContent=stale ? "已停止" : f[key]==null ? "—" :
+      f[key].toFixed(key==="torque"?2:3)+" "+unit[key];
+  $("reading").style.color=selected.color;
+  const joint=!stale && f.joints && (key==="torque" || key==="motion") ?
+    r.joint_names[f.joints[key==="torque" ? 0 : 1]] : "";
+  $("hint").textContent=joint ? jointName(joint) : key==="shift" ? "虚线为原始参考" :
+    (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
+  $("hint").title=joint;
+  $("peak").disabled=!r.peak_steps;
+  $("peak").title=r.peak_steps ? "绝对值峰值位于 "+seconds(r.peak_steps[key])+" s" : "";
+  robot(f,pushing); chart(f,stale);
+}
+function pause() {
+  playing=false; cancelAnimationFrame(cursor); $("play").textContent="▶ 播放";
+}
+function seek(i) {
+  pause(); step=clamp(Math.round(i),0,end); draw();
+}
+function tick(t) {
+  step=clamp(Math.floor((t-last)*+$("speed").value/(dt*1000)),0,end);
+  draw();
+  if(step===end) pause(); else cursor=requestAnimationFrame(tick);
+}
+function start() {
+  if(!end) return;
+  if(step===end) step=0;
+  playing=true; last=performance.now()-step*dt*1000/+$("speed").value;
+  $("play").textContent="Ⅱ 暂停"; cursor=requestAnimationFrame(tick);
+}
+$("play").onclick=()=>playing?pause():start();
+$("speed").onchange=()=>{if(playing){pause();start()}};
+$("time").oninput=e=>seek(+e.target.value);
+$("cue").onclick=()=>seek(Math.min(end,pushStep+Math.round(.1/dt)));
+$("peak").onclick=()=>seek(selected.report.peak_steps[key]);
+for (const b of $("camera").children) b.onclick=()=>{angle=+b.dataset.angle;draw()};
+for (const b of $("signals").children) b.onclick=()=>{key=b.dataset.key;rescale();draw()};
+function drag(el,move) {
+  let startX, old;
+  el.onpointerdown=e=>{
+    startX=e.clientX; old=angle; el.setPointerCapture(e.pointerId); move(e,startX,old);
+  };
+  el.onpointermove=e=>{if(el.hasPointerCapture(e.pointerId)) move(e,startX,old)};
+}
+drag($("robot"),(e,x,old)=>{angle=old-(e.clientX-x)*.6;draw()});
+drag($("chart"),e=>seek((e.clientX-$("chart").getBoundingClientRect().left-margin)*end/chartWidth));
+document.addEventListener("visibilitychange",()=>{if(document.hidden) pause()});
+window.addEventListener("resize",draw);
+rescale();draw();
+</script>
+</html>

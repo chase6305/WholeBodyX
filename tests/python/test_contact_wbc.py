@@ -1,6 +1,7 @@
 """Independent checks for bounded forces and lexicographic contact control."""
 
 from itertools import product
+import json
 from pathlib import Path
 
 import numpy as np
@@ -335,3 +336,35 @@ def test_h1_plant_completes_the_whole_push(backend, reference):
         assert result["projected_steps"] > 0
     if backend == "tube":
         assert max(result["reference_axis_peak_mm"]) <= 4.
+
+
+def test_contact_replay_preserves_measured_frames_and_failure_prefix(tmp_path):
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial, write_replay
+
+    frames = []
+    result = trial("priority", steps=25, frames=frames)
+    assert result["status"] == "completed"
+    assert [f["step"] for f in frames] == list(range(26))
+    assert frames[0]["normal"] is frames[0]["torque"] is None
+    assert np.asarray(frames[-1]["pose"]).shape == (18, 3)
+    assert min(frames[-1]["normal"]) > 0.
+    for field, summary in (("torque", "peak_torque_Nm"), ("motion", "peak_joint_change_rad"),
+                           ("error", "com_peak_mm")):
+        peak = frames[result["peak_steps"][field]]
+        assert peak[field] == pytest.approx(result[summary], abs=.000051)
+    for index in frames[-1]["joints"]:
+        assert result["joint_names"][index].endswith("_joint")
+
+    stopped = []
+    failure = trial("tube", steps=3, com_radius=1.e-5, frames=stopped)
+    assert failure["status"] == "stopped" and failure["completed_steps"] == 0
+    assert len(stopped) == 1 and "peak_steps" not in failure
+    failure["detail"] += " </script>"
+    runs = [dict(report=result, frames=frames), dict(report=failure, frames=stopped)]
+    path = tmp_path / "offline" / "contact.html"
+    write_replay(path, runs)
+    html = path.read_text(encoding="utf8")
+    content = html.split('<script type="application/json" id="data">')[1].split("</script>")[0]
+    assert json.loads(content)["runs"] == runs
+    assert "__WBX_DATA__" not in html and '<script src=' not in html

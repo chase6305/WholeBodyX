@@ -28,9 +28,52 @@ def _force_map(state):
     return matrix
 
 
+def _frame(demo, plant, terms, torque=None, motion=0., joints=None):
+    """Copy world-frame landmarks from the last evaluation at the plant state."""
+    robot = demo.robot
+    state = plant.read()
+    target = demo.target(state.stamp)
+
+    def joint(name):
+        index = robot.model.getJointId(name + "_joint")
+        if index >= robot.model.njoints:
+            raise ValueError(f"missing H1 joint for replay: {name}")
+        return robot.data.oMi[index]
+
+    # The inertial URDF has no meshes. Use joint centres, short rigid
+    # extensions for the sensor and forearms, and contact-frame endpoints.
+    points = [state.q[:3], joint("torso").act(np.array([.045, 0., .67]))]
+    for side, sole in zip(("left", "right"), terms.contact_poses):
+        hip, knee, ankle, shoulder, elbow = (
+            joint(f"{side}_{name}")
+            for name in ("hip_pitch", "knee", "ankle", "shoulder_roll", "elbow")
+        )
+        points.extend([hip.translation, knee.translation, ankle.translation,
+                       shoulder.translation, elbow.translation, elbow.act(np.array([.30, 0., 0.])),
+                       sole.act(np.array([-.1, 0., 0.])), sole.act(np.array([.1, 0., 0.]))])
+    return dict(step=plant.steps, pose=np.rint(np.array(points)*1.e4).astype(int).tolist(),
+                com=np.rint(terms.com*1.e4).astype(int).tolist(),
+                shift=round(float(terms.com[1]-demo.initial_com[1])*1000., 4),
+                goal=round(float(target[1]-demo.initial_com[1])*1000., 4),
+                error=round(float(np.linalg.norm(terms.com-target))*1000., 5),
+                motion=round(float(motion), 6),
+                joints=joints,
+                torque=None if torque is None else round(float(torque), 4),
+                normal=None if torque is None else plant.wrench[2::6].round(2).tolist())
+
+
+def write_replay(path, runs):
+    template = Path(__file__).with_name("contact_replay.html.in").read_text(encoding="utf8")
+    data = dict(dt=DynamicsDemo.dt, duration=DynamicsDemo.duration, runs=runs)
+    payload = json.dumps(data, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(template.replace("__WBX_DATA__", payload), encoding="utf8")
+
+
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), budget=(0., 5., 0.), posture_radius=None,
-          com_radius=.004, com_rate=8.):
+          com_radius=.004, com_rate=8., frames=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -93,25 +136,52 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    requested_steps=steps, status="completed")
     if backend == "tube":
         results.update(com_radius_m=com_radius, com_rate_per_s=com_rate)
-    peak_error = squared = torque = contact = violation = motion = 0.
+    peak_error = squared = torque = contact = violation = motion = shift = 0.
     peak_reference = np.zeros(3)
     projected = 0
+    stride = (steps+3199)//3200
+    peak_steps, peak_frames = {}, {}
+    joint_names = [None]*robot.na
+    for name, joint in zip(robot.model.names, robot.model.joints):
+        if joint.idx_v >= 6:
+            joint_names[joint.idx_v-6] = name
     try:
+        if frames is not None:
+            frames.append(_frame(demo, plant, robot.terms(plant.read())))
         for _ in range(steps):
             result = loop.step(desired)
             state = plant.read()
-            com = robot.terms(state).com
+            terms = robot.terms(state)
+            com = terms.com
             error = float(np.linalg.norm(com-demo.target(state.stamp)))
             local = requested.position + dt*(requested.velocity + .5*dt*requested.acceleration)
             peak_reference = np.maximum(peak_reference, np.abs(com-local))
-            peak_error = max(peak_error, error)
             squared += error**2
-            torque = max(torque, float(np.max(abs(result.command.torque))))
-            motion = max(motion, float(np.max(abs(state.q[7:]-demo.state.q[7:]))))
+            efforts = abs(result.command.torque)
+            excursions = abs(state.q[7:]-demo.state.q[7:])
+            effort = float(efforts.max())
+            excursion = float(excursions.max())
+            lateral = abs(float(com[1]-demo.initial_com[1]))
+            peaks = [key for key, value, high in (
+                ("torque", effort, torque), ("motion", excursion, motion),
+                ("error", error, peak_error), ("shift", lateral, shift)
+            ) if value > high or plant.steps == 1]
+            peak_steps.update(dict.fromkeys(peaks, plant.steps))
+            peak_error = max(peak_error, error)
+            shift = max(shift, lateral)
+            torque = max(torque, effort)
+            motion = max(motion, excursion)
             contact = max(contact, controller.contact_violation(plant.wrench))
             violation = max(violation, result.control.violation, result.control.dynamics_residual,
                             result.control.contact_residual)
             projected += result.control.solver.detail.startswith("projected")
+            if frames is not None:
+                joints = [int(efforts.argmax()), int(excursions.argmax())]
+                if plant.steps % stride == 0:
+                    frames.append(_frame(demo, plant, terms, effort, excursion, joints))
+                elif peaks:
+                    frame = _frame(demo, plant, terms, effort, excursion, joints)
+                    peak_frames.update(dict.fromkeys(peaks, frame))
     except RuntimeError as exc:
         results.update(status="stopped", detail=str(exc))
     finally:
@@ -121,7 +191,17 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    replans=demo.planner.replans if demo.planner is not None else 0,
                    projected_steps=projected)
     if plant.steps:
+        if frames is not None:
+            results.update(joint_names=joint_names)
+            if frames[-1]["step"] != plant.steps:
+                frames.append(_frame(demo, plant, robot.terms(plant.read()), effort, excursion, joints))
+            if peak_frames:
+                keep = set(peak_steps.values()) - {f["step"] for f in frames}
+                samples = {f["step"]: f for f in peak_frames.values()}
+                frames.extend(samples[i] for i in keep)
+                frames.sort(key=lambda f: f["step"])
         results.update(com_rms_mm=1000.*np.sqrt(squared/plant.steps), com_peak_mm=1000.*peak_error,
+                       peak_steps=peak_steps,
                        reference_axis_peak_mm=(1000.*peak_reference).tolist(),
                        peak_torque_Nm=torque, peak_joint_change_rad=motion,
                        max_forward_cone_violation=contact, max_wbc_residual=violation)
@@ -145,7 +225,16 @@ if __name__ == "__main__":
                         help="CoM position radius per axis in m for tube")
     parser.add_argument("--com-rate", type=float, default=8.,
                         help="CoM tracking response rate in 1/s for tube")
+    parser.add_argument("--html", type=Path, help="write an offline comparison and pose replay")
     options = vars(parser.parse_args())
     selected = options.pop("backend")
+    html = options.pop("html")
+    runs = []
     for name in (CONTROLLERS if selected == "all" else (selected,)):
-        print(json.dumps(trial(name, **options), allow_nan=False), flush=True)
+        frames = [] if html is not None else None
+        report = trial(name, **options, frames=frames)
+        print(json.dumps(report, allow_nan=False), flush=True)
+        if frames is not None:
+            runs.append(dict(report=report, frames=frames))
+    if html is not None:
+        write_replay(html, runs)
