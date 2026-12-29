@@ -25,12 +25,14 @@ class JointCorridor {
 };
 
 // Minimize each joint's worst-case normalized tracking error. error_profile
-// is a positive horizon-by-joints matrix (default ones). The nominal plan
-// assumes zero disturbance. Use command() or the corridor for feedback.
+// is a positive horizon-by-joints matrix (default ones). error_limit has
+// the same shape and caps absolute errors (+inf disables a cap). The nominal
+// plan assumes zero disturbance. Use command() or the corridor for feedback.
 class MinimaxJointMPC final : public Planner {
  public:
   MinimaxJointMPC(JointLimits, int horizon = 15, double dt = .1,
-                  Vector disturbance = Vector(), Matrix error_profile = Matrix());
+                  Vector disturbance = Vector(), Matrix error_profile = Matrix(),
+                  Matrix error_limit = Matrix());
   void reset() override;
   PlanResult solve(const RobotState&, const Vector& goal) override;
   PlanResult solve_trajectory(const RobotState&, const Matrix& targets);
@@ -43,7 +45,7 @@ class MinimaxJointMPC final : public Planner {
   int horizon_;
   double dt_;
   Vector disturbance_, radii_;
-  Matrix profile_, targets_;
+  Matrix profile_, limit_, targets_;
   std::vector<bool> fixed_;
   std::optional<JointCorridor> corridor_;
 };

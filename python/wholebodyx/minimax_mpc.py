@@ -10,18 +10,30 @@ from .qp import QPResult, _immutable, _real_qp_array
 from .types import JointLimits, VelocityCommand, _braking_speed
 
 
+def _schedule(value, shape, name):
+    values = np.asarray(value)
+    if values.ndim == 1:
+        values = values[:, None]
+    if values.shape not in ((shape[0], 1), shape) or values.dtype.kind not in "iuf":
+        raise ValueError(f"{name} must have one entry per future time or joint")
+    return _immutable(np.broadcast_to(values, shape))
+
+
 def _profile(value, shape):
     if value is None:
         return _immutable(np.ones(shape))
-    profile = np.asarray(value)
-    if profile.ndim == 1:
-        profile = profile[:, None]
-    if (profile.shape not in ((shape[0], 1), shape) or profile.dtype.kind not in "iuf"
-            or not np.isfinite(profile).all() or np.any(profile <= 0.)):
-        raise ValueError("error_profile must be positive with one entry per future time or joint")
-    result = _immutable(np.broadcast_to(profile, shape))
-    if not np.isfinite(result).all() or (result <= 0.).any():
-        raise ValueError("unrepresentable error_profile")
+    result = _schedule(value, shape, "error_profile")
+    if not (np.isfinite(result) & (result > 0.)).all():
+        raise ValueError("error_profile must be positive and finite")
+    return result
+
+
+def _error_limit(value, shape):
+    if value is None:
+        return None
+    result = _schedule(value, shape, "error_limit")
+    if not (result >= 0.).all():
+        raise ValueError("error_limit must be nonnegative or positive infinity")
     return result
 
 
@@ -29,18 +41,22 @@ class MinimaxJointMPC:
     """Minimize each joint's maximum normalized tracking error over the horizon.
 
     The error at future step k must stay within error_bounds * error_profile[k]
-    under every sequence of bounded position disturbances. The last velocity
-    is zero. A one-dimensional search per joint tests whether such a policy
+    under every sequence of bounded position disturbances. Optional absolute
+    error_limit[k] caps are hard constraints (+inf omits a cap). The last
+    velocity is zero. A one-dimensional search per joint tests whether a policy
     exists, including the ability to react to each previous displacement.
 
     The JointPlan is the undisturbed rollout. Use command(state) on the same
     dt grid or give the returned corridor to CorridorWBC for task feedback.
     """
 
-    def __init__(self, limits, horizon=15, dt=.1, *, disturbance=0., error_profile=None):
+    def __init__(self, limits, horizon=15, dt=.1, *, disturbance=0., error_profile=None,
+                 error_limit=None):
         settings = _JointGrid(limits, horizon, dt)
         self._grid = _Viability(settings, disturbance)
-        self._profile = _profile(error_profile, (self.horizon, len(self.limits.lower)))
+        shape = (self.horizon, len(self.limits.lower))
+        self._profile = _profile(error_profile, shape)
+        self._limit = _error_limit(error_limit, shape)
         self.reset()
 
     limits = property(lambda self: self._grid.settings.limits)
@@ -48,6 +64,7 @@ class MinimaxJointMPC:
     dt = property(lambda self: self._grid.settings.dt)
     disturbance = property(lambda self: self._grid.disturbance)
     error_profile = property(lambda self: self._profile)
+    error_limit = property(lambda self: self._limit)
     error_bounds = property(lambda self: self._radii)
     corridor = property(lambda self: self._corridor)
 
@@ -87,7 +104,7 @@ class MinimaxJointMPC:
         error = np.maximum(error, np.maximum(targets+physical[::-1]+2.*d, d))
         return (error/self.error_profile[:, None]).max(axis=(0, 1))
 
-    def _refine(self, state, ref, profile, physical, radii, ids):
+    def _refine(self, state, ref, profile, hard, radii, ids):
         # Skip joints which already achieve the analytic lower bound.
         lim = self.limits
         subset = JointLimits(lim.lower[ids], lim.upper[ids], lim.velocity[ids],
@@ -95,10 +112,10 @@ class MinimaxJointMPC:
         grid = _Viability(_JointGrid(subset, self.horizon, self.dt), self.disturbance[ids])
         q, v = state.q[ids], state.v[ids]
         low = radii[ids]
-        high = np.maximum(low, ((ref-physical)/profile).max(axis=(0, 1))[ids])
+        high = np.maximum(low, ((ref-hard)/profile).max(axis=(0, 1))[ids])
         ref = ref[:, :, None, ids].copy()
         profile = profile[:, :, None, ids].copy()
-        physical = physical[:, None, ids].copy()
+        hard = hard[..., None, ids].copy()
         # Search integral multiples of a fixed resolution per joint.
         # Otherwise the stopping iteration of a different joint could
         # select a different point on a narrow feasible face.
@@ -110,7 +127,7 @@ class MinimaxJointMPC:
                 radii[ids] = high*unit
                 return count
             points = low + np.floor(fractions*(high-low))
-            boxes = np.maximum(physical, ref-profile*(points*unit))
+            boxes = np.maximum(hard, ref-profile*(points*unit))
             table = grid.backward(boxes)
             _, bad = grid.bounds(table, 0, q, v)
             low = np.where(bad, points, low).max(axis=0)
@@ -125,23 +142,24 @@ class MinimaxJointMPC:
         ref = _signed(targets, targets)
         profile = self.error_profile[:, None]
         low = self._lower_bound(state, ref, physical)
+        hard = np.broadcast_to(physical, ref.shape)
+        if self.error_limit is not None:
+            hard = np.maximum(hard, ref-self.error_limit[:, None])
 
         def check(windows):
             table = grid.backward(windows)
             _, bad = grid.bounds(table, 0, state.q, state.v)
             return table, ~bad
 
-        windows = np.maximum(physical, ref-profile*low)
+        windows = np.maximum(hard, ref-profile*low)
         table, ready = check(windows)
         iterations = 1
         if not ready.all():
-            # A band containing the entire physical range is feasible
-            # whenever any controller can robustly stop in the horizon.
-            full = np.broadcast_to(physical, ref.shape)
-            if not check(full)[1].all():
+            # No increase in the objective radius can relax a hard window.
+            if not check(hard)[1].all():
                 return None
-            iterations += self._refine(state, ref, profile, physical, low, np.flatnonzero(~ready))
-            windows = np.maximum(physical, ref-profile*low)
+            iterations += self._refine(state, ref, profile, hard, low, np.flatnonzero(~ready))
+            windows = np.maximum(hard, ref-profile*low)
             table, ready = check(windows)
             iterations += 2
             if not ready.all():
@@ -165,7 +183,7 @@ class MinimaxJointMPC:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
                 solution = self._search(state, targets)
                 if solution is None:
-                    return PlanResult(QPResult("infeasible", detail="cannot robustly stop in horizon"))
+                    return PlanResult(QPResult("infeasible", detail="cannot meet windows and stop"))
                 corridor, radii, count = solution
                 fixed = np.all(targets == targets[0], axis=0)
                 if self.limits.acceleration is None or not fixed.any():
@@ -178,7 +196,7 @@ class MinimaxJointMPC:
                     v[t] = self._control(corridor, targets, fixed, t, q[t], previous)
                     q[t+1] = q[t] + self.dt*v[t]
                 violation = _joint_plan_violation(self.limits, q, v, state.v, self.dt)
-                violation = max(violation, np.max(abs(q[1:]-targets)-self.error_profile*radii))
+                violation = max(violation, np.max(corridor.lower-q[1:]), np.max(q[1:]-corridor.upper))
         except ArithmeticError as exc:
             return PlanResult(QPResult("error", detail=str(exc)))
         if violation > 1e-7:

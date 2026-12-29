@@ -439,19 +439,22 @@ def test_spawned_minimax_reply_carries_independent_feedback_and_rejects_corrupti
 
     profile = np.ones((10, 3))
     profile[[3, 8], :] = .25
+    limit = np.full((10, 3), np.inf)
+    limit[-1, :] = [.002, .004, .006]
     offset = np.array([.001, .002, .003])
     state = RobotState([0.]*3, [0.]*3, 1.)
-    targets = np.linspace(state.q, [.12, -.1, .03], 11)
+    targets = np.linspace(state.q, [.10, -.08, .03], 11)
     with ProcessMPCWorker(limits(), backend=backend, dt=.05, horizon=10,
-                          disturbance=offset, error_profile=profile) as worker:
-        offset[:] = profile[:] = 99.
+                          disturbance=offset, error_profile=profile, error_limit=limit) as worker:
+        offset[:] = profile[:] = limit[:] = 99.
         assert worker.submit(state, targets) is not None
         reply = receive(worker)
         np.testing.assert_array_equal(worker.disturbance, [.001, .002, .003])
         assert worker.error_profile[3, 0] == .25
-        width = worker.error_profile*reply.error_bounds
+        np.testing.assert_array_equal(worker.error_limit[-1], [.002, .004, .006])
+        width = np.minimum(worker.error_profile*reply.error_bounds, worker.error_limit)
         np.testing.assert_allclose(reply.corridor.upper, targets[1:]+width)
-        for array in (worker.error_profile, worker.disturbance, reply.error_bounds,
+        for array in (worker.error_profile, worker.error_limit, worker.disturbance, reply.error_bounds,
                       reply.corridor.lower, reply.corridor.upper):
             with pytest.raises(ValueError):
                 array.setflags(write=True)
@@ -524,6 +527,7 @@ def test_fixed_goal_backend_rejects_path_without_sampling_or_replacing_request()
     ("peak", {"tracking_weight": 3.}, ValueError),
     ("peak", {"disturbance": -1.}, ValueError),
     ("native-peak", {"error_profile": [1., 2.]}, ValueError),
+    ("peak", {"error_limit": -np.ones(30)}, ValueError),
     ("cem", {"samples": 0}, ValueError),
     ("cem", {"rollout_cost": lambda *args: None}, TypeError),
     ("mppi", {"rollout_cost": ClearanceCost([BallObstacle([0.], .1)])}, ValueError),

@@ -13,7 +13,7 @@ LIMITS = JointLimits([-1.], [1.], [1.], [4.])
 START = RobotState([0.], [0.], stamp=3.)
 
 
-def _tree(limits, state, target, scale, d, dt):
+def _tree(limits, state, target, scale, d, dt, cap=None):
     """Lift all extreme disturbance histories, sharing each prefix's actions."""
     n = len(target)
     # One velocity per node, one shared normalized error radius.
@@ -42,6 +42,9 @@ def _tree(limits, state, target, scale, d, dt):
                 q = start+offset
                 rows.extend([motion, -motion])
                 rhs.extend([limits.upper[0]-q, q-limits.lower[0]])
+                if cap is not None and np.isfinite(cap[k]):
+                    rows.extend([motion, -motion])
+                    rhs.extend([target[k]+cap[k]-q, q-target[k]+cap[k]])
                 above, below = motion.copy(), -motion
                 above[-1] = below[-1] = -scale[k]
                 rows.extend([above, below])
@@ -73,6 +76,35 @@ def test_minimum_error_matches_independent_causal_linear_program(slew, d, profil
     assert result.plan.velocities[-1, 0] == 0.
     np.testing.assert_array_equal(result.plan.velocities.ravel(), result.solver.x)
     np.testing.assert_array_equal(mpc.command(state).velocity, result.plan.velocities[0])
+
+
+@pytest.mark.filterwarnings("ignore:Unrecognized options detected.*:scipy.optimize.OptimizeWarning")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("cap", [0., .01, .025, .1, np.inf])
+def test_absolute_deadline_is_independent_of_relative_weights(native, cap):
+    planner = MinimaxJointMPC
+    if native:
+        pytest.importorskip("wholebodyx_native")
+        from wholebodyx.native import NativeMinimaxJointMPC
+        planner = NativeMinimaxJointMPC
+    target = np.array([0., 0., .19, .19, .19, .19])
+    profile = np.array([1., 1., 2., 1., .5, 1.])
+    limit = np.full(6, np.inf)
+    limit[2] = cap
+    expected = _tree(LIMITS, START, target, profile, .001, .1, limit)
+    mpc = planner(LIMITS, 6, .1, disturbance=.001, error_limit=limit, error_profile=profile)
+    limit[:] = -1.
+    result = mpc.solve_trajectory(START, target[:, None])
+    if expected.status == 2:
+        assert result.solver.status == "infeasible" and mpc.error_bounds is None
+        return
+    assert expected.success and result.solver.success
+    assert mpc.error_bounds[0] == pytest.approx(expected.fun, abs=2e-9)
+    width = np.minimum(mpc.error_bounds*profile, mpc.error_limit[:, 0])
+    np.testing.assert_allclose(mpc.corridor.upper[:, 0], target+width, atol=1e-10)
+    np.testing.assert_allclose(mpc.corridor.lower[:, 0], target-width, atol=1e-10)
+    with pytest.raises(ValueError):
+        mpc.error_limit.setflags(write=True)
 
 
 @pytest.mark.parametrize("disturbance,first", [(0., .25), (.001, .265), (.01, .4), (.02, None)])
@@ -219,6 +251,8 @@ def test_backend_agreement_on_long_disturbed_nonuniform_windows():
     {"disturbance": -1.}, {"disturbance": [0., 0.]}, {"disturbance": np.inf},
     {"error_profile": [1., 0.]}, {"error_profile": [1., np.nan]},
     {"error_profile": np.ones((2, 2))}, {"error_profile": [1., 2., 3.]},
+    {"error_limit": [1., -1.]}, {"error_limit": [.1, np.nan]},
+    {"error_limit": [1.+1j, 0.]}, {"error_limit": np.ones((2, 2))},
     {"horizon": 0}, {"dt": 0.},
 ])
 def test_invalid_minimax_inputs(kwargs):

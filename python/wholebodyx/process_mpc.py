@@ -44,16 +44,18 @@ _PEAK_BACKENDS = ("peak", "native-peak")
 class _PeakSettings(_JointGrid):
     disturbance: np.ndarray | float = 0.
     error_profile: np.ndarray | None = None
+    error_limit: np.ndarray | None = None
 
     def __post_init__(self):
         from .corridor import _Viability
-        from .minimax_mpc import _profile
+        from .minimax_mpc import _error_limit, _profile
 
         super().__post_init__()
         grid = _Viability(self, self.disturbance)
         shape = (self.horizon, self.limits.lower.size)
         object.__setattr__(self, "disturbance", grid.disturbance)
         object.__setattr__(self, "error_profile", _profile(self.error_profile, shape))
+        object.__setattr__(self, "error_limit", _error_limit(self.error_limit, shape))
 
 
 @dataclass(frozen=True)
@@ -267,7 +269,7 @@ class ProcessMPCWorker:
 
     As in the in-process planners, smooth takes slew_weight,
     blocked takes block_lengths, feedforward takes feedforward_gain and
-    slew_weight. Peak planners take disturbance and error_profile.
+    slew_weight. Peak planners take disturbance, error_profile and error_limit.
     Sampling planners support ClearanceCost with built-in
     BallObstacle geometry. Arbitrary callbacks stay in-process.
     Options are validated and copied before the process starts.
@@ -385,6 +387,7 @@ class ProcessMPCWorker:
     rollout_cost = property(lambda self: getattr(self._settings, "rollout_cost", None))
     disturbance = property(lambda self: getattr(self._settings, "disturbance", None))
     error_profile = property(lambda self: getattr(self._settings, "error_profile", None))
+    error_limit = property(lambda self: getattr(self._settings, "error_limit", None))
     horizon = property(lambda self: self._settings.horizon)
     backend = property(lambda self: self._backend)
     dt = property(lambda self: self._settings.dt)
@@ -551,6 +554,8 @@ class ProcessMPCWorker:
         target = goal[-self.horizon:] if goal.ndim == 2 else goal
         with np.errstate(over="raise", invalid="raise"):
             width = bounds*self.error_profile
+            if self.error_limit is not None:
+                width = np.minimum(width, self.error_limit)
             if (abs(result.plan.positions[1:]-target) > width+1e-7).any():
                 raise ValueError("worker plan exceeds error bounds")
             corridor = corridor_type(self.limits, target-width, target+width, self.dt,

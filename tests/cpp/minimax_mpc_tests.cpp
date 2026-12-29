@@ -94,6 +94,25 @@ void unconstrained_slew() {
   check(out.solver.x[1] == 0., "terminal decision is not zero");
   rejected([&] { MinimaxJointMPC bad(lim, 2, .1, Vector::Zero(1), Matrix::Zero(2, 1)); });
 }
+
+void hard_limits() {
+  const RobotState start{Vector::Zero(1), Vector::Zero(1)};
+  Matrix targets(6, 1);
+  targets << 0., 0., .19, .19, .19, .19;
+  Matrix limit = Matrix::Constant(6, 1, INFINITY);
+  limit(2, 0) = .01;
+  MinimaxJointMPC mpc(limits(), 6, .1, Vector::Constant(1, .001), Matrix(), limit);
+  auto out = mpc.solve_trajectory(start, targets);
+  check(out.solver.success() && std::abs(mpc.error_bounds()[0]-.08325) < 2e-9,
+        "incorrect constrained minimax optimum");
+  check(std::abs(mpc.corridor()->lower()(2,0)-.18) < 1e-10, "missed hard lower bound");
+  limit(2, 0) = 0.;
+  MinimaxJointMPC impossible(limits(), 6, .1, Vector::Constant(1, .001), Matrix(), limit);
+  check(impossible.solve_trajectory(start, targets).solver.status == "infeasible",
+        "ignored infeasible deadline");
+  limit(2, 0) = -1.;
+  rejected([&] { MinimaxJointMPC bad(limits(), 6, .1, Vector(), Matrix(), limit); });
+}
 }  // namespace
 
 int main() {
@@ -101,6 +120,7 @@ int main() {
     deadline();
     tracking();
     unconstrained_slew();
+    hard_limits();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

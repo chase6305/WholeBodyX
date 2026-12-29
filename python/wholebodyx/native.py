@@ -247,13 +247,16 @@ class NativeJointCorridor(JointCorridor):
 class NativeMinimaxJointMPC(MinimaxJointMPC):
     """C++ minimax projection with a snapshot of the solved feedback corridor."""
 
-    def __init__(self, limits, horizon=15, dt=.1, *, disturbance=0., error_profile=None):
+    def __init__(self, limits, horizon=15, dt=.1, *, disturbance=0., error_profile=None,
+                 error_limit=None):
         self._impl = None
-        super().__init__(limits, horizon, dt, disturbance=disturbance, error_profile=error_profile)
+        super().__init__(limits, horizon, dt, disturbance=disturbance, error_profile=error_profile,
+                         error_limit=error_limit)
         self._module = _minimax_extension()
         self._impl = self._module.MinimaxJointMPC(
             _limits(self._module, self.limits), self.horizon, self.dt,
-            self.disturbance, self.error_profile
+            self.disturbance, self.error_profile,
+            np.empty((0, 0)) if self.error_limit is None else self.error_limit
         )
 
     def reset(self):

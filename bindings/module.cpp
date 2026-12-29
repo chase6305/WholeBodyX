@@ -100,7 +100,7 @@ PYBIND11_MODULE(wholebodyx_native, module) {
       .def_property_readonly("disturbance", &JointCorridor::disturbance)
       .def("velocity_bounds", &JointCorridor::velocity_bounds);
   py::class_<MinimaxJointMPC>(module, "MinimaxJointMPC")
-      .def(py::init<JointLimits, int, double, Vector, Matrix>())
+      .def(py::init<JointLimits, int, double, Vector, Matrix, Matrix>())
       .def("reset", &MinimaxJointMPC::reset)
       .def("solve", &MinimaxJointMPC::solve, py::call_guard<py::gil_scoped_release>())
       .def("solve_trajectory", &MinimaxJointMPC::solve_trajectory,

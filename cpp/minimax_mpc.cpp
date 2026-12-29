@@ -175,7 +175,8 @@ int knot(double now, double start, double dt, int n) {
 }
 
 std::optional<double> minimize(Axis& axis, const RobotState& state, const JointLimits& limits,
-                               const Matrix& targets, const Matrix& profile, Eigen::Index j, int& iterations) {
+                               const Matrix& targets, const Matrix& profile, const Matrix& limit,
+                               Eigen::Index j, int& iterations) {
   const int n = static_cast<int>(targets.rows());
   const double q = state.q[j], p = state.v[j], d = axis.d;
   const Interval box{limits.lower[j], limits.upper[j]};
@@ -196,7 +197,8 @@ std::optional<double> minimize(Axis& axis, const RobotState& state, const JointL
     const double error = std::max({goal-q-up+k*d, q-goal-down+k*d,
                                    goal-box.hi+2.*d, box.lo-goal+2.*d, d});
     low = std::max(low, error/weight);
-    high = std::max(high, std::max(goal-box.lo, box.hi-goal)/weight);
+    const double full = std::max(goal-box.lo, box.hi-goal);
+    high = std::max(high, (limit.size() ? std::min(limit(i,j), full) : full)/weight);
   }
   if (!std::isfinite(low) || !std::isfinite(high))
     throw std::runtime_error("nonfinite minimax search interval");
@@ -207,14 +209,15 @@ std::optional<double> minimize(Axis& axis, const RobotState& state, const JointL
   };
   const auto feasible = [&](double radius) {
     return axis.backward([&](int t) {
-      const double width = radius*profile(t,j), center = targets(t,j);
+      const double range = radius*profile(t,j), center = targets(t,j);
+      const double width = limit.size() ? std::min(limit(t,j), range) : range;
       return Interval{std::max(box.lo, center-width), std::min(box.hi, center+width)};
     }) && accepts();
   };
   ++iterations;
   if (feasible(low)) return low;
   ++iterations;
-  if (!axis.backward([&](int) { return box; }) || !accepts()) return std::nullopt;
+  if (!feasible(std::numeric_limits<double>::infinity())) return std::nullopt;
   high = std::max(low, high);
   const double unit = std::max(1e-9, 64.*eps*high);
   low = std::floor(low/unit);
@@ -289,10 +292,10 @@ std::pair<Vector, Vector> JointCorridor::velocity_bounds(const RobotState& state
 }
 
 MinimaxJointMPC::MinimaxJointMPC(JointLimits limits, int horizon, double dt, Vector disturbance,
-                                 Matrix error_profile)
+                                 Matrix error_profile, Matrix error_limit)
     : limits_(std::move(limits)), horizon_(horizon), dt_(dt),
       disturbance_(allowance(std::move(disturbance), limits_.lower.size())),
-      profile_(std::move(error_profile)) {
+      profile_(std::move(error_profile)), limit_(std::move(error_limit)) {
   limits_.validate();
   require(horizon_ > 0, "minimax horizon must be positive");
   detail::time_window(0., dt_, horizon_);
@@ -300,6 +303,8 @@ MinimaxJointMPC::MinimaxJointMPC(JointLimits limits, int horizon, double dt, Vec
   require(profile_.rows() == horizon_ && profile_.cols() == limits_.lower.size() &&
           profile_.allFinite() && (profile_.array() > 0.).all(),
           "invalid minimax error profile");
+  require(!limit_.size() || (limit_.rows() == horizon_ && limit_.cols() == limits_.lower.size()
+          && (limit_.array() >= 0.).all()), "invalid minimax error limit");
 }
 
 void MinimaxJointMPC::reset() {
@@ -347,15 +352,16 @@ PlanResult MinimaxJointMPC::solve_trajectory(const RobotState& state, const Matr
       fixed_[j] = (targets_.col(j).array() == targets_(0,j)).all();
       Axis axis(limits_, j, disturbance_[j], horizon_, dt_);
       int calls = 0;
-      auto radius = minimize(axis, state, limits_, targets_, profile_, j, calls);
+      auto radius = minimize(axis, state, limits_, targets_, profile_, limit_, j, calls);
       iterations = std::max(iterations, calls);
       if (!radius) {
         reset();
-        return {{"infeasible", {}, iterations, INFINITY, "cannot robustly stop in horizon"}, {}};
+        return {{"infeasible", {}, iterations, INFINITY, "cannot meet windows and stop"}, {}};
       }
       radii_[j] = *radius;
     }
-    const Matrix widths = profile_.array().rowwise() * radii_.transpose().array();
+    Matrix widths = profile_.array().rowwise() * radii_.transpose().array();
+    if (limit_.size()) widths = widths.cwiseMin(limit_);
     corridor_.emplace(limits_, targets_-widths, targets_+widths, dt_, state.stamp, disturbance_);
     JointPlan plan{Matrix(horizon_+Eigen::Index{1}, joints), Matrix(horizon_, joints), state.stamp, dt_};
     RobotState current = state;
