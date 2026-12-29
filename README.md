@@ -13,6 +13,7 @@ C++ 与 Python 均可实现控制器和规划器的机器人控制框架。
 ## 文档
 
 - [功能、接口和算法设计](docs/design.md)
+- [关节 MPC 与速度级 WBC 的选型、轨迹预览和对照实验](docs/control_strategies.md)
 - [开源仓库参考与取舍](docs/open_source_references.md)
 - [可视化工具与操作](docs/visualization.md)
 - [验证结果与界面截图](docs/validation.md)
@@ -65,6 +66,8 @@ uv run pytest -q
 ```bash
 uv run wholebodyx list
 uv run wholebodyx run disturbance_recovery --csv /tmp/recovery.csv
+uv run wholebodyx run tracking --backend hierarchical --mpc-backend blocked
+uv run python examples/python/control_strategies.py
 uv run wholebodyx doctor
 uv run --extra viz wholebodyx view tracking
 ```
@@ -72,8 +75,12 @@ uv run --extra viz wholebodyx view tracking
 `doctor --require native urdf viz` 可检查指定的可选能力。WBC/MPC 的创建统一经过
 `BackendRegistry`，支持分别注册自己的工厂并交给运行器或浏览器。
 
-MPC 可显式选择 `python`、`native`、`sparse` 或 `native-sparse`；后两者采用
-未消元稀疏问题，适合单独评估较长预测范围。`native-sparse` 需要重新构建匹配的扩展。
+默认 `python` 采用加权 WBC 和关节 MPC。可切换到分层 `hierarchical`、最坏误差 `minimax`，
+也可选用平滑 `smooth`、分块 `blocked`、末段静止 `stopping` 或参考速度前馈 `feedforward` MPC。
+四种规划器均支持未来轨迹，详见[策略对照](docs/control_strategies.md)。
+
+原有 `native` 提供 C++ 后端。`sparse` 和 `native-sparse` 采用未消元稀疏问题，
+适合单独评估较长预测范围。`native-sparse` 需要重新构建匹配的扩展。
 问题规模和目标变化方式都会影响收益，见 [性能记录](docs/performance.md)。
 可运行的自定义配置示例：`uv run python examples/python/custom_backends.py`。
 

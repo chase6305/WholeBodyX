@@ -19,7 +19,7 @@ MPC + WBC；其他场景指定自己的控制链路，传入冲突的 `--mode` �
 CSV 逐步写入，失败前完成的步骤会保留。`run` 的 `mpc_backend` 表示所选配置；
 `mode: WBC` 时不构造、不调用该规划器。
 
-`doctor` 实际执行 Python/native 的小规模 MPC → WBC 求解，并检查
+`doctor` 逐个执行内置后端的小规模 MPC → WBC 求解，并检查
 Pinocchio、Viser uPlot 能否导入。缺少可选依赖仍可通过基础检查；使用 `--require`
 声明当前应用必须具备的能力，缺失时返回 1。动态库缺失和扩展接口不匹配会保留具体原因。
 它不安装依赖、不启动服务器；URDF/viz 检查仅证明导入成功，不等同于真实机器人或浏览器验收。
@@ -60,6 +60,11 @@ metrics = run("disturbance_recovery", backend="my_wbc", mpc_backend="my_mpc",
 因此不要通过闭包返回同一个有状态实例。显式请求的后端加载失败会直接报错，不切换算法。
 未指定 `mpc_backend` 时，优先采用 WBC 同名的规划器；仅注册 WBC 的名字默认搭配 Python MPC。
 WBC 模式不需要调用任何 MPC 工厂。
+
+`registry.names("controller")` 和 `registry.names("planner")` 列出各自的注册名。
+`registry.create_planner("smooth", limits, horizon=20, dt=.02, slew_weight=.5)`
+会把显式指定的参数传给工厂。轨迹采样、任务分层及完整的注册名对照见
+[关节 MPC 与速度级 WBC](control_strategies.md)。
 
 `TrackingSession` 是自带场景的运行器；接入其他模型或驱动时使用
 [`VelocitySession`](execution.md)，直接注入模型、驱动、控制器、规划器和任务工厂。

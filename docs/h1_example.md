@@ -68,14 +68,36 @@ Python/native、MPC/WBC 四种组合均通过 400 步拾取回正测试；另覆
 
 踏步模式速度上限为 URDF 值与 4 rad/s 的较小值，加速度上限为 24 rad/s²，
 仅为运动学演示参数。其他动作仍为 0.6 rad/s 和 2 rad/s²。
-当前 MPC 使用关节积分模型追踪即时目标，快速周期运动存在明显滞后：
-默认 MPC 最大脚位跟踪误差约 14.5 cm，直接 WBC 约 3.5 cm。
-可用 `--mode wbc` 对比直接带前馈跟踪；两种模式都不是动力学控制。
+默认 MPC 使用关节积分模型追踪即时目标。快速周期运动存在明显滞后。
+可用 `--mode wbc` 对比直接带前馈跟踪，也可在已知动作时开启未来轨迹预览。
 
 CSV 的 left_foot_lift_m/right_foot_lift_m 表示双脚相对初始位置的高度；
 left_foot_x_m/right_foot_x_m 和 pelvis_y_m/pelvis_z_m 用于观察迈步和骨盆配合。
 该模式 foot_error_m 是相对运动目标（含目标骨盆变换）的位置跟踪误差，
 其他模式则是相对初始脚位的偏移。
+
+### 预览已知的 8 秒动作
+
+```bash
+uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion march
+uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion march --preview
+uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion pickup --preview --backend hierarchical
+```
+
+`--preview` 默认使用 `feedforward`，可用 `--mpc-backend` 改成 `smooth`、`blocked` 或 `stopping`。
+预测步长与控制周期均为 20 ms，预测 15 段，通常每 100 ms 重规划一次。踏步在第 8 秒后保持结束姿态，
+浏览器开始下一轮时重置。若选 `hierarchical`，双脚任务同级优先，随后是双臂任务，最后是关节姿态。
+其余控制器保留各任务权重。
+
+在同一 H1 URDF 上，幅度 1.25、400 步、Python WBC 的一次踏步对照结果如下。
+
+| 参考方式 | 最大脚位跟踪误差 | 重规划次数 |
+| --- | ---: | ---: |
+| 即时目标，默认 Python MPC | 145.5 mm | 345 |
+| 已知未来轨迹，前馈 MPC | 12.4 mm | 80 |
+
+两组同时改变了可用的目标信息、预测网格和代价项。预览允许提前响应动作，不能代表未知目标的在线表现。
+`--preview` 只适用于 `--mode mpc`。更多用法见[策略对照](control_strategies.md)。
 
 后续可用 MuJoCo 替换关节积分仿真，逐步加入浮动基座状态、地面接触、
 力矩控制与平衡约束，再验证真正的行走与带负载拾取；当前没有接入 MuJoCo。

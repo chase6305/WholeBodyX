@@ -1,0 +1,119 @@
+# 如何选择关节 MPC 和速度级 WBC
+
+现有的 `python`、`native`、`sparse`、`native-sparse` 保留原有行为。以下策略使用 Python 核心依赖，
+可以在同一个控制循环里分别选择规划器和控制器。先用双臂积分模型对照各自的目标。
+
+```bash
+uv run python examples/python/control_strategies.py
+uv run wholebodyx run disturbance_recovery --backend hierarchical --mpc-backend blocked
+uv run wholebodyx run coordination --backend minimax
+uv run wholebodyx doctor --require smooth blocked stopping feedforward hierarchical minimax
+```
+
+## 选择 MPC
+
+| 需要解决的问题 | 注册名 | Python 类型 | 取舍 |
+| --- | --- | --- | --- |
+| 减少指令突变 | `smooth` | `SmoothJointMPC` | 加大 `slew_weight` 会更重视平滑，也可能增加滞后 |
+| 用较少的决策变量覆盖预测时域 | `blocked` | `MoveBlockingMPC` | 同一块的速度保持不变，可能失去逐步调速才能得到的可行解 |
+| 执行到预测末端时可以静止 | `stopping` | `StoppingJointMPC` | 末段速度固定为零，制动距离或步数不足时可能无解 |
+| 已知随时间变化的参考位置 | `feedforward` | `FeedforwardJointMPC` | 同时跟踪位置与各段平均参考速度，依赖未来目标的质量 |
+
+以上规划器都接受 `solve(state, goal)`。使用固定目标时，`feedforward` 的参考速度为零，
+和位置跟踪基线的目标函数一致。需要提前跟踪运动时，向 `solve_trajectory` 传入
+`JointTrajectory`，或者传形状为 `(horizon, joints)` 的数组。数组第 1 行对应
+`state.stamp + dt`，末行对应 `state.stamp + horizon * dt`。
+
+```python
+import numpy as np
+from wholebodyx import BackendRegistry, JointLimits, JointTrajectory, MPCReferenceManager, RobotState
+
+limits = JointLimits([-1.], [1.], [1.], [3.])
+state = RobotState([0.], [0.], stamp=0.)
+registry = BackendRegistry()
+planner = registry.create_planner("feedforward", limits, dt=.02, horizon=20)
+path = JointTrajectory(lambda t: [.2 * (1. - np.cos(2. * t))])
+manager = MPCReferenceManager(planner, limits, replan_period=.1)
+reference = manager.update(state, path, control_dt=.02)
+if not reference.success:
+    raise RuntimeError(reference.solver.detail)
+print(reference.position, reference.velocity)
+```
+
+在同步调度器或 `VelocitySession.step(path)` 中反复传入同一个 `path`，只有重规划时才调用采样函数。
+采样时钟与 `RobotState.stamp` 一致，每次返回一维关节位置。改变轨迹时传入新的
+`JointTrajectory` 实例，或主动调用 `invalidate()`。如果参考只定义在一段时间内，采样器需要明确
+终点后的行为，例如保持最后的姿态。异步进程示例使用固定目标，后台规划只传递数值数据。
+
+规划器假设每个速度指令保持一个间隔，按 `q[k+1] = q[k] + dt * v[k]` 积分。
+代价包括每个预测位置的平方误差和速度平方项，末位置用 `terminal_weight` 代替
+`tracking_weight`。所有策略都检查位置、速度以及已配置的速度变化上限，首个速度变化以实测速度为基准。
+
+- `smooth` 另加相邻指令变化的平方代价，首段同样从实测速度算起。默认 `slew_weight=1`。
+- `blocked` 默认前三步独立，之后每三步一块，末块可以更短。可传入总和等于预测步数的正整数序列
+  `block_lengths`。跟踪代价保留所有位置采样点。块切换只允许用一个 `dt` 改变速度。
+- `stopping` 将最后一段指令约束为零。终端残差不超过 `1e-6` 时先归零，再按全部指令重新积分并验收。
+  静止延拓只针对这条离散计划，实际状态偏移后仍需重新检查。
+- `feedforward` 将速度平方项替换为速度与参考差分的平方误差。时间函数可以提供当前参考位置。
+  仅有未来位置数组时，第一段沿用第一个可计算的差分，单点数组按零参考速度处理。
+
+`formulate` 和 `formulate_trajectory` 提供稀疏速度模型。内置求解器在短周期且加速度约束紧时可改用
+首个速度和后续速度差作为内部变量，结果会转换回原模型再检查。显式传入的求解器直接接收公开模型。
+`QPResult.x` 按时间、关节排列，每块一个向量。下游参考使用完整的 `JointPlan`，即 N 段速度与 N+1 个位置。
+关节重排只改变轨迹的关节列，保留求解器的决策顺序。
+
+## 选择 WBC
+
+当任务冲突时，先决定希望保留什么。以下例子对同一个关节分别要求 +1 与 −1 rad/s，
+两行的权重分别为 4 和 1，速度范围为 ±1 rad/s。
+
+| 策略 | 注册名 | 结果 rad/s | 如何处理冲突 |
+| --- | --- | ---: | --- |
+| 加权最小二乘 `KinematicWBC` | `python` | 约 0.60 | 加权平方和加正则项 |
+| 分层 `HierarchicalWBC` | `hierarchical` | 1.00 | 先最小化第一层误差，再保持已达到的输出求下一层 |
+| 最小化最坏误差 `MinimaxWBC` | `minimax` | 约 0.33 | 最小化所有行中最大的 `sqrt(weight) * abs(J v - target)` |
+
+`hierarchical.step(state, tasks, dt)` 按列表顺序逐项降低优先级。要让多个任务同级，
+用 `step_levels` 显式分组。同层的权重决定平方误差的相对重要性。高优先级任务即使因饱和未达到目标，
+下一层也会保留它已经达到的输出。把完整的关节姿态任务放在第一层通常会耗尽所有自由度。
+
+```python
+from wholebodyx import HierarchicalWBC, JointLimits, LinearTask, RobotState
+
+limits = JointLimits([-2., -2.], [2., 2.], [1., 1.])
+controller = HierarchicalWBC(limits)
+state = RobotState([0., 0.], [0., 0.])
+a = LinearTask([[1., 0.]], [1.], weight=3.)
+b = LinearTask([[1., 0.]], [-1.])
+c = LinearTask([[1., 1.]], [.4])
+result = controller.step_levels(state, [[a, b], [c]], .1)
+if result.command is None:
+    raise RuntimeError(result.solver.detail)
+print(result.command.velocity)  # [0.5, -0.1]
+```
+
+`minimax` 在保持最优最大误差的前提下继续减小加权平方误差，避免单个不可达任务掩盖其他目标。
+两种控制器都跳过零权重行，最终在剩余自由度中求最小速度范数。关节速度可行区间沿用
+`JointLimits.velocity_bounds` 的离散制动检查，区间矛盾时不输出命令。
+
+分层和最坏误差控制器在每个控制周期独立求解。雅可比行接近线性相关时，任务误差很接近的解
+可能对应差别很大的关节速度。需要连续指令时应同时检查关节速度、加速度和真实任务误差。
+平移、转动和姿态的单位不同，比较行误差前要选择符合任务目的的权重。
+
+## 可复现实验
+
+[双臂对照示例](../examples/python/control_strategies.py) 让六个关节在 4 秒内往返。
+所有方法使用相同的未来目标、20 个预测间隔、20 ms 积分步长、100 ms 重规划周期和 Python WBC。
+下表为一次运行结果。`full` 使用全为 1 的分块长度，提供逐步独立的位置跟踪基线。
+
+| MPC | 决策数 | 关节误差 RMS，rad | 速度变化 RMS，rad/s | 各次规划末段速度绝对值的最大值，rad/s |
+| --- | ---: | ---: | ---: | ---: |
+| full | 120 | 0.00887 | 0.02153 | 0.216 |
+| smooth | 120 | 0.00940 | 0.02043 | 0.316 |
+| blocked | 54 | 0.00919 | 0.02465 | 0.267 |
+| stopping | 120 | 0.00898 | 0.02126 | 0 |
+| feedforward | 120 | 约 4.2×10⁻⁸ | 0.02362 | 0.565 |
+
+该轨迹的逐段参考速度满足运动学约束，因而前馈方案能非常接近采样点。预测失准、速度饱和或模型偏差
+都会改变结果。决策数只反映问题规模，不能据此推断耗时。更大模型可运行 [H1 预览示例](h1_example.md)。
+以上实验没有覆盖真实驱动、碰撞、接触力、浮动基座平衡或硬实时调度。

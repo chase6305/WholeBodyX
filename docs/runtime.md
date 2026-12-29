@@ -5,6 +5,13 @@
 采样结果可交给任一 WBC。Python 使用 `runtime.py` 同步调度，独立 C++ 程序可使用
 `wholebodyx/reference.hpp`。带执行门控的通用组合见 [执行接口](execution.md)。
 
+## 已知未来轨迹
+
+使用[支持轨迹的规划器](control_strategies.md)时，同步调度器的 `update` 和
+`VelocitySession.step` 可以接收 `JointTrajectory(position_at)`。把同一实例传给后续周期可复用计划。
+替换实例会触发 `goal_changed`。同一采样函数背后的数据若发生改变，应主动调用 `invalidate()`
+或替换实例。采样函数接收与状态相同的绝对时钟。固定目标和随时间采样的参考可以互相切换。
+
 ## 重规划条件
 
 默认重规划间隔为 0.1 s，关节预测偏差阈值为 0.03 rad。偏差取
