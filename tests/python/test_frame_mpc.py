@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from wholebodyx import (
-    BackendRegistry, FramePoint, FrameTrackingMPC, JointLimits, JointTrajectory, MPCReferenceManager,
+    BackendRegistry, FramePoint, FrameTrackingMPC, FrameTrajectory, JointLimits, JointMPC, JointOrder,
+    JointTrajectory, MPCReferenceManager, ReorderedPlanner,
     OSQPSolver, QPResult, QuadraticProgram, RobotState, SparseQuadraticProgram,
 )
 from wholebodyx.model import PlanarDualArm
@@ -267,3 +268,68 @@ def test_invalid_model_batch_outputs_are_rejected():
         model.frame_kinematics = lambda *args, **kwargs: (np.zeros((1, 1, 3)), invalid, None)
         with pytest.raises(ValueError, match="rotation"):
             p.solve(state, state.q)
+
+
+def test_frame_trajectory_snapshots_each_sample_and_replans_on_replacement():
+    model = LinearModel()
+    start = RobotState([.1, -.1], [0., 0.], 3.)
+    planner = FrameTrackingMPC(model, "tool", dt=.05, horizon=4)
+    manager = MPCReferenceManager(planner, planner.limits)
+    stamps = []
+    scratch = np.empty((1, 3))
+
+    def curves(stamp):
+        stamps.append(stamp)
+        scratch[:] = [[stamp*.1, (stamp - 3.)**2, .6]]
+        return scratch
+
+    path = FrameTrajectory(curves)
+    result = manager.update(start, path, .02)
+    assert result.replanned
+    scratch[:] = 1e5
+    np.testing.assert_allclose(stamps, [3.05, 3.1, 3.15, 3.2])
+    expected = FrameTrackingMPC(model, "tool", dt=.05, horizon=4).solve_positions(
+        start, [[[t*.1, (t - 3.)**2, .6]] for t in stamps]
+    )
+    np.testing.assert_allclose(manager.plan.velocities, expected.plan.velocities, atol=1e-10)
+    state = RobotState(*manager.plan.sample(3.02), 3.02)
+    assert manager.update(state, path, .02).reason == "reused"
+    assert len(stamps) == 4
+    replacement = FrameTrajectory(curves)
+    assert manager.update(state, replacement, .02).reason == "goal_changed"
+    np.testing.assert_allclose(stamps[4:], [3.07, 3.12, 3.17, 3.22])
+    bad = manager.update(state, FrameTrajectory(lambda _: np.zeros((2, 3))), .02)
+    assert not bad.success and "point counts" in bad.solver.detail and manager.plan is None
+    assert manager.update(state, path, .02).replanned
+
+
+def test_reordering_keeps_frame_trajectory_and_maps_joint_posture():
+    model = LinearModel()
+    order = JointOrder(("b", "a"), model.joint_names)
+    state = RobotState([.1, -.5], [.1, -.2], .2)
+    posture = [.2, -.4]
+    path = FrameTrajectory(lambda t: [[.3, .2 + .1*t, .4], [.1, -.5, .7]])
+    p = FrameTrackingMPC(model, ("hand", "tool"))
+    result = ReorderedPlanner(p, order).solve_positions(state, path, posture=posture)
+    p.reset()
+    reference = p.solve_positions(order.state_to_backend(state), path, posture=order.to_backend(posture))
+    np.testing.assert_array_equal(result.solver.x, reference.solver.x)
+    np.testing.assert_array_equal(result.plan.velocities, reference.plan.velocities[:, ::-1])
+    np.testing.assert_array_equal(result.plan.positions, reference.plan.positions[:, ::-1])
+
+
+def test_frame_trajectory_rejects_unsupported_planners_and_malformed_knots():
+    limits = LinearModel.limits
+    for p in (JointMPC(limits), ReorderedPlanner(JointMPC(limits), JointOrder(("a", "b"), ("b", "a")))):
+        manager = MPCReferenceManager(p, limits)
+        path = FrameTrajectory(lambda _: pytest.fail("unexpected sampler call"))
+        reply = manager.update(RobotState([0., 0.], [0., 0.]), path, .02)
+        assert not reply.success and reply.solver.status == "error" and manager.plan is None
+    with pytest.raises(TypeError):
+        FrameTrajectory(np.zeros((1, 3)))
+    for value in (np.zeros((0, 3)), [.1, .2, .3], [[.1, .2]], [[.1, .2, np.nan]], [[1j]*3]):
+        with pytest.raises(ValueError):
+            FrameTrajectory(lambda _: value).sample(.05)
+    for stamp in (-.02, np.nan, np.inf):
+        with pytest.raises(ValueError):
+            FrameTrajectory(lambda _: pytest.fail("invalid time")).sample(stamp)

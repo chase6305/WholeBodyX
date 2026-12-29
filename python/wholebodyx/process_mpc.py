@@ -19,6 +19,7 @@ import numpy as np
 
 from .backends import _PREVIEW_PLANNERS, _builtin_planner
 from .mpc import (
+    FrameTrajectory,
     JointPlan,
     JointTrajectory,
     PlanResult,
@@ -363,6 +364,8 @@ class ProcessMPCWorker:
         state = RobotState(state.q, state.v, state.stamp)
         object.__setattr__(state, "q", _immutable(state.q))
         object.__setattr__(state, "v", _immutable(state.v))
+        if isinstance(goal, FrameTrajectory):
+            raise ValueError("FrameTrajectory requires a synchronous frame planner")
         if isinstance(goal, JointTrajectory) or np.ndim(goal) == 2:
             goal = _worker_preview(self, state, goal)
         else:

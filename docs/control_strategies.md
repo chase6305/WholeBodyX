@@ -28,7 +28,7 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hie
 
 ### 预览未来轨迹
 
-前四种规划器支持预览。使用固定目标时，`feedforward` 的参考速度为零，
+前四种关节规划器支持预览。使用固定目标时，`feedforward` 的参考速度为零，
 和位置跟踪基线的目标函数一致。需要提前跟踪运动时，向 `solve_trajectory` 传入
 `JointTrajectory`，或者传形状为 `(horizon, joints)` 的数组。数组第 1 行对应
 `state.stamp + dt`，末行对应 `state.stamp + horizon * dt`。
@@ -192,8 +192,25 @@ position, jacobian = relative.kinematics(model, state.q)
 在同一帧上跟踪多个点能让代价反映朝向变化。两个点仍允许绕连线旋转。
 [H1 示例](h1_example.md#跟踪手臂工具点和双脚相对位置) 演示了如何在一个局部注册表中绑定模型与测量点。
 
-也可以把同一规划器传给同步的 `MPCReferenceManager` 或 `VelocitySession`。
-此时 `solve` 和 `solve_trajectory` 用正运动学将关节目标转换为末端位置，关节参考同时参与姿态代价。
+在线跟踪空间轨迹时，给 `solve_positions` 或同步的 `MPCReferenceManager`、`VelocitySession`
+传入 `FrameTrajectory`。它在将来 N 个时间点采样，每次返回按目标点顺序排列的
+`(点数, 3)` 数组。调度器复用同一实例，替换轨迹会立即刷新。
+
+```python
+from wholebodyx import FrameTrajectory, MPCReferenceManager
+
+def targets(t):
+    shift = .03 * np.sin(t)
+    return [[.65, .4 + shift, 0.], [.72, -.4 + shift, 0.], [0., -.8, 0.]]
+
+path = FrameTrajectory(targets)
+manager = MPCReferenceManager(planner, planner.limits)
+reference = manager.update(state, path, .05)
+if not reference.success:
+    raise RuntimeError(reference.solver.detail)
+```
+
+改用关节目标时，`solve` 和 `solve_trajectory` 用正运动学将关节目标转换为末端位置，关节参考同时参与姿态代价。
 规划器需要模型实例，不能只由关节范围构造，未注册为通用进程后端。
 一个实例及其模型由同一线程使用。
 

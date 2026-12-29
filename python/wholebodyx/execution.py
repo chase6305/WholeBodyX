@@ -44,8 +44,9 @@ class VelocitySession:
 
     task_factory(model, state) produces additional LinearTask values every
     cycle. When a planner is supplied, step(goal) adds its sampled posture and
-    velocity feedforward to those tasks. A goal may be an array or a callable
-    goal(state), evaluated after the single driver read for that cycle.
+    velocity feedforward to those tasks. Pass a joint goal, a supported
+    trajectory or a callable goal(state) evaluated after the single driver
+    read for that cycle.
     reference_manager accepts an MPCReferenceManager subclass in place of a
     planner, including explicitly seeded asynchronous references.
 
@@ -156,7 +157,7 @@ class VelocitySession:
             if self.reference_manager is not None:
                 target = goal(state) if callable(goal) else goal
                 if target is None:
-                    raise ValueError("MPC session requires a joint goal")
+                    raise ValueError("MPC session requires a goal")
                 update = self.reference_manager.update(state, target, self.control_dt)
                 if not update.success:
                     raise RuntimeError(f"MPC: {update.solver.status} — {update.solver.detail}")

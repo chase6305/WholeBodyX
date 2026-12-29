@@ -181,6 +181,17 @@ class ReorderedPlanner:
         result = method(self.order.state_to_backend(state), mapped)
         return self._plan_result(result)
 
+    def solve_positions(self, state, positions, *, posture=None):
+        """Reorder only joint values, preserving point coordinates and order."""
+        method = getattr(self.planner, "solve_positions", None)
+        if not callable(method):
+            raise ValueError("wrapped planner does not support solve_positions")
+        settings = {}
+        if posture is not None:
+            settings["posture"] = self.order.to_backend(_real_qp_array(posture, 1, "posture"))
+        result = method(self.order.state_to_backend(state), positions, **settings)
+        return self._plan_result(result)
+
     def _plan_result(self, result):
         if not isinstance(result, PlanResult):
             raise ValueError("wrapped planner must return PlanResult")

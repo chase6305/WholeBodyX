@@ -5,8 +5,8 @@ import json
 
 import numpy as np
 
-from wholebodyx import (BackendRegistry, FrameTrackingMPC, JointLimits, JointTrajectory, LinearTask,
-                       RobotState, VelocitySession)
+from wholebodyx import (BackendRegistry, FrameTrackingMPC, FrameTrajectory, JointLimits,
+                       JointTrajectory, LinearTask, RobotState, VelocitySession)
 from wholebodyx.experiments import INITIAL_Q
 from wholebodyx.model import PlanarDualArm
 from wholebodyx.simulation import JointIntegrator
@@ -88,21 +88,15 @@ def retract(backend):
     baseline = controller.step(state, tasks, dt)
     if baseline.command is None:
         raise RuntimeError(baseline.solver.detail)
-    controller.reset()
     driver = JointIntegrator(model.limits, state, control_dt=dt)
     planner = FrameTrackingMPC(model, frames, horizon=20, dt=dt)
+    session = VelocitySession(model, driver, controller, dt, planner=planner, replan_period=dt)
+    session.reset()
+    path = FrameTrajectory(lambda stamp: targets)
     commands = [state.v]
     for _ in range(60):
-        state = driver.read()
-        outcome = planner.solve_positions(state, targets)
-        if outcome.plan is None:
-            raise RuntimeError(outcome.solver.detail)
-        track = LinearTask(np.eye(6), outcome.plan.velocities[0])
-        step = controller.step(state, [track], dt)
-        if step.command is None:
-            raise RuntimeError(step.solver.detail)
-        driver.write(step.command, dt)
-        commands.append(step.command.velocity)
+        session.step(path)
+        commands.append(driver.read().v)
     points = model.frame_kinematics(driver.read().q[None], frames)[0][0]
     return {
         "local_peak_speed_rad_s": float(np.max(abs(baseline.command.velocity))),

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from wholebodyx import (AsyncMPCReferenceManager, BackendRegistry, JointLimits, JointPlan,
-                        JointTrajectory, KinematicWBC,
+                        FrameTrajectory, JointTrajectory, KinematicWBC,
                         PlanningReply, PlanningToken, PlanResult, QPResult, RobotState,
                         VelocitySession)
 from wholebodyx.simulation import JointIntegrator
@@ -640,3 +640,12 @@ def test_live_predictor_does_not_change_a_pending_window_and_reset_fences_it():
     finish_preview(worker)
     assert manager.update(state(.24), new, .02).replanned
     assert manager.active_goal is new
+
+
+def test_process_manager_rejects_frame_trajectory_without_invoking_sampler():
+    manager, worker = runtime()
+    worker.backend = "smooth"
+    path = FrameTrajectory(lambda _: pytest.fail("unexpected frame sampling"))
+    with pytest.raises(ValueError, match="synchronous frame planner"):
+        manager.update(state(), path, .02)
+    assert worker.request is None and not manager.pending

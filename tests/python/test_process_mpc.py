@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from wholebodyx import (AsyncMPCReferenceManager, BackendRegistry, JointLimits, JointPlan,
-                        JointTrajectory, ProcessMPCWorker, RobotState)
+                        FrameTrajectory, JointTrajectory, ProcessMPCWorker, RobotState)
 
 
 def limits(n=3):
@@ -418,6 +418,8 @@ def test_fixed_goal_backend_rejects_path_without_sampling_or_replacing_request()
     with ProcessMPCWorker(limits(), backend="python", horizon=3) as worker:
         token = worker.submit(state, [.01]*3)
         path = JointTrajectory(lambda _: pytest.fail("unsupported sampler was called"))
+        with pytest.raises(ValueError, match="synchronous frame planner"):
+            worker.submit(state, FrameTrajectory(path.position_at))
         for unsupported in (path, np.zeros((3, 3))):
             with pytest.raises(ValueError, match="preview planner"):
                 worker.submit(state, unsupported)

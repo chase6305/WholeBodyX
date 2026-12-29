@@ -139,6 +139,29 @@ class JointTrajectory:
         return _real_qp_array(self.position_at(float(stamp)), 1, "trajectory position")
 
 
+@dataclass(frozen=True, eq=False)
+class FrameTrajectory:
+    """Time-indexed (points, 3) targets for a synchronous frame planner.
+
+    Sample times are absolute seconds. Reuse an instance to stay on the
+    same path, or replace it to trigger immediate replanning.
+    """
+
+    position_at: Callable[[float], np.ndarray]
+
+    def __post_init__(self):
+        if not callable(self.position_at):
+            raise TypeError("position_at must be callable")
+
+    def sample(self, stamp):
+        if not isfinite(stamp) or stamp < 0:
+            raise ValueError("invalid trajectory stamp")
+        points = _real_qp_array(self.position_at(float(stamp)), 2, "trajectory points")
+        if not len(points) or points.shape[1] != 3:
+            raise ValueError("expected one 3-D position per point")
+        return points
+
+
 def _preview_positions(state, targets, dt, horizon, *, include_current):
     """Snapshot a numeric preview, sampling callbacks only in the owner."""
     _time_window(state.stamp, dt, horizon)

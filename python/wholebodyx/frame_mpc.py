@@ -7,7 +7,7 @@ import numpy as np
 
 from ._frame_qp import _FrameQP
 from .mpc import (
-    PlanResult, _JointMPC, _MPCSettings, _joint_plan_violation, _preview_positions, _time_window,
+    FrameTrajectory, PlanResult, _JointMPC, _MPCSettings, _joint_plan_violation, _preview_positions, _time_window,
 )
 from .points import _PointPath
 from .qp import QPResult, _real_qp_array
@@ -106,16 +106,26 @@ class FrameTrackingMPC(_JointMPC):
     def solve_positions(self, state, positions, *, posture=None):
         """Track (frames, 3) or (horizon, frames, 3) positions in metres.
 
-        Row zero of a sequence is the first future knot. posture is a fixed
-        joint reference, defaulting to the measured configuration.
+        Row zero of a sequence is the first future knot. A FrameTrajectory
+        is sampled at the same knots. posture is a fixed joint reference,
+        defaulting to the measured configuration.
         """
         self._validate_state(state)
-        points = np.asarray(positions)
-        if points.shape == (len(self.frames), 3):
-            points = points[None]
-        elif points.shape != (self.horizon, len(self.frames), 3):
-            raise ValueError("expected one 3-D position per frame, fixed or at every future knot")
-        points = _real_qp_array(points, 3, "frame targets")
+        shape = (self.horizon, len(self.frames), 3)
+        if isinstance(positions, FrameTrajectory):
+            points = np.empty(shape)
+            for i in range(self.horizon):
+                sample = positions.sample(state.stamp + (i+1)*self.dt)
+                if sample.shape != shape[1:]:
+                    raise ValueError("trajectory and planner point counts differ")
+                points[i] = sample
+        else:
+            points = np.asarray(positions)
+            if points.shape == shape[1:]:
+                points = points[None]
+            elif points.shape != shape:
+                raise ValueError("expected one 3-D position per frame, fixed or at every future knot")
+            points = _real_qp_array(points, 3, "frame targets")
         posture = state.q if posture is None else _real_qp_array(posture, 1, "posture")
         if posture.shape != state.q.shape:
             raise ValueError("posture and state dimensions differ")

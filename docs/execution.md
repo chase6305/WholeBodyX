@@ -72,6 +72,8 @@ PYTHONPATH=build/native uv run --extra urdf python examples/python/urdf_tracking
   有规划器时，这些任务与采样得到的姿态任务一起进入 WBC。
 - `step(goal)` 的目标可为数值数组，也可为 `goal(state)` 回调。
   回调在本周期唯一一次驱动读取后执行，适合按测量时间生成目标。
+  预览规划器还接受 `JointTrajectory`。同步空间跟踪规划器可直接使用
+  [`FrameTrajectory`](control_strategies.md#直接预览空间位置)，在未来时刻采样一组空间坐标。
 - 不配置规划器时，使用 `step()`，由任务回调提供 WBC 目标。
 - `limits=` 可覆盖模型限位，例如应用自己的速度上限；维度必须匹配模型关节数。
 - `max_cycle_time=` 是完整周期的可选墙钟预算，包含规划和任务回调。

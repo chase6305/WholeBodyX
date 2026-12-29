@@ -8,7 +8,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .backends import _PREVIEW_PLANNERS
-from .mpc import JointPlan, JointTrajectory, PlanResult, _validated_joint_plan
+from .mpc import FrameTrajectory, JointPlan, JointTrajectory, PlanResult, _validated_joint_plan
 from .process_mpc import (PlanningReply, PlanningToken, ProcessMPCWorker,
                           _check_planner_decision, _decision_size, _worker_preview)
 from .qp import QPResult, _real_qp_array
@@ -130,6 +130,8 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
         return self._active_goal
 
     def _validate_goal(self, state, goal):
+        if isinstance(goal, FrameTrajectory):
+            raise ValueError("FrameTrajectory requires a synchronous frame planner")
         if isinstance(goal, JointTrajectory) and self.planner.backend not in _PREVIEW_PLANNERS:
             raise ValueError("JointTrajectory requires a preview planner")
         return _reference_goal(state, goal)

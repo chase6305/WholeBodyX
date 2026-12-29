@@ -2,7 +2,7 @@
 
 from importlib import import_module as _import_module
 
-from .mpc import JointMPC, JointPlan, JointTrajectory, PlanResult
+from .mpc import FrameTrajectory, JointMPC, JointPlan, JointTrajectory, PlanResult
 from .qp import OSQPSolver, QPResult, QPSolver, QuadraticProgram
 from .runtime import MPCReferenceManager, ReferenceUpdate
 from .types import Controller, JointLimits, LinearTask, Planner, RobotState, VelocityCommand
@@ -60,7 +60,7 @@ __all__ = [
     "ContactSpec",
     "HierarchicalWBC", "MinimaxWBC", "HuberWBC", "TaskScalingWBC",
     "SmoothJointMPC", "MoveBlockingMPC", "StoppingJointMPC", "FeedforwardJointMPC",
-    "ReachabilityJointMPC", "FrameTrackingMPC", "FramePoint", "JointTrajectory", "KernelJointPredictor",
+    "ReachabilityJointMPC", "FrameTrackingMPC", "FramePoint", "FrameTrajectory", "JointTrajectory", "KernelJointPredictor",
     "SparseQuadraticProgram", "SparseJointMPC",
     "TorqueCommandGate", "TorqueControlLoop", "TorqueCycleResult", "TorqueRobotBackend",
     "FixedContactSimulator",
