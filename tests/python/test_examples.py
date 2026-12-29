@@ -527,6 +527,34 @@ def test_tube_tracking_keeps_feedback_and_mirror_corrections_feasible():
     assert paired["first_within_10_mrad_s"] > results["feedback"]["first_within_10_mrad_s"]
 
 
+@pytest.mark.parametrize("backend", ["python", "native"])
+def test_timed_waypoints_trade_peak_error_for_coordination_and_meet_hard_deadlines(backend):
+    if backend == "native":
+        pytest.importorskip("wholebodyx_native")
+    demo = example("timed_waypoints")
+    for seed, results in demo.compare(backend, [None, 137]):
+        for name, metrics in results.items():
+            assert metrics["status"] == "solved"
+            assert metrics["peak_acceleration_rad_s2"] <= 4.+1e-7
+            assert metrics["peak_speed_rad_s"] <= 1.+1e-8
+            if name != "reactive":
+                assert metrics["terminal_speed_rad_s"] == 0.
+            if name not in ("reactive", "uniform"):
+                assert max(metrics["waypoint_errors_mrad"]) <= 1.+1e-7
+        assert results["uniform"]["peak_tracking_mrad"] <= 6.34
+        assert results["deadline"]["tracking_bounds_mrad"][:3] == pytest.approx(
+            [4.3756, 1.110387, 24.965439], abs=1e-4)
+        if seed is None:
+            assert max(results["reactive"]["waypoint_errors_mrad"]) > 4.
+            assert results["deadline_coordinated"]["mirror_rms_mrad"] < .65
+            assert results["deadline"]["mirror_rms_mrad"] > 2.
+            assert results["deadline_coordinated"]["tracking_rms_mrad"] < 5.
+    # Last velocity is zero. Two consecutive offsets need at least 1 mrad.
+    impossible = demo.run(backend, tolerance=.0009)
+    for name in ("waypoints", "deadline", "deadline_coordinated"):
+        assert impossible[name] == {"status": "infeasible", "completed": 0}
+
+
 @pytest.mark.parametrize("scene", ["center", "slalom", "offset"])
 def test_sampled_navigation_replays_the_executed_and_predicted_segments(tmp_path, scene):
     demo = example("sampled_navigation")

@@ -1,7 +1,8 @@
 # 如何选择 MPC 和速度级 WBC
 
 现有的 `python`、`native`、`sparse`、`native-sparse` 保留原有行为。以下策略使用 Python 核心依赖，
-可以在同一个控制循环里分别选择规划器和控制器。先用双臂积分模型对照各自的目标。
+可以在同一个控制循环里分别选择规划器和控制器。`native-peak` 是 `peak` 的可选 C++ 实现。
+先用双臂积分模型对照各自的目标。
 
 ```bash
 uv run python examples/python/control_strategies.py
@@ -10,7 +11,8 @@ uv run wholebodyx run coordination --backend minimax
 uv run python examples/python/control_strategies.py --backend huber
 uv run wholebodyx run coordination --backend task-scaling
 uv run wholebodyx run mpc_retargeting --mpc-backend reach
-uv run wholebodyx doctor --require smooth blocked stopping feedforward reach cem mppi hierarchical minimax huber task-scaling constrained barrier
+uv run python examples/python/timed_waypoints.py
+uv run wholebodyx doctor --require smooth blocked stopping feedforward reach peak cem mppi hierarchical minimax huber task-scaling constrained barrier
 ```
 
 ## 选择 MPC
@@ -24,6 +26,7 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward reach cem
 | 多个关节尽早在固定目标处停住 | `reach` | `ReachabilityJointMPC` | 优先减小停车位置误差，再最小化共同停车步数。只能用于固定目标 |
 | 给定一个或多个空间目标 | 需传入机器人模型 | [`FrameTrackingMPC`](#直接预览空间位置) | 直接优化末端位置误差，使用有限次局部迭代 |
 | 每个控制间隔都可能产生有界位置偏移 | 需使用配套反馈 | [`TubeJointMPC`](#每个周期都有位置扰动时) | 给扰动和 WBC 调整留出余量，降低可用速度或加速度 |
+| 限制指定时刻误差并减小全程最坏误差 | `peak`、`native-peak` | [`MinimaxJointMPC`](timed_waypoints.md) | 逐关节计算位置窗口和反馈可行区间，末速度为零。遇到无法满足的硬上限会报告无解 |
 | 有不可微代价或多个绕行方向 | `cem` | [`CrossEntropyMPC`](sampled_navigation.md) | 用低代价样本更新均值和方差，可能过早集中到一侧 |
 | 希望用所有合格样本更新搜索方向 | `mppi` | [`PathIntegralMPC`](sampled_navigation.md) | 按代价和采样密度加权，温度要和代价尺度匹配 |
 
@@ -31,7 +34,7 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward reach cem
 
 ### 预览未来轨迹
 
-前四种关节规划器、`TubeJointMPC`、`cem` 和 `mppi` 支持预览。使用固定目标时，`feedforward` 的参考速度为零，
+除仅接受固定目标的 `reach`，表中的规划器都支持预览。使用固定目标时，`feedforward` 的参考速度为零，
 和位置跟踪基线的目标函数一致。需要提前跟踪运动时，向 `solve_trajectory` 传入
 `JointTrajectory`，或者传形状为 `(horizon, joints)` 的数组。数组第 1 行对应
 `state.stamp + dt`，末行对应 `state.stamp + horizon * dt`。
@@ -60,7 +63,7 @@ print(reference.position, reference.velocity)
 终点后的行为，例如保持最后的姿态。[独立进程示例](execution.md#独立进程关节-mpc) 可以通过 `--preview` 使用时间函数。
 主进程在预测的未来起点采样，子进程只接收数值数据。
 
-规划器假设每个速度指令保持一个间隔，按 `q[k+1] = q[k] + dt * v[k]` 积分。
+前四种规划器假设每个速度指令保持一个间隔，按 `q[k+1] = q[k] + dt * v[k]` 积分。
 代价包括每个预测位置的平方误差和速度平方项，末位置用 `terminal_weight` 代替
 `tracking_weight`。所有策略都检查位置、速度以及已配置的速度变化上限，首个速度变化以实测速度为基准。
 
@@ -323,6 +326,10 @@ if not reference.success:
 | 统一任务缩放 `TaskScalingWBC` | `task-scaling` | 0.60 | 先按权重消解冲突，再尽量按统一的比例完成任务变化 |
 | 线性速度约束 `ConstrainedWBC` | `constrained` | 0.60 | 本例没有额外硬约束，两个软任务同级 |
 | [制动约束 `BrakingBarrierWBC`](sampled_navigation.md) | `barrier` | 0.60 | 同级任务按平方误差求解，命令还需保留一条可按比例减速的直线路径 |
+
+如果未来几步有指定位置窗口，可直接构造 [`CorridorWBC(corridor)`](timed_waypoints.md)。
+它把本周期的可选速度收紧到仍能满足后续窗口的区间，再按任务优先级求解。
+无需规划器时可手写窗口，或使用 `peak` 算出的 `planner.corridor`。窗口带有具体的初始时间和预测长度。
 
 `hierarchical.step(state, tasks, dt)` 按列表顺序逐项降低优先级。要让多个任务同级，
 用 `step_levels` 显式分组。同层的权重决定平方误差的相对重要性。高优先级任务即使因饱和未达到目标，

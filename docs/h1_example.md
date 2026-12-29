@@ -84,7 +84,8 @@ uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion march --previe
 uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion pickup --preview --backend hierarchical
 ```
 
-`--preview` 默认使用 `feedforward`，可用 `--mpc-backend` 改成 `smooth`、`blocked`、`stopping` 或本示例注册的 `frames`。
+`--preview` 默认使用 `feedforward`，可用 `--mpc-backend` 切换到 `smooth`、`blocked`、`stopping`、
+`peak`、`native-peak`、`cem`、`mppi` 或本示例注册的 `frames`。
 预测步长与控制周期均为 20 ms，预测 15 段，通常每 100 ms 重规划一次。踏步在第 8 秒后保持结束姿态，
 浏览器开始下一轮时重置。若选 `hierarchical`，双脚任务同级优先，随后是双臂任务，最后是关节姿态。
 其余控制器保留各任务权重。
@@ -95,8 +96,11 @@ uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion pickup --previ
 | --- | ---: | ---: |
 | 即时目标，默认 Python MPC | 145.5 mm | 345 |
 | 已知未来轨迹，前馈 MPC | 12.4 mm | 80 |
+| 已知未来轨迹，峰值关节误差 MPC（`peak`、`native-peak`） | 29.9 mm | 80 |
 
-两组同时改变了可用的目标信息、预测网格和代价项。预览允许提前响应动作，不能代表未知目标的在线表现。
+第一组与后两组同时改变了可用的目标信息、预测网格和代价项。预览允许提前响应动作，不能代表未知目标的在线表现。
+峰值误差规划器优化逐关节误差并要求末速为零，示例中仅使用名义轨迹。脚位 RMS 为 9.72 mm，
+需要指定到位时刻和扰动反馈的场景见[双臂示例](timed_waypoints.md)。
 `--preview` 只适用于 `--mode mpc`。更多用法见[策略对照](control_strategies.md)。
 
 ### 跟踪手臂工具点和双脚相对位置

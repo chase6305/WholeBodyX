@@ -15,6 +15,7 @@ C++ 与 Python 均可实现控制器和规划器的机器人控制框架。
 - [功能、接口和算法设计](docs/design.md)
 - [关节和空间位置 MPC 与速度级 WBC 的选型、轨迹预览和对照实验](docs/control_strategies.md)
 - [采样 MPC、制动 WBC 与绕行轨迹回放](docs/sampled_navigation.md)
+- [双臂定时经过点、峰值误差 MPC 与 WBC 反馈](docs/timed_waypoints.md)
 - [开源仓库参考与取舍](docs/open_source_references.md)
 - [可视化工具与操作](docs/visualization.md)
 - [验证结果与界面截图](docs/validation.md)
@@ -71,6 +72,7 @@ uv run wholebodyx run disturbance_recovery --csv /tmp/recovery.csv
 uv run wholebodyx run tracking --backend hierarchical --mpc-backend blocked
 uv run python examples/python/control_strategies.py
 uv run python examples/python/sampled_navigation.py --html /tmp/navigation.html
+uv run python examples/python/timed_waypoints.py
 uv run wholebodyx doctor
 uv run --extra viz wholebodyx view tracking
 ```
@@ -86,6 +88,8 @@ uv run --extra viz wholebodyx view tracking
 [双轴滑台示例](examples/python/sampled_navigation.py) 用这两种 MPC 与 `barrier` WBC
 处理静态圆形障碍。用浏览器打开上面生成的 HTML，可离线查看每次预测、实际轨迹和制动终点。
 每步有已知范围的位置偏移时，可用 [`TubeJointMPC` 和配套反馈](examples/python/tube_tracking.py) 为扰动及 WBC 预留余量。
+要求在指定时刻到位时，[`peak` 和 `native-peak`](docs/timed_waypoints.md) 可以在满足经过点容差的前提下
+最小化全程峰值误差。`CorridorWBC` 根据实测状态分配当前仍然可用的速度，可同时处理双臂协调任务。
 提供机器人模型时可以直接用 `FrameTrackingMPC` 预览一个或多个末端的位置，详见[策略对照](docs/control_strategies.md)。
 
 原有 `native` 提供 C++ 后端。`sparse` 和 `native-sparse` 采用未消元稀疏问题，
@@ -167,6 +171,7 @@ CMake toolchain 或依赖查找配置。当前 wheel 为本机构建产物，尚
 | Python WBC / MPC | `python/wholebodyx/wbc.py`、`mpc.py` |
 | 任务优先级与误差处理 | `task_wbc.py`、`huber_wbc.py`、`task_scaling.py`、`constrained_wbc.py` |
 | 轨迹预览、可达停车与空间跟踪 | `preview_mpc.py`、`tube_mpc.py`、`prediction.py`、`reach_mpc.py`、`frame_mpc.py` |
+| 定时位置约束与峰值误差反馈 | `corridor.py`、`minimax_mpc.py`、`include/wholebodyx/minimax_mpc.hpp` |
 | 采样规划、静态球形禁区与制动约束 | `sampling_mpc.py`、`obstacles.py`、`barrier_wbc.py` |
 | 模型、任务、积分仿真 | `python/wholebodyx/model.py`、`tasks.py`、`simulation.py` |
 | 跨语言适配 | `python/wholebodyx/native.py`、`bindings/` |

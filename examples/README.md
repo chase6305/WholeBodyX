@@ -35,6 +35,7 @@ MPC + WBC 示例，支持原始网格浏览器显示、WBC 单独运行和 CSV �
 | 14 | [relative_velocity.py](python/relative_velocity.py) | 双手相对速度的硬约束 | 对比软任务、速度区间和等式对相对位置及中点跟踪的影响 |
 | 15 | [tube_tracking.py](python/tube_tracking.py) | 管束 MPC 与 WBC 协同 | 每步加入有界位置偏移，对照规划完成率、镜像误差与到达时间 |
 | 16 | [sampled_navigation.py](python/sampled_navigation.py) | 双轴滑台的静态障碍绕行 | 对照制动 WBC、CEM 和 MPPI，支持 `--scene center/slalom/offset` 和离线 HTML 回放 |
+| 17 | [timed_waypoints.py](python/timed_waypoints.py) | 指定双臂经过姿态和到达时刻 | 在相同的逐步扰动下对照[误差上界、镜像误差与末速](../docs/timed_waypoints.md)，支持 Python 和 C++ |
 
 第 4–6、9 个示例支持 `--viewer`、`--steps`、`--csv`、`--backend`、`--mpc-backend`。
 `--steps` 和 `--csv` 用于无界面运行。其他示例的参数以各自 `--help` 为准。
@@ -45,6 +46,7 @@ uv run python examples/python/task_weight_tradeoff.py
 uv run python examples/python/control_strategies.py
 uv run python examples/python/relative_velocity.py
 uv run python examples/python/tube_tracking.py
+uv run python examples/python/timed_waypoints.py
 uv run python examples/python/sampled_navigation.py --scene slalom --html /tmp/slalom.html
 uv run python examples/python/joint_limit_handling.py
 uv run python examples/python/cartesian_circle.py --csv /tmp/wholebodyx-circle.csv
