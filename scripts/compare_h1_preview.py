@@ -17,9 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/python"))
 from h1_mpc_wbc import DEFAULT_URDF, H1Session
 
 
-def trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std=0., seed=0):
+def trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std=0., seed=0, slew_weight=0.):
     session = H1Session(urdf, motion="march", backend=backend, amplitude=amplitude, preview=True)
-    planner = FeedforwardJointMPC(session.limits, dt=dt, horizon=horizon, feedforward_gain=gain)
+    planner = FeedforwardJointMPC(session.limits, dt=dt, horizon=horizon,
+                                  feedforward_gain=gain, slew_weight=slew_weight)
     session.manager = MPCReferenceManager(planner, session.limits)
 
     # Use one realization on the control clock, including the extra knots
@@ -71,18 +72,20 @@ def trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std=0., s
     }
 
 
-def compare(urdf, backend="python", amplitude=1.25, noise_std=0., seed=0):
+def compare(urdf, backend="python", amplitude=1.25, noise_std=0., seed=0, slew_weight=0.):
     rows = []
     digest = sha256(urdf.read_bytes()).hexdigest()
     for dt, horizon in ((.02, 15), (.1, 3)):
         for forecast in ("hold", "linear", "preview"):
             # A held forecast has zero feedforward on every interval.
             for gain in ((0.,) if forecast == "hold" else (0., .5, 1.)):
-                rows.append(trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std, seed))
+                rows.append(trial(urdf, backend, amplitude, dt, horizon, forecast, gain,
+                                  noise_std, seed, slew_weight))
     if digest != sha256(urdf.read_bytes()).hexdigest():
         raise RuntimeError("URDF changed during comparison")
     return {"urdf_sha256": digest, "wbc": backend, "amplitude": amplitude, "steps": 400,
-            "control_dt_s": H1Session.dt, "noise_std_rad": noise_std, "seed": seed, "results": rows}
+            "control_dt_s": H1Session.dt, "noise_std_rad": noise_std, "seed": seed,
+            "slew_weight": slew_weight, "results": rows}
 
 
 if __name__ == "__main__":
@@ -93,6 +96,7 @@ if __name__ == "__main__":
     parser.add_argument("--noise-std", type=float, default=0.,
                         help="Standard deviation of independent joint position reference noise, rad")
     parser.add_argument("--seed", type=int, default=0, help="Seed for paired reference noise")
+    parser.add_argument("--slew-weight", type=float, default=0., help="Penalty on velocity changes")
     args = parser.parse_args()
-    print(json.dumps(compare(args.urdf, args.backend, args.amplitude, args.noise_std, args.seed),
-                     indent=2, allow_nan=False))
+    print(json.dumps(compare(args.urdf, args.backend, args.amplitude, args.noise_std,
+                             args.seed, args.slew_weight), indent=2, allow_nan=False))

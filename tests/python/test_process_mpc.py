@@ -352,8 +352,13 @@ def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
         ProcessMPCWorker(limits(), backend=name)
 
 
-@pytest.mark.parametrize("backend", ["smooth", "blocked", "stopping", "feedforward"])
-def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(backend):
+@pytest.mark.parametrize("backend,options", [
+    ("smooth", {}), ("blocked", {}), ("stopping", {}), ("feedforward", {}),
+    ("smooth", {"slew_weight": .2}), ("blocked", {"block_lengths": (3, 2, 7)}),
+    ("feedforward", {"feedforward_gain": .5, "slew_weight": .4}),
+    ("feedforward", {"feedforward_gain": 0.}),
+])
+def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(backend, options):
     state = RobotState([.1, -.2, .3], [0.]*3, 4.)
     shared = np.zeros(3)
     visits = []
@@ -365,19 +370,29 @@ def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(bac
         return shared
 
     path = JointTrajectory(position)
-    with ProcessMPCWorker(limits(), backend=backend, horizon=12, dt=.05) as worker:
+    inputs = dict(options)
+    if "block_lengths" in options:
+        inputs["block_lengths"] = list(options["block_lengths"])
+    with ProcessMPCWorker(limits(), backend=backend, horizon=12, dt=.05, **inputs) as worker:
+        if "block_lengths" in inputs:
+            inputs["block_lengths"][:] = [12]
+        for key, value in options.items():
+            assert getattr(worker, key) == value
+            with pytest.raises(AttributeError):
+                setattr(worker, key, None)
         token = worker.submit(state, path)
         shared[:] = 1e6
         assert token is not None
         reply = receive(worker)
         assert reply.token == token
-        assert len(visits) == 12 + (backend == "feedforward")
+        current = backend == "feedforward" and options.get("feedforward_gain", 1.) != 0.
+        assert len(visits) == 12 + current
         np.testing.assert_allclose(
             reply.goal, state.q + (np.array(visits)[:, None] - 4.)**2 * [.2, -.3, .1]
         )
         with pytest.raises(ValueError):
             reply.goal.setflags(write=True)
-        direct = BackendRegistry().create_planner(backend, limits(), horizon=12, dt=.05)
+        direct = BackendRegistry().create_planner(backend, limits(), horizon=12, dt=.05, **options)
         reference = direct.solve_trajectory(state, path)
         np.testing.assert_allclose(reply.outcome.plan.velocities, reference.plan.velocities, atol=1e-7)
         assert worker.error is None
@@ -407,3 +422,19 @@ def test_fixed_goal_backend_rejects_path_without_sampling_or_replacing_request()
             with pytest.raises(ValueError, match="preview planner"):
                 worker.submit(state, unsupported)
         assert receive(worker).token == token
+
+
+@pytest.mark.parametrize("backend, options, error", [
+    ("blocked", {"block_lengths": (2, 1)}, ValueError),
+    ("smooth", {"slew_weight": 0.}, ValueError),
+    ("feedforward", {"feedforward_gain": np.nan}, ValueError),
+    ("feedforward", {"slew_weight": -1.}, ValueError),
+    ("reach", {"block_lengths": (30,)}, TypeError),
+    ("stopping", {"feedforward_gain": 1.}, TypeError),
+    ("smooth", {"block_lengths": (30,)}, TypeError),
+    ("python", {"slew_weight": .1}, TypeError),
+])
+def test_invalid_strategy_options_are_rejected_before_spawning(monkeypatch, backend, options, error):
+    monkeypatch.setattr(mp, "get_context", lambda *_: pytest.fail("unexpected process creation"))
+    with pytest.raises(error):
+        ProcessMPCWorker(limits(), backend=backend, **options)

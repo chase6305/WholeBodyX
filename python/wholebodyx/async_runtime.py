@@ -224,15 +224,13 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
                 raise ValueError("plan does not cover the complete control interval")
         else:
             solution = _real_qp_array(outcome.solver.x, 1, "worker solution")
-            expected_solution_size = _decision_size(
-                self.planner.backend, self.planner.horizon, pending.state.q.size
-            )
+            expected_solution_size = _decision_size(self.planner, pending.state.q.size)
             if solution.shape != (expected_solution_size,):
                 raise ValueError("worker solution dimensions differ")
             plan = _validated_joint_plan(outcome.plan, pending.state, self.limits, control_dt)
             if plan.dt != self.planner.dt or len(plan.velocities) != self.planner.horizon:
                 raise ValueError("worker returned a different planning model")
-            _check_planner_decision(self.planner.backend, plan, solution)
+            _check_planner_decision(self.planner, plan, solution)
         self._future = _CompletedPlan(plan, reply, pending.reason, pending.nominal_start)
         self._pending = None
 

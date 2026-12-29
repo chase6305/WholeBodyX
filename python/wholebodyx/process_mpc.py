@@ -116,27 +116,32 @@ def _snapshot_solution(value):
 def _worker_preview(worker, state, goal):
     if worker.backend not in _PREVIEW_PLANNERS:
         raise ValueError("JointTrajectory requires a preview planner")
+    current = worker.backend == "feedforward" and getattr(worker, "feedforward_gain", 1.) != 0.
     return _immutable(_preview_positions(
-        state, goal, worker.dt, worker.horizon, include_current=worker.backend == "feedforward"
+        state, goal, worker.dt, worker.horizon, include_current=current
     ))
 
 
-def _decision_size(backend, horizon, joints):
-    if backend == "blocked":
-        from .preview_mpc import _default_blocks
-        return len(_default_blocks(horizon)) * joints
-    return horizon * joints * (2 if "sparse" in backend else 1)
+def _worker_blocks(worker):
+    from .preview_mpc import _block_lengths
+    return _block_lengths(worker.horizon, getattr(worker, "block_lengths", None))
 
 
-def _check_planner_decision(backend, plan, decision):
+def _decision_size(worker, joints):
+    if worker.backend == "blocked":
+        return len(_worker_blocks(worker)) * joints
+    return worker.horizon * joints * (2 if "sparse" in worker.backend else 1)
+
+
+def _check_planner_decision(worker, plan, decision):
     """Check model-specific invariants even on a custom relay path."""
+    backend = worker.backend
     if backend not in _PREVIEW_PLANNERS and backend != "reach":
         return
     velocities = plan.velocities
     blocks = decision.reshape(-1, velocities.shape[1])
     if backend == "blocked":
-        from .preview_mpc import _default_blocks
-        blocks = np.repeat(blocks, _default_blocks(len(velocities)), axis=0)
+        blocks = np.repeat(blocks, _worker_blocks(worker), axis=0)
     if not np.array_equal(velocities, blocks):
         raise ValueError("worker returned inconsistent block velocities")
     if backend in ("stopping", "reach") and np.any(velocities[-1] != 0.):
@@ -214,6 +219,10 @@ class ProcessMPCWorker:
     Storage is limited to one in-flight request, one replaceable pending request
     and one completed reply. A new submission supersedes older replies. cancel
     immediately fences all older generations without waiting for child work.
+
+    As in the in-process planners, smooth takes slew_weight,
+    blocked takes block_lengths, feedforward takes feedforward_gain and
+    slew_weight. Options are validated and copied before the process starts.
     """
 
     def __init__(
@@ -226,15 +235,21 @@ class ProcessMPCWorker:
         tracking_weight=10.0,
         control_weight=0.1,
         terminal_weight=30.0,
+        **strategy,
     ):
         _builtin_planner(backend)
         if backend == "reach":
             if (tracking_weight, control_weight, terminal_weight) != (10., .1, 30.):
                 raise ValueError("reach does not use cost weights")
-            self._settings = _JointGrid(limits, horizon, dt)
+            self._settings = _JointGrid(limits, horizon, dt, **strategy)
         else:
-            self._settings = _MPCSettings(
-                limits, horizon, dt, tracking_weight, control_weight, terminal_weight
+            settings = _MPCSettings
+            if backend in _PREVIEW_PLANNERS:
+                from .preview_mpc import _BlockedSettings, _FeedforwardSettings, _SmoothSettings
+                settings = {"blocked": _BlockedSettings, "feedforward": _FeedforwardSettings,
+                            "smooth": _SmoothSettings, "stopping": _MPCSettings}[backend]
+            self._settings = settings(
+                limits, horizon, dt, tracking_weight, control_weight, terminal_weight, **strategy
             )
         self._backend = backend
         self._generation = self._sequence = 0
@@ -298,6 +313,9 @@ class ProcessMPCWorker:
                 return False
         return True
 
+    block_lengths = property(lambda self: getattr(self._settings, "block_lengths", None))
+    feedforward_gain = property(lambda self: getattr(self._settings, "feedforward_gain", None))
+    slew_weight = property(lambda self: getattr(self._settings, "slew_weight", None))
     horizon = property(lambda self: self._settings.horizon)
     backend = property(lambda self: self._backend)
     dt = property(lambda self: self._settings.dt)
@@ -419,7 +437,7 @@ class ProcessMPCWorker:
             )
         shape = (self.horizon, state.q.size)
         velocity_count = shape[0] * shape[1]
-        size = _decision_size(self.backend, self.horizon, state.q.size)
+        size = _decision_size(self, state.q.size)
         x = _snapshot_solution(result.x)
         if x.shape != (size,):
             raise ValueError("worker returned an invalid solution shape or missing plan")
@@ -435,7 +453,7 @@ class ProcessMPCWorker:
             plan = _validated_joint_plan(outcome.plan, state, self._settings.limits, self.dt)
         if plan.velocities.shape != shape or plan.dt != self.dt:
             raise ValueError("worker returned a different planning model")
-        _check_planner_decision(self.backend, plan, x)
+        _check_planner_decision(self, plan, x)
         return PlanResult(
             QPResult("solved", x, result.iterations, result.violation, result.detail), plan
         )

@@ -504,10 +504,10 @@ def test_session_rejects_ambiguous_or_mismatched_reference_manager():
         VelocitySession(*args, reference_manager=manager)
 
 
-def finish_preview(worker):
+def finish_preview(worker, **options):
     token, start, targets = worker.request
     planner = BackendRegistry().create_planner(
-        worker.backend, worker.limits, horizon=worker.horizon, dt=worker.dt
+        worker.backend, worker.limits, horizon=worker.horizon, dt=worker.dt, **options
     )
     outcome = planner.solve_trajectory(start, targets)
     assert outcome.plan is not None
@@ -598,3 +598,21 @@ def test_bad_sampler_invalidates_approved_seed_before_worker_submission():
     result = manager.update(state(), path, .02)
     assert not result.success and result.reason == "trajectory"
     assert manager.plan is None and worker.request is None
+
+
+@pytest.mark.parametrize("backend,options", [
+    ("blocked", {"block_lengths": (2, 5, 3, 10)}),
+    ("feedforward", {"feedforward_gain": 0., "slew_weight": .4}),
+])
+def test_custom_worker_strategy_is_used_for_preview_and_reply_validation(backend, options):
+    manager, worker = runtime()
+    worker.backend = backend
+    for key, value in options.items():
+        setattr(worker, key, value)
+    path = JointTrajectory(lambda t: [.02*t*t])
+    assert manager.update(state(), path, .02).success
+    assert worker.request[2].shape == (worker.horizon, 1)
+    reply = finish_preview(worker, **options)
+    adopted = manager.update(state(.2), path, .02)
+    assert adopted.replanned and adopted.success
+    np.testing.assert_allclose(adopted.velocity, reply.outcome.plan.velocities[0], atol=1e-7)

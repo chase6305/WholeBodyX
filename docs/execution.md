@@ -103,6 +103,10 @@ PYTHONPATH=build/native uv run --extra urdf python examples/python/urdf_tracking
 `ProcessMPCWorker` 在 `spawn` 子进程中运行内置 `python`、`native`、`sparse`、
 `native-sparse`、`reach` 关节规划器或[轨迹预览规划器](control_strategies.md)。
 `reach` 只接受固定目标，采用默认或指定的预测步数和步长，不使用代价权重。
+预览规划器与进程内调用接受相同的策略参数。`smooth` 可设 `slew_weight`，
+`blocked` 可设 `block_lengths`，`feedforward` 可设 `feedforward_gain` 和 `slew_weight`。
+创建进程前会校验并复制这些参数。自定义 worker 使用非默认分块时，应暴露不可变的
+`block_lengths`，以便调度器核对分块决策与展开后的逐步速度。
 父进程的 relay 线程负责全部管道收发、结果快照和物理校验。
 控制线程的 `submit/poll/cancel` 不等待管道、求解器或被占用的 relay 锁。
 速度轨迹和求解器决策中的速度分量逐位一致时，子进程只发送一份速度数据。
@@ -121,7 +125,7 @@ relay 重建速度轨迹并验收其维度、积分、边界和速度变化率�
 
 使用 `smooth`、`blocked`、`stopping` 或 `feedforward` 时，可在 `seed` 与后续的
 `session.step` 中传入同一个 `JointTrajectory` 实例。新实例会隔离旧请求。申请重规划时，
-调用方按预测状态的时间采样，未来 N 个位置构成一份数值快照。前馈规划器还采样该预测起点。
+调用方按预测状态的时间采样，未来 N 个位置构成一份数值快照。前馈系数大于零时还会采样该预测起点。
 `PlanningReply.goal` 保留本次请求的数值快照，`references.active_goal` 返回已接续的轨迹实例
 或固定目标副本。直接调用 `worker.submit` 时也可传入形状为 `(N, joints)` 或
 `(N+1, joints)` 的数组，后者第 1 行是当前目标。采样函数本身不会发送到子进程。

@@ -1,6 +1,6 @@
 """Joint-space preview objectives and velocity parameterizations."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from numbers import Real
 
 import numpy as np
@@ -20,10 +20,56 @@ def _default_blocks(horizon):
     return (1,) * head + (3,) * count + ((tail,) if tail else ())
 
 
-def _feedforward_gain(value):
-    if isinstance(value, bool) or not isinstance(value, Real) or not 0. <= value <= 1.:
-        raise ValueError("feedforward_gain must be a real scalar in [0, 1]")
-    return float(value)
+def _block_lengths(horizon, values):
+    if values is None:
+        return _default_blocks(horizon)
+    try:
+        blocks = tuple(values)
+    except TypeError as exc:
+        raise ValueError("block lengths must be a sequence") from exc
+    if (not blocks or any(isinstance(b, bool) or not isinstance(b, (int, np.integer))
+                          or b <= 0 for b in blocks)
+            or sum(map(int, blocks)) != horizon):
+        raise ValueError("block lengths must be positive integers summing to the horizon")
+    return tuple(map(int, blocks))
+
+
+# Validate and freeze strategy options before allocating QP matrices or
+# spawning a worker. Only immutable numeric settings cross the process boundary.
+@dataclass(frozen=True)
+class _SmoothSettings(_MPCSettings):
+    slew_weight: float = 1.
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(self, "slew_weight", positive(self.slew_weight, "slew weight"))
+
+
+@dataclass(frozen=True)
+class _BlockedSettings(_MPCSettings):
+    block_lengths: tuple[int, ...] | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(self, "block_lengths", _block_lengths(self.horizon, self.block_lengths))
+
+
+@dataclass(frozen=True)
+class _FeedforwardSettings(_MPCSettings):
+    feedforward_gain: float = 1.
+    slew_weight: float = 0.
+
+    def __post_init__(self):
+        super().__post_init__()
+        gain = self.feedforward_gain
+        if isinstance(gain, bool) or not isinstance(gain, Real) or not 0. <= gain <= 1.:
+            raise ValueError("feedforward_gain must be a real scalar in [0, 1]")
+        slew = self.slew_weight
+        if (isinstance(slew, bool) or not isinstance(slew, Real)
+                or not 0. <= slew < float("inf")):
+            raise ValueError("slew weight must be finite and nonnegative")
+        object.__setattr__(self, "feedforward_gain", float(gain))
+        object.__setattr__(self, "slew_weight", float(slew))
 
 
 class _PreviewJointMPC(_JointMPC):
@@ -33,8 +79,7 @@ class _PreviewJointMPC(_JointMPC):
     JointPlan always contains every original interval, including held ones.
     """
 
-    def __init__(self, settings, solver, *, blocks=None, slew_weight=0., stop=False,
-                 feedforward_gain=0.):
+    def __init__(self, settings, solver, *, stop=False):
         self._settings = settings
         # Long holds can amplify a relative stationarity error into
         # substantial velocity error even in a small condensed problem.
@@ -47,18 +92,11 @@ class _PreviewJointMPC(_JointMPC):
             self._default_solver_token = object()
             self.solver._preview_owner = self._default_solver_token
         self._last_plan = None
-        self._slew_weight = slew_weight
         self._stop = stop
-        self._feedforward_gain = feedforward_gain
-        try:
-            blocks = (1,) * self.horizon if blocks is None else tuple(blocks)
-        except TypeError as exc:
-            raise ValueError("block lengths must be a sequence") from exc
-        if (not blocks or any(isinstance(b, bool) or not isinstance(b, (int, np.integer))
-                              or b <= 0 for b in blocks)
-                or sum(map(int, blocks)) != self.horizon):
-            raise ValueError("block lengths must be positive integers summing to the horizon")
-        self._blocks = tuple(map(int, blocks))
+        self._slew_weight = getattr(settings, "slew_weight", 0.)
+        self._feedforward_gain = getattr(settings, "feedforward_gain", 0.)
+        self._blocks = (settings.block_lengths if isinstance(settings, _BlockedSettings)
+                        else (1,) * self.horizon)
         self._starts = np.cumsum(self._blocks) - self._blocks
         self._prepare()
 
@@ -271,8 +309,9 @@ class SmoothJointMPC(_PreviewJointMPC):
 
     def __init__(self, limits, horizon=15, dt=.1, tracking_weight=10., control_weight=.1,
                  terminal_weight=30., solver=None, *, slew_weight=1.):
-        settings = _MPCSettings(limits, horizon, dt, tracking_weight, control_weight, terminal_weight)
-        super().__init__(settings, solver, slew_weight=positive(slew_weight, "slew weight"))
+        settings = _SmoothSettings(limits, horizon, dt, tracking_weight, control_weight,
+                                  terminal_weight, slew_weight)
+        super().__init__(settings, solver)
 
     @property
     def slew_weight(self):
@@ -284,9 +323,9 @@ class MoveBlockingMPC(_PreviewJointMPC):
 
     def __init__(self, limits, horizon=15, dt=.1, tracking_weight=10., control_weight=.1,
                  terminal_weight=30., solver=None, *, block_lengths=None):
-        settings = _MPCSettings(limits, horizon, dt, tracking_weight, control_weight, terminal_weight)
-        blocks = _default_blocks(settings.horizon) if block_lengths is None else block_lengths
-        super().__init__(settings, solver, blocks=blocks)
+        settings = _BlockedSettings(limits, horizon, dt, tracking_weight, control_weight,
+                                    terminal_weight, block_lengths)
+        super().__init__(settings, solver)
 
 
 class StoppingJointMPC(_PreviewJointMPC):
@@ -305,13 +344,20 @@ class FeedforwardJointMPC(_PreviewJointMPC):
     For a future-only array, use the first available secant for interval 0,
     or zero if there is only one knot. Constant goals have zero feedforward.
     The gain in [0, 1] blends the velocity tracking cost with the original
-    speed penalty. At zero the current target need not be sampled.
+    speed penalty. At zero the current target need not be sampled. A
+    positive slew_weight also penalizes changes from the measured velocity
+    and between commands, useful with noisy position differences.
     """
 
     def __init__(self, limits, horizon=15, dt=.1, tracking_weight=10., control_weight=.1,
-                 terminal_weight=30., solver=None, *, feedforward_gain=1.):
-        settings = _MPCSettings(limits, horizon, dt, tracking_weight, control_weight, terminal_weight)
-        super().__init__(settings, solver, feedforward_gain=_feedforward_gain(feedforward_gain))
+                 terminal_weight=30., solver=None, *, feedforward_gain=1., slew_weight=0.):
+        settings = _FeedforwardSettings(limits, horizon, dt, tracking_weight, control_weight,
+                                        terminal_weight, feedforward_gain, slew_weight)
+        super().__init__(settings, solver)
+
+    @property
+    def slew_weight(self):
+        return self._slew_weight
 
     @property
     def feedforward_gain(self):

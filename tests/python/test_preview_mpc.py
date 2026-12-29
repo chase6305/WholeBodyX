@@ -28,7 +28,7 @@ def reference_qp(planner, state, targets):
     w = np.repeat([planner.tracking_weight]*(n-1) + [planner.terminal_weight], dof)
     h = dynamics.T @ np.diag(w) @ dynamics + planner.control_weight * eye
     g = dynamics.T @ (w * (q0 - targets.ravel()))
-    if isinstance(planner, SmoothJointMPC):
+    if getattr(planner, "slew_weight", 0.):
         h += planner.slew_weight * (changes.T @ changes)
         g -= planner.slew_weight * changes.T @ prior
     if isinstance(planner, FeedforwardJointMPC):
@@ -501,3 +501,26 @@ def test_zero_feedforward_gain_skips_sampling_the_current_target():
 def test_feedforward_gain_rejects_invalid_values(gain):
     with pytest.raises(ValueError, match="feedforward_gain"):
         FeedforwardJointMPC(LIMITS, feedforward_gain=gain)
+
+
+@pytest.mark.parametrize("gain", [0., .35, 1.])
+@pytest.mark.parametrize("banded", [False, True])
+def test_feedforward_and_slew_cost_match_lifted_velocity_qp(gain, banded, monkeypatch):
+    planner = FeedforwardJointMPC(LIMITS, horizon=10, dt=.05, feedforward_gain=gain, slew_weight=.4)
+    assert planner.slew_weight == .4
+    monkeypatch.setattr(planner, "_prefer_banded", lambda: banded)
+    targets = np.linspace([.91, -.4], [.55, -.18], planner.horizon)
+    targets[::2] += [.005, -.005]
+    result = planner.solve_trajectory(STATE, targets)
+    expected = reference_qp(planner, STATE, targets)
+    np.testing.assert_allclose(result.plan.velocities, expected, atol=2e-6)
+    if gain == 0.:
+        smooth = SmoothJointMPC(LIMITS, horizon=10, dt=.05, slew_weight=.4)
+        np.testing.assert_allclose(smooth.solve_trajectory(STATE, targets).plan.velocities,
+                                   result.plan.velocities, atol=2e-6)
+
+
+@pytest.mark.parametrize("slew", [-.01, np.inf, np.nan, True, None, 1j])
+def test_invalid_optional_feedforward_slew_weight(slew):
+    with pytest.raises(ValueError, match="slew weight"):
+        FeedforwardJointMPC(LIMITS, slew_weight=slew)
