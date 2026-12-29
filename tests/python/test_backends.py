@@ -222,8 +222,20 @@ def test_scenario_switch_rolls_back_when_new_component_reset_fails(component, ex
     session.step()
     assert session.steps == 1
 
+
+def test_older_native_api_leaves_python_peak_available(monkeypatch):
+    fields = ("JointLimits", "RobotState", "LinearTask", "JointPlan", "KinematicWBC", "JointMPC")
+    monkeypatch.setitem(sys.modules, "wholebodyx_native", SimpleNamespace(**dict.fromkeys(fields)))
+    registry = BackendRegistry()
+    statuses = {s.name: s for s in registry.status()}
+    assert statuses["peak"].available and statuses["native"].available
+    assert "missing minimax support" in statuses["native-peak"].detail
+    with pytest.raises(ImportError, match="minimax support"):
+        registry.create_planner("native-peak", TrackingSession(mode="WBC").model.limits)
+
+
 @pytest.mark.parametrize("controller", ["hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier"])
-@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward", "cem", "mppi", "reach"])
+@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward", "cem", "mppi", "reach", "peak"])
 def test_task_and_preview_backends_compose_without_changing_defaults(controller, planner):
     registry = BackendRegistry()
     assert controller not in registry.names("planner")

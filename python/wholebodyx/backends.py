@@ -33,6 +33,16 @@ def _reach_planner(limits, **settings):
     return ReachabilityJointMPC(limits, **settings)
 
 
+def _peak_planner(limits, **settings):
+    from .minimax_mpc import MinimaxJointMPC
+    return MinimaxJointMPC(limits, **settings)
+
+
+def _native_peak_planner(limits, **settings):
+    from .native import NativeMinimaxJointMPC
+    return NativeMinimaxJointMPC(limits, **settings)
+
+
 def _smooth_planner(limits, **settings):
     from .preview_mpc import SmoothJointMPC
     return SmoothJointMPC(limits, **settings)
@@ -103,6 +113,11 @@ def _check_native_sparse():
     _sparse_extension()
 
 
+def _check_native_peak():
+    from .native import _minimax_extension
+    _minimax_extension()
+
+
 @dataclass(frozen=True)
 class BackendStatus:
     name: str
@@ -122,12 +137,14 @@ class _Backend:
 # Only built-in factories can be reconstructed in a spawned MPC process.
 # Each application receives a private copy and may register more factories.
 _PREVIEW_PLANNERS = {
-    "smooth": _smooth_planner,
-    "blocked": _blocked_planner,
-    "stopping": _stopping_planner,
-    "feedforward": _feedforward_planner,
-    "cem": _cem_planner,
-    "mppi": _mppi_planner,
+    "smooth": _Backend(None, _smooth_planner, None),
+    "blocked": _Backend(None, _blocked_planner, None),
+    "stopping": _Backend(None, _stopping_planner, None),
+    "feedforward": _Backend(None, _feedforward_planner, None),
+    "cem": _Backend(None, _cem_planner, None),
+    "mppi": _Backend(None, _mppi_planner, None),
+    "peak": _Backend(None, _peak_planner, None),
+    "native-peak": _Backend(None, _native_peak_planner, _check_native_peak),
 }
 
 _BUILTINS = {
@@ -135,7 +152,7 @@ _BUILTINS = {
     "native": _Backend(_native_controller, _native_planner, _check_native),
     "sparse": _Backend(None, _sparse_planner, None),
     "native-sparse": _Backend(None, _native_sparse_planner, _check_native_sparse),
-    **{name: _Backend(None, factory, None) for name, factory in _PREVIEW_PLANNERS.items()},
+    **_PREVIEW_PLANNERS,
     "reach": _Backend(None, _reach_planner, None),
     "hierarchical": _Backend(_hierarchical_controller, None, None),
     "minimax": _Backend(_minimax_controller, None, None),

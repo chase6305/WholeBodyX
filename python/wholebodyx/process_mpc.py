@@ -13,7 +13,7 @@ import pickle
 import sys
 from threading import Condition, Event, Lock, Thread
 from time import perf_counter
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
 
 import numpy as np
 
@@ -33,6 +33,28 @@ from .mpc import (
 from .qp import QPResult, _immutable, _immutable_array_key
 from .types import JointLimits, RobotState, _snapshot, positive
 
+if TYPE_CHECKING:
+    from .corridor import JointCorridor
+
+
+_PEAK_BACKENDS = ("peak", "native-peak")
+
+
+@dataclass(frozen=True)
+class _PeakSettings(_JointGrid):
+    disturbance: np.ndarray | float = 0.
+    error_profile: np.ndarray | None = None
+
+    def __post_init__(self):
+        from .corridor import _Viability
+        from .minimax_mpc import _profile
+
+        super().__post_init__()
+        grid = _Viability(self, self.disturbance)
+        shape = (self.horizon, self.limits.lower.size)
+        object.__setattr__(self, "disturbance", grid.disturbance)
+        object.__setattr__(self, "error_profile", _profile(self.error_profile, shape))
+
 
 @dataclass(frozen=True)
 class PlanningToken:
@@ -42,13 +64,19 @@ class PlanningToken:
 
 @dataclass(frozen=True)
 class PlanningReply:
-    """Owner-side snapshots. A path goal contains sampled numeric positions."""
+    """Owner-side snapshots. Peak planners also return feedback windows.
+
+    The reference managers sample only the nominal plan. Apply CorridorWBC
+    at the actual measurement times to use a solved peak planner's bounds.
+    """
 
     token: PlanningToken
     state: RobotState
     goal: np.ndarray
     outcome: PlanResult
     solve_ms: float
+    error_bounds: np.ndarray | None = None
+    corridor: "JointCorridor | None" = None
 
 
 class _CompactPlan(NamedTuple):
@@ -57,6 +85,11 @@ class _CompactPlan(NamedTuple):
     stamp: float
     dt: float
     velocity_shape: tuple[int, int]
+
+
+class _PeakOutcome(NamedTuple):
+    outcome: PlanResult | _CompactPlan
+    error_bounds: np.ndarray
 
 
 _LARGE_DECISION_BYTES = 256 * 1024
@@ -145,7 +178,7 @@ def _check_planner_decision(worker, plan, decision):
         blocks = np.repeat(blocks, _worker_blocks(worker), axis=0)
     if not np.array_equal(velocities, blocks):
         raise ValueError("worker returned inconsistent block velocities")
-    if backend in ("stopping", "reach", "cem", "mppi") and np.any(velocities[-1] != 0.):
+    if backend in ("stopping", "reach", "cem", "mppi", *_PEAK_BACKENDS) and np.any(velocities[-1] != 0.):
         raise ValueError("worker returned a nonzero terminal velocity")
     if backend in ("cem", "mppi") and getattr(worker, "rollout_cost", None) is not None:
         from .obstacles import ClearanceCost
@@ -205,7 +238,12 @@ def _child_main(connection, backend, settings):
             except (ValueError, RuntimeError) as exc:
                 outcome = PlanResult(QPResult("error", detail=str(exc)[:1000]))
             solve_ms = (perf_counter() - started) * 1000
-            message = ("result", token, _pack_outcome(outcome), solve_ms)
+            packet = _pack_outcome(outcome)
+            if backend in _PEAK_BACKENDS and outcome.plan is not None:
+                # Only the per-joint radii need to cross the pipe. The
+                # owner already knows the targets and disturbance bounds.
+                packet = _PeakOutcome(packet, planner.error_bounds)
+            message = ("result", token, packet, solve_ms)
             # Protocol 5 can serialize contiguous NumPy buffers with fewer
             # copies while keeping the reply in a single pipe message.
             connection.send_bytes(pickle.dumps(message, protocol=5))
@@ -229,7 +267,8 @@ class ProcessMPCWorker:
 
     As in the in-process planners, smooth takes slew_weight,
     blocked takes block_lengths, feedforward takes feedforward_gain and
-    slew_weight. Sampling planners support ClearanceCost with built-in
+    slew_weight. Peak planners take disturbance and error_profile.
+    Sampling planners support ClearanceCost with built-in
     BallObstacle geometry. Arbitrary callbacks stay in-process.
     Options are validated and copied before the process starts.
     """
@@ -247,10 +286,11 @@ class ProcessMPCWorker:
         **strategy,
     ):
         _builtin_planner(backend)
-        if backend == "reach":
+        if backend == "reach" or backend in _PEAK_BACKENDS:
             if (tracking_weight, control_weight, terminal_weight) != (10., .1, 30.):
-                raise ValueError("reach does not use cost weights")
-            self._settings = _JointGrid(limits, horizon, dt, **strategy)
+                raise ValueError(f"{backend} does not use cost weights")
+            settings = _JointGrid if backend == "reach" else _PeakSettings
+            self._settings = settings(limits, horizon, dt, **strategy)
         else:
             settings = _MPCSettings
             if backend in ("cem", "mppi"):
@@ -343,6 +383,8 @@ class ProcessMPCWorker:
     elite_fraction = property(lambda self: getattr(self._settings, "elite_fraction", None))
     temperature = property(lambda self: getattr(self._settings, "temperature", None))
     rollout_cost = property(lambda self: getattr(self._settings, "rollout_cost", None))
+    disturbance = property(lambda self: getattr(self._settings, "disturbance", None))
+    error_profile = property(lambda self: getattr(self._settings, "error_profile", None))
     horizon = property(lambda self: self._settings.horizon)
     backend = property(lambda self: self._backend)
     dt = property(lambda self: self._settings.dt)
@@ -487,6 +529,38 @@ class ProcessMPCWorker:
             QPResult("solved", x, result.iterations, result.violation, result.detail), plan
         )
 
+    def _reply_snapshot(self, token, state, goal, packet, solve_ms):
+        has_bounds = isinstance(packet, _PeakOutcome)
+        result = self._snapshot(packet.outcome if has_bounds else packet, state)
+        expects_bounds = self.backend in _PEAK_BACKENDS and result.plan is not None
+        if has_bounds != expects_bounds:
+            raise ValueError("worker returned an unexpected feedback model")
+        if not has_bounds:
+            return PlanningReply(token, state, goal, result, solve_ms)
+
+        if self.backend == "native-peak":
+            from .native import NativeJointCorridor as corridor_type
+        else:
+            from .corridor import JointCorridor as corridor_type
+
+        if np.iscomplexobj(packet.error_bounds):
+            raise ValueError("invalid worker error bounds")
+        bounds = _snapshot(packet.error_bounds, 1, "worker error bounds")
+        if bounds.shape != state.q.shape or (bounds < 0.).any():
+            raise ValueError("invalid worker error bounds")
+        target = goal[-self.horizon:] if goal.ndim == 2 else goal
+        with np.errstate(over="raise", invalid="raise"):
+            width = bounds*self.error_profile
+            if (abs(result.plan.positions[1:]-target) > width+1e-7).any():
+                raise ValueError("worker plan exceeds error bounds")
+            corridor = corridor_type(self.limits, target-width, target+width, self.dt,
+                                     stamp=state.stamp, disturbance=self.disturbance)
+        lo, hi = corridor.velocity_bounds(state)
+        velocity = result.plan.velocities[0]
+        if ((velocity < lo-1e-7) | (velocity > hi+1e-7)).any():
+            raise ValueError("worker plan starts outside feedback corridor")
+        return PlanningReply(token, state, goal, result, solve_ms, bounds, corridor)
+
     def _relay_main(self):
         sent = None
         try:
@@ -509,9 +583,7 @@ class ProcessMPCWorker:
                         solve_ms = float(solve_ms)
                         if not np.isfinite(solve_ms) or solve_ms < 0:
                             raise ValueError("invalid planner worker duration")
-                        reply = PlanningReply(
-                            token, state, goal, self._snapshot(outcome, state), solve_ms
-                        )
+                        reply = self._reply_snapshot(token, state, goal, outcome, solve_ms)
                         with self._lock:
                             self._counts["completed"] += 1
                             self._counts["max_solve_ms"] = max(

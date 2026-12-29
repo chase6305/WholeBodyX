@@ -34,7 +34,8 @@ def receive(worker, timeout=10.):
 
 
 @pytest.mark.parametrize("backend", [
-    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping", "feedforward", "cem", "mppi", "reach",
+    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping", "feedforward",
+    "cem", "mppi", "reach", "peak", "native-peak",
 ])
 def test_spawned_backend_returns_validated_current_request_and_closes(backend):
     if backend.startswith("native"):
@@ -65,8 +66,14 @@ def test_spawned_backend_returns_validated_current_request_and_closes(backend):
                 worker._snapshot(bad, reply.state)
         else:
             expected = decision[-velocities.size:].reshape(velocities.shape)
-        if backend in ("stopping", "reach", "cem", "mppi"):
+        if backend in ("stopping", "reach", "cem", "mppi", "peak", "native-peak"):
             np.testing.assert_array_equal(velocities[-1], np.zeros(3))
+        if backend in ("peak", "native-peak"):
+            assert reply.corridor.stamp == reply.state.stamp
+            np.testing.assert_allclose(reply.corridor.lower, reply.goal[None, :] -
+                                       worker.error_profile*reply.error_bounds)
+        else:
+            assert reply.corridor is reply.error_bounds is None
         np.testing.assert_array_equal(velocities.view(np.uint64), expected.view(np.uint64))
         for value in (reply.state.q, reply.state.v, reply.goal, reply.outcome.solver.x):
             with pytest.raises(ValueError):
@@ -355,6 +362,7 @@ def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
 
 @pytest.mark.parametrize("backend,options", [
     ("smooth", {}), ("blocked", {}), ("stopping", {}), ("feedforward", {}),
+    ("peak", {}), ("native-peak", {}),
     ("smooth", {"slew_weight": .2}), ("blocked", {"block_lengths": (3, 2, 7)}),
     ("feedforward", {"feedforward_gain": .5, "slew_weight": .4}),
     ("feedforward", {"feedforward_gain": 0.}),
@@ -362,6 +370,8 @@ def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
     ("mppi", {"seed": 731, "batch_size": 9, "temperature": .7}),
 ])
 def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(backend, options):
+    if backend.startswith("native"):
+        pytest.importorskip("wholebodyx_native")
     state = RobotState([.1, -.2, .3], [0.]*3, 4.)
     shared = np.zeros(3)
     visits = []
@@ -420,6 +430,55 @@ def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(bac
     assert not worker._relay.is_alive() and not Path(f"/proc/{worker.pid}").exists()
 
 
+@pytest.mark.parametrize("backend", ["peak", "native-peak"])
+def test_spawned_minimax_reply_carries_independent_feedback_and_rejects_corruption(backend):
+    if backend.startswith("native"):
+        pytest.importorskip("wholebodyx_native")
+    from wholebodyx import CorridorWBC, LinearTask
+    from wholebodyx.process_mpc import _PeakOutcome
+
+    profile = np.ones((10, 3))
+    profile[[3, 8], :] = .25
+    offset = np.array([.001, .002, .003])
+    state = RobotState([0.]*3, [0.]*3, 1.)
+    targets = np.linspace(state.q, [.12, -.1, .03], 11)
+    with ProcessMPCWorker(limits(), backend=backend, dt=.05, horizon=10,
+                          disturbance=offset, error_profile=profile) as worker:
+        offset[:] = profile[:] = 99.
+        assert worker.submit(state, targets) is not None
+        reply = receive(worker)
+        np.testing.assert_array_equal(worker.disturbance, [.001, .002, .003])
+        assert worker.error_profile[3, 0] == .25
+        width = worker.error_profile*reply.error_bounds
+        np.testing.assert_allclose(reply.corridor.upper, targets[1:]+width)
+        for array in (worker.error_profile, worker.disturbance, reply.error_bounds,
+                      reply.corridor.lower, reply.corridor.upper):
+            with pytest.raises(ValueError):
+                array.setflags(write=True)
+        for bad in (np.ones(2), -np.ones(3), np.ones(3)*1j, np.zeros(3)):
+            packet = _PeakOutcome(reply.outcome, bad)
+            with pytest.raises(ValueError, match="error bounds"):
+                worker._reply_snapshot(reply.token, state, reply.goal, packet, 0.)
+        with pytest.raises(ValueError, match="feedback model"):
+            worker._reply_snapshot(reply.token, state, reply.goal, reply.outcome, 0.)
+        # The last action must be zero, but not even maximum braking
+        # can stop this measured state before passing the physical limit.
+        impossible = RobotState([.999]*3, [.5]*3)
+        assert worker.submit(impossible, [0.]*3) is not None
+        failure = receive(worker)
+        assert failure.outcome.solver.status == "infeasible"
+        assert failure.corridor is failure.error_bounds is None
+
+    wbc = CorridorWBC(reply.corridor)
+    for i, target in enumerate(targets[1:]):
+        task = LinearTask(np.eye(3), np.full(3, -1. if i%2 else 1.))
+        v = wbc.step(state, [task], .05).command.velocity
+        q = state.q + .05*v + (-1)**i*reply.corridor.disturbance
+        assert (abs(q-target) <= width[i]+1e-9).all()
+        state = RobotState(q, v, state.stamp+.05)
+    np.testing.assert_array_equal(v, np.zeros(3))
+
+
 @pytest.mark.parametrize("backend", ["cem", "mppi"])
 def test_spawned_sampling_copies_builtin_cost_and_rechecks_padded_segments(backend):
     lim = JointLimits([-1., -.72], [1., .72], [1.1, 1.1], [3., 3.])
@@ -462,6 +521,9 @@ def test_fixed_goal_backend_rejects_path_without_sampling_or_replacing_request()
     ("feedforward", {"feedforward_gain": np.nan}, ValueError),
     ("feedforward", {"slew_weight": -1.}, ValueError),
     ("reach", {"block_lengths": (30,)}, TypeError),
+    ("peak", {"tracking_weight": 3.}, ValueError),
+    ("peak", {"disturbance": -1.}, ValueError),
+    ("native-peak", {"error_profile": [1., 2.]}, ValueError),
     ("cem", {"samples": 0}, ValueError),
     ("cem", {"rollout_cost": lambda *args: None}, TypeError),
     ("mppi", {"rollout_cost": ClearanceCost([BallObstacle([0.], .1)])}, ValueError),
