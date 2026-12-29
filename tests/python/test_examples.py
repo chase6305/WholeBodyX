@@ -510,3 +510,17 @@ def test_relative_velocity_bounds_trade_midpoint_accuracy_for_coordination():
     for result in results.values():
         assert result["peak_speed_rad_s"] <= 1. + 1e-6
         assert result["peak_acceleration_rad_s2"] <= 4. + 1e-6
+
+
+def test_tube_tracking_keeps_feedback_and_mirror_corrections_feasible():
+    results = example("tube_tracking").run()
+    assert results["nominal"]["status"] == "infeasible"
+    assert results["nominal"]["completed"] < 160
+    for name in ("feedback", "reserved", "mirrored"):
+        metrics = results[name]
+        assert metrics["completed"] == 160
+        assert metrics["peak_acceleration_rad_s2"] <= 4. + 1e-6
+        assert metrics["peak_plan_error_mrad"] <= 2.8 + 1e-5
+    paired = results["mirrored"]
+    assert paired["pair_rms_mrad"] < results["reserved"]["pair_rms_mrad"]
+    assert paired["first_within_10_mrad_s"] > results["feedback"]["first_within_10_mrad_s"]

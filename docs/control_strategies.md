@@ -23,12 +23,13 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hie
 | 已知随时间变化的参考位置 | `feedforward` | `FeedforwardJointMPC` | 同时跟踪位置与各段平均参考速度，依赖未来目标的质量 |
 | 多个关节尽早在固定目标处停住 | `reach` | `ReachabilityJointMPC` | 优先减小停车位置误差，再最小化共同停车步数。只能用于固定目标 |
 | 给定一个或多个空间目标 | 需传入机器人模型 | [`FrameTrackingMPC`](#直接预览空间位置) | 直接优化末端位置误差，使用有限次局部迭代 |
+| 每个控制间隔都可能产生有界位置偏移 | 需使用配套反馈 | [`TubeJointMPC`](#每个周期都有位置扰动时) | 给扰动和 WBC 调整留出余量，降低可用速度或加速度 |
 
 以上规划器都接受 `solve(state, goal)`。`reach` 的用法见下文。
 
 ### 预览未来轨迹
 
-前四种关节规划器支持预览。使用固定目标时，`feedforward` 的参考速度为零，
+前四种关节规划器和 `TubeJointMPC` 支持预览。使用固定目标时，`feedforward` 的参考速度为零，
 和位置跟踪基线的目标函数一致。需要提前跟踪运动时，向 `solve_trajectory` 传入
 `JointTrajectory`，或者传形状为 `(horizon, joints)` 的数组。数组第 1 行对应
 `state.stamp + dt`，末行对应 `state.stamp + horizon * dt`。
@@ -79,12 +80,85 @@ print(reference.position, reference.velocity)
 只有主对角线和两对相邻对角线。无需触碰约束的关节可以直接求解。对其余关节，
 预测步和校正步共享一次 Cholesky 分解。输出前用原始速度模型逐关节验证边界、驻点条件与互补性。
 制动距离接近剩余行程时，位置和速度变化上限可能同时生效。仅对未收敛或未通过验收的关节，
-增大初始松弛量并按约束分别调整对偶正则项，最多重试一次。两轮使用相同的验收阈值。
+增大初始松弛量，按目标梯度调整乘子初值并逐约束调整对偶正则项，最多重试一次。
+大乘子可能放大累计位移转回速度时的舍入误差。若未通过原始模型检验，
+可在速度坐标中用带列主元的 QR 分解校正紧约束，并再次验收。两轮使用相同的最终验收阈值。
 内点法失败时可用 OSQP 复核，反向亦然。最后对完整时间序列重新积分并检查关节限制。
 `QPResult.iterations` 累计各次尝试的迭代次数，内点法每轮统计最晚收敛的关节所需的步数。
 
 `QPResult.x` 按时间、关节排列，每块一个向量。下游参考使用完整的 `JointPlan`，即 N 段速度与 N+1 个位置。
 关节重排只改变轨迹的关节列，保留求解器的决策顺序。
+
+### 每个周期都有位置扰动时
+
+`TubeJointMPC` 给名义轨迹加上随时间变化的关节误差范围，适用于有界的加性位置偏移。
+它使用与 `feedforward` 相同的预览接口，前馈和平滑代价默认都为 0。
+执行时每个计划间隔恰好发一次速度命令，测量位置并保留上一条命令的速度。
+因为需要显式传入每步扰动上界并配合反馈执行，这个规划器通过 Python 接口直接使用。
+
+```python
+from wholebodyx import TubeJointMPC, JointLimits, RobotState
+from wholebodyx.simulation import JointIntegrator
+
+limits = JointLimits([-1.], [1.], [1.], [4.])
+plant = JointIntegrator(limits, RobotState([.85], [0.]), control_dt=.02)
+planner = TubeJointMPC(limits, horizon=25, dt=.02, disturbance=.0005, feedback=.25)
+result = planner.solve(plant.read(), [1.])
+if result.plan is None:
+    raise RuntimeError(result.solver.detail)
+for _ in range(planner.horizon):
+    plant.write(planner.command(plant.read()))
+    plant.inject_configuration_offset([.0005])
+```
+
+记名义位置和速度为 z 和 u，实测误差 e = q − z，反馈比例为 α，要求 0 < α ≤ 1。
+实际命令为 `v = u - α*e/dt + η`。其中 η 是 WBC 的额外调整，逐关节满足
+`|η| ≤ velocity_reserve`。每次积分后允许叠加 `|w| ≤ disturbance` 的位置变化。
+两个上界可以是标量或每个关节一个数。误差按 `e[k+1] = (1-α)*e[k] + dt*η[k] + w[k]` 递推。
+
+- 写 h = `velocity_reserve`，D = `disturbance + dt*h`，K = α/dt。
+  误差半径从 r[0] = 0 开始，`r[k+1] = (1-α)*r[k] + D`，可读取 `planner.radii`。
+- 对第 k 条命令，名义速度上限减去 `K*r[k] + h`。第一条命令相对实测速度的变化上限减去 h。
+  第 k 条到下一条的速度变化上限减去 `K*(α*r[k] + D) + 2*h`。这保留了相邻误差之间的相关性。
+- 每个未来位置的上下界向内收缩对应半径。末端按持续保持的半径 `D/α` 收缩，
+  并要求下一条名义速度能切换到零。反馈和额外调整在此时仍可非零。
+  若持续保持所需的位置、速度或加速度余量超过物理限制，构造时报告错误。
+  有空间时再留最多 `1e-8` 的位置舍入余量。解算后重新检查收紧的全部边界，
+  最大残差超过 `1e-8` 时拒绝导出计划。
+
+`planner.command(state)` 取 η = 0。要跟踪额外软任务，可用
+`controller.step(state, tasks, planner.dt, constraints=[planner.velocity_constraint(state)])`，
+其中 controller 为 `ConstrainedWBC`，也可使用 `step_levels`。
+更换跟踪律、改变控制周期或使用异步预测起点都可能破坏误差界。
+时钟不在计划采样点、误差超出范围或计划过期时，反馈接口会报错。
+每次求解都会使上次反馈失效，包括新计划求解失败时。
+保持条件用于检查末端可行性，不会自动延长指令有效期，也不保证以新测量为中心重规划总能成功。
+
+[双臂扰动示例](../examples/python/tube_tracking.py) 让双侧肘关节分别接近 −2.8 和 2.8 rad，
+每次积分后给六个关节同向加 0.5 mrad，持续 160 步。时间步为 20 ms，每 10 步重规划，
+预测 25 步，α = 0.25。四组都使用相同的名义保持条件。镜像任务要求两臂对应关节的角度之和为零。
+
+| 配置 | 完成步数 | 镜像误差 RMS，mrad | 最大计划偏差，mrad | 全部关节首次进入目标 ±10 mrad 的时间，s |
+| --- | ---: | ---: | ---: | ---: |
+| 未预留扰动余量，沿用同一反馈律 | 31 | — | — | — |
+| 预留扰动余量 | 160 | 3.52 | 1.89 | 0.72 |
+| 另给 WBC 预留 0.01 rad/s，未用 | 160 | 3.23 | 1.89 | 0.90 |
+| 使用这部分速度跟踪镜像任务 | 160 | 1.87 | 2.45 | 0.88 |
+
+第一组在第 32 步找不到同时满足速度变化和离散制动要求的指令。
+预留速度后，镜像任务能减小双侧角度之和，靠近目标的过程也更慢。
+结果取决于初始姿态、目标与限位的距离和扰动模式。这里的位置偏移不模拟外力、传感器延迟或速度扰动。
+
+```bash
+uv run python examples/python/tube_tracking.py
+uv run python scripts/compare_tube_tracking.py --mode random --seed 7019
+uv run python scripts/compare_tube_tracking.py
+```
+
+[对照脚本](../scripts/compare_tube_tracking.py) 默认以 938748 为种子，逐行输出 JSON。
+每个 `case` 下四种策略使用同一份逐步偏移。默认覆盖 9 种扰动模式、2 个幅度、
+4 个反馈比例和 3 种重规划间隔，共 864 组。未完成的运行记录停止阶段和完成步数，
+不与完成全程的误差混算。
 
 ### 只有过去的参考位置时
 

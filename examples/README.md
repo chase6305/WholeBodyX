@@ -31,15 +31,19 @@ MPC + WBC 示例，支持原始网格浏览器显示、WBC 单独运行和 CSV �
 | 10 | [custom_backends.py](python/custom_backends.py) | 独立注册 WBC/MPC 工厂，共用运行器与 GUI | 8 s；使用自定义参数，检查两次偏移恢复 |
 | 11 | [joint_order_adapter.py](python/joint_order_adapter.py) | 模型、WBC、MPC 使用不同关节排列 | 8 s；逐步比较转换前后的关节/末端轨迹和恢复事件 |
 | 12 | [process_mpc_wbc.py](python/process_mpc_wbc.py) | 独立进程 MPC、未来状态预测、显式种子与 WBC 接续，`--preview` 跟踪已知轨迹 | 按墙钟运行 6 s；规划与控制分别计时并回收 worker |
-| 13 | [control_strategies.py](python/control_strategies.py) | 冲突任务与未来位置预览 | 对照四种 WBC 和五组 MPC 配置的误差、速度变化和决策数 |
+| 13 | [control_strategies.py](python/control_strategies.py) | 冲突任务与未来位置预览 | 对照六种 WBC 和五组 MPC 配置的误差、速度变化和决策数 |
+| 14 | [relative_velocity.py](python/relative_velocity.py) | 双手相对速度的硬约束 | 对比软任务、速度区间和等式对相对位置及中点跟踪的影响 |
+| 15 | [tube_tracking.py](python/tube_tracking.py) | 管束 MPC 与 WBC 协同 | 每步加入有界位置偏移，对照规划完成率、镜像误差与到达时间 |
 
 第 4–6、9 个示例支持 `--viewer`、`--steps`、`--csv`、`--backend`、`--mpc-backend`。
 `--steps` 和 `--csv` 用于无界面运行。其他示例的参数以各自 `--help` 为准。
-返回值为 JSON；求解失败会中止并以非零退出码退出。限位示例中的预期不可行状态属于正常验收流程。
+返回值为 JSON；求解失败会中止并以非零退出码退出。限位示例和管束对照组中的预期不可行状态属于正常验收流程。
 
 ```bash
 uv run python examples/python/task_weight_tradeoff.py
 uv run python examples/python/control_strategies.py
+uv run python examples/python/relative_velocity.py
+uv run python examples/python/tube_tracking.py
 uv run python examples/python/joint_limit_handling.py
 uv run python examples/python/cartesian_circle.py --csv /tmp/wholebodyx-circle.csv
 uv run python examples/python/dual_arm_coordination.py --csv /tmp/wholebodyx-coordination.csv

@@ -26,6 +26,7 @@ assert "smooth" in registry.names("planner")
 assert "hierarchical" in registry.names("controller")
 assert "wholebodyx.preview_mpc" not in sys.modules
 assert "wholebodyx.reach_mpc" not in sys.modules
+assert "wholebodyx.tube_mpc" not in sys.modules
 assert "wholebodyx.frame_mpc" not in sys.modules
 assert "wholebodyx.points" not in sys.modules
 assert "wholebodyx.task_wbc" not in sys.modules
@@ -47,6 +48,8 @@ from wholebodyx.prediction import KernelJointPredictor
 assert KernelJointPredictor is wbx.KernelJointPredictor
 from wholebodyx.reach_mpc import ReachabilityJointMPC
 assert ReachabilityJointMPC is wbx.ReachabilityJointMPC
+from wholebodyx.tube_mpc import TubeJointMPC
+assert TubeJointMPC is wbx.TubeJointMPC
 from wholebodyx.frame_mpc import FrameTrackingMPC
 assert FrameTrackingMPC is wbx.FrameTrackingMPC
 from wholebodyx.points import FramePoint

@@ -79,6 +79,7 @@ uv run --extra viz wholebodyx view tracking
 或用 `constrained` 限制[双手相对速度](examples/python/relative_velocity.py)。
 还可选用平滑 `smooth`、分块 `blocked`、末段静止 `stopping` 或参考速度前馈 `feedforward` MPC。
 这四种规划器支持未来轨迹。固定目标还可选择按可达范围尽早停车的 `reach`。
+每步有已知范围的位置偏移时，可用 [`TubeJointMPC` 和配套反馈](examples/python/tube_tracking.py) 为扰动及 WBC 预留余量。
 提供机器人模型时可以直接用 `FrameTrackingMPC` 预览一个或多个末端的位置，详见[策略对照](docs/control_strategies.md)。
 
 原有 `native` 提供 C++ 后端。`sparse` 和 `native-sparse` 采用未消元稀疏问题，
@@ -159,7 +160,7 @@ CMake toolchain 或依赖查找配置。当前 wheel 为本机构建产物，尚
 | Python 状态与 QP | `python/wholebodyx/types.py`、`qp.py` |
 | Python WBC / MPC | `python/wholebodyx/wbc.py`、`mpc.py` |
 | 任务优先级与误差处理 | `task_wbc.py`、`huber_wbc.py`、`task_scaling.py`、`constrained_wbc.py` |
-| 轨迹预览、可达停车与空间跟踪 | `preview_mpc.py`、`prediction.py`、`reach_mpc.py`、`frame_mpc.py` |
+| 轨迹预览、可达停车与空间跟踪 | `preview_mpc.py`、`tube_mpc.py`、`prediction.py`、`reach_mpc.py`、`frame_mpc.py` |
 | 模型、任务、积分仿真 | `python/wholebodyx/model.py`、`tasks.py`、`simulation.py` |
 | 跨语言适配 | `python/wholebodyx/native.py`、`bindings/` |
 | 关节顺序映射与控制器/规划器包装 | `python/wholebodyx/joint_order.py`、`include/wholebodyx/joint_order.hpp` |

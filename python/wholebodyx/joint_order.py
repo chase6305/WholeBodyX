@@ -97,6 +97,12 @@ class JointOrder:
             raise TypeError("expected a VelocityConstraint")
         return VelocityConstraint(self.to_backend(constraint.jacobian), constraint.lower, constraint.upper)
 
+    def constraint_to_model(self, constraint):
+        from .constrained_wbc import VelocityConstraint
+        if not isinstance(constraint, VelocityConstraint):
+            raise TypeError("expected a VelocityConstraint")
+        return VelocityConstraint(self.to_model(constraint.jacobian), constraint.lower, constraint.upper)
+
     def command_to_model(self, command):
         return VelocityCommand(self.to_model(command.velocity), command.stamp, command.valid_until)
 
@@ -203,6 +209,20 @@ class ReorderedPlanner:
             settings["posture"] = self.order.to_backend(_real_qp_array(posture, 1, "posture"))
         result = method(self.order.state_to_backend(state), positions, **settings)
         return self._plan_result(result)
+
+    def command(self, state):
+        """Apply a planner's feedback in backend order and return model velocities."""
+        method = getattr(self.planner, "command", None)
+        if not callable(method):
+            raise TypeError("wrapped planner does not provide feedback commands")
+        return self.order.command_to_model(method(self.order.state_to_backend(state)))
+
+    def velocity_constraint(self, state):
+        """Preserve constraint rows while mapping joint columns to model order."""
+        method = getattr(self.planner, "velocity_constraint", None)
+        if not callable(method):
+            raise TypeError("wrapped planner does not provide velocity constraints")
+        return self.order.constraint_to_model(method(self.order.state_to_backend(state)))
 
     def _plan_result(self, result):
         if not isinstance(result, PlanResult):
