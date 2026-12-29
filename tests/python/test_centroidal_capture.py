@@ -123,14 +123,14 @@ def test_rotated_support_recovery_keeps_original_certificate(monkeypatch):
     original = _preview_qp._predict_correct
 
     def solve(*args, **kwargs):
-        attempts.append(kwargs.get("recovery", False))
-        if len(attempts) == 1:
+        attempts.append(kwargs.get("damping", 0.))
+        if len(attempts) <= 2:
             return None  # Exercise the retry even on a different BLAS.
         return original(*args, **kwargs)
 
     monkeypatch.setattr(_preview_qp, "_predict_correct", solve)
     plan = planner.plan(*initial, np.tile(target, (32, 1)))
-    assert attempts[:2] == [False, True]
+    assert attempts[:3] == [0., 1e-12, 1e-13]
     assert planner._interior_solves == 1 and planner._qp_solves == 0
     assert planner.validate_plan(plan) <= 1e-10
 
@@ -147,4 +147,20 @@ def test_short_triangular_support_near_acceleration_limit():
                         [-.06831029545095002, -.5999999999966704],
                         np.tile([-.00888622181758994, .07664661700170242], (20, 1)))
     assert planner._interior_solves == 1
+    assert planner.validate_plan(plan) <= 1e-10
+
+
+def test_long_preview_reverses_from_near_capture_boundary():
+    # At this reversal the large active multipliers can overwhelm the
+    # positive definite cost before the original QP certificate passes.
+    u = [-.024559954145919206, .14797570291216847]
+    v = [-.13517988763482436, -.06501075279548961]
+    support = np.array([u, v, np.negative(u), np.negative(v)])
+    planner = CoMPreviewMPC(support, 1.1, horizon=100, capture_reserve=.001)
+    goal = [-.06613408250675731, -.16741052276063598]
+    plan = planner.plan([.03615133346081189, .10968200526419225],
+                        [6.760473055146922e-7, 1.8970512029054541e-6],
+                        [-1.7968927123619265e-6, -5.830376612071809e-6],
+                        np.tile(goal, (100, 1)))
+    assert planner._interior_solves == 1 and planner._qp_solves == 0
     assert planner.validate_plan(plan) <= 1e-10
