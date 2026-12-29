@@ -447,3 +447,23 @@ def test_h1_known_motion_preview_reuses_references_and_settles(motion, backend):
     else:
         assert result["object_attached"] and result["object_lift_m"] > .2
         assert result["max_foot_error_m"] < .001
+
+
+def test_h1_preview_comparison_holds_prediction_duration_constant():
+    pytest.importorskip("pinocchio")
+    if not example("h1_mpc_wbc").DEFAULT_URDF.is_file():
+        pytest.skip("external H1 asset is not present")
+    output = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/compare_h1_preview.py")],
+        capture_output=True, text=True, check=True, timeout=120,
+    )
+    data = json.loads(output.stdout)
+    rows = data["results"]
+    assert len(rows) == 10 and data["steps"] == 400 and data["control_dt_s"] == .02
+    for row in rows:
+        assert row["prediction_dt_s"] * row["horizon"] == pytest.approx(.3)
+        assert row["foot_peak_mm"] >= row["foot_rms_mm"] > 0.
+    fine = {(r["forecast"], r["feedforward"]): r for r in rows if r["horizon"] == 15}
+    assert len(fine) == 5 and all(r["replans"] == 80 for r in fine.values())
+    assert fine["preview", True]["foot_peak_mm"] < fine["preview", False]["foot_peak_mm"]
+    assert fine["linear", False]["foot_peak_mm"] < fine["hold", False]["foot_peak_mm"]
