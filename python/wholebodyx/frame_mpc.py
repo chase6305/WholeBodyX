@@ -9,6 +9,7 @@ from ._frame_qp import _FrameQP
 from .mpc import (
     PlanResult, _JointMPC, _MPCSettings, _joint_plan_violation, _preview_positions, _time_window,
 )
+from .points import _PointPath
 from .qp import QPResult, _real_qp_array
 from .types import array
 
@@ -22,13 +23,14 @@ class _Rollout:
 
 
 class FrameTrackingMPC(_JointMPC):
-    """Track world-frame positions under a discrete joint integrator.
+    """Track frame origins or FramePoint positions under a joint integrator.
 
     Supply a fixed-base RobotModel with world-aligned frame Jacobians (linear
     rows first). solve and solve_trajectory map joint references through the
-    model. solve_positions accepts Cartesian targets directly. At each knot
-    tracking_weight (terminal_weight at the last knot) multiplies the weighted
-    frame errors and posture error. control_weight penalizes joint velocities.
+    model. solve_positions accepts Cartesian targets in each point's
+    observer coordinates. tracking_weight (terminal_weight at the final
+    knot) multiplies the weighted point errors and posture error.
+    control_weight penalizes joint velocities.
 
     Each iteration solves a constrained Gauss-Newton QP and checks the true
     tracking cost. A successful plan is feasible within the prediction window.
@@ -47,10 +49,8 @@ class FrameTrackingMPC(_JointMPC):
         joints = self.limits.lower.size
         if len(model.joint_names) != joints:
             raise ValueError("model and limit dimensions differ")
-        frames = (frames,) if isinstance(frames, str) else tuple(frames)
-        if (not frames or any(not isinstance(f, str) or not f for f in frames)
-                or len(set(frames)) != len(frames)):
-            raise ValueError("frames must be distinct nonempty names")
+        self._points = _PointPath(model, frames)
+        frames = self._points.frames
         if (isinstance(max_iterations, bool) or not isinstance(max_iterations, (int, np.integer))
                 or max_iterations < 1):
             raise ValueError("max_iterations must be a positive integer")
@@ -61,8 +61,6 @@ class FrameTrackingMPC(_JointMPC):
         weights = _real_qp_array(weights, 1, "frame_weights")
         if weights.shape != (len(frames),) or np.any(weights <= 0):
             raise ValueError("one positive weight is required per frame")
-        self._model = model
-        self._frames = frames
         self._steps = int(max_iterations)
         self._last_plan = None
         self._costs = ()
@@ -76,7 +74,7 @@ class FrameTrackingMPC(_JointMPC):
             raise ValueError("combined tracking weights must be finite")
         self._qp = _FrameQP(self.horizon, joints, self.control_weight, self.limits.acceleration is not None)
 
-    frames = property(lambda self: self._frames)
+    frames = property(lambda self: self._points.frames)
 
     @property
     def last_costs(self):
@@ -129,29 +127,12 @@ class FrameTrackingMPC(_JointMPC):
         _time_window(state.stamp, self.dt, self.horizon)
 
     def _positions(self, q):
-        batch = getattr(self._model, "frame_translations", None)
-        if callable(batch):
-            points = batch(q, self.frames)
-        else:
-            points = [[np.copy(self._model.pose(qi, f).translation) for f in self.frames] for qi in q]
-        result = _real_qp_array(points, 3, "frame positions")
-        if result.shape != (len(q), len(self.frames), 3):
-            raise ValueError("invalid frame position dimensions")
-        return result.reshape(len(q), -1)
+        points, _ = self._points.evaluate(q)
+        return points.reshape(len(q), -1)
 
     def _jacobians(self, q):
-        batch = getattr(self._model, "translation_jacobians", None)
-        if callable(batch):
-            result = _real_qp_array(batch(q, self.frames), 4, "translation Jacobians")
-            if result.shape != (len(q), len(self.frames), 3, q.shape[1]):
-                raise ValueError("invalid translation Jacobian dimensions")
-        else:
-            jac = [[np.copy(self._model.jacobian(qi, f)) for f in self.frames] for qi in q]
-            result = _real_qp_array(jac, 4, "frame Jacobians")
-            if result.shape != (len(q), len(self.frames), 6, q.shape[1]):
-                raise ValueError("frame Jacobian must be 6 by joints")
-            result = result[:, :, :3]
-        return result.reshape(len(q), -1, q.shape[1])
+        _, jac = self._points.evaluate(q, jacobians=True)
+        return jac.reshape(len(q), -1, q.shape[1])
 
     def _bounds(self, state):
         limits, n = self.limits, self.horizon

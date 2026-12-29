@@ -82,7 +82,7 @@ def retract(backend):
     frames = ("left_ee", "right_ee")
     targets = np.array([[.65, .4, 0.], [.63, -.4, 0.]])
     state = RobotState(np.zeros(6), np.zeros(6))
-    initial = model.frame_translations(state.q[None], frames)[0]
+    initial = model.frame_kinematics(state.q[None], frames)[0][0]
     controller = BackendRegistry().create_controller(backend, model.limits)
     tasks = [FramePositionTask(f, p).linearize(model, state) for f, p in zip(frames, targets)]
     baseline = controller.step(state, tasks, dt)
@@ -103,7 +103,7 @@ def retract(backend):
             raise RuntimeError(step.solver.detail)
         driver.write(step.command, dt)
         commands.append(step.command.velocity)
-    points = model.frame_translations(driver.read().q[None], frames)[0]
+    points = model.frame_kinematics(driver.read().q[None], frames)[0][0]
     return {
         "local_peak_speed_rad_s": float(np.max(abs(baseline.command.velocity))),
         "initial_distances_m": np.linalg.norm(initial - targets, axis=1).tolist(),

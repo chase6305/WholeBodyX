@@ -478,3 +478,21 @@ def test_h1_preview_comparison_holds_prediction_duration_constant():
               if r["horizon"] == 3 and r["forecast"] == "preview"}
     for metric in ("foot_peak_mm", "foot_rms_mm"):
         assert coarse[.5][metric] < min(coarse[0.][metric], coarse[1.][metric])
+
+
+@pytest.mark.parametrize("motion", ["pickup", "march"])
+def test_h1_frame_preview_tracks_virtual_points(motion):
+    pytest.importorskip("pinocchio")
+    module = example("h1_mpc_wbc")
+    result = module.run(ROOT / "tests/data/h1/robot.urdf", motion=motion,
+                        mpc_backend="frames", preview=True)
+    assert result["mpc_backend"] == "frames" and result["replans"] == 80
+    assert result["max_constraint_violation"] <= 1e-6
+    assert result["final_joint_error_rad"] < 1e-5
+    assert 0. < result["rms_foot_error_m"] <= result["max_foot_error_m"]
+    if motion == "march":
+        assert result["max_foot_error_m"] < .01
+        assert result["max_foot_lift_m"] > .09
+    else:
+        assert result["object_attached"] and result["object_lift_m"] > .2
+        assert result["max_foot_error_m"] < .0005

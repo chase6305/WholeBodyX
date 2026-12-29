@@ -254,7 +254,7 @@ def test_dual_arm_closed_loop(backend, mpc):
 
 
 @pytest.mark.parametrize("urdf", [False, True])
-def test_frame_translation_paths_match_scalar_model_and_own_storage(urdf):
+def test_frame_paths_match_scalar_model_and_own_storage(urdf):
     if urdf:
         pytest.importorskip("pinocchio")
         path = Path(__file__).resolve().parents[2] / "tests/data/h1/robot.urdf"
@@ -265,20 +265,22 @@ def test_frame_translation_paths_match_scalar_model_and_own_storage(urdf):
         frames = ("left_ee", "right_ee", "left_ee")
     n = len(model.joint_names)
     q = np.random.default_rng(46).normal(size=(8, n))
-    points = model.frame_translations(q, iter(frames))
-    jac = model.translation_jacobians(q, iter(frames))
-    assert points.shape == (8, 3, 3) and jac.shape == (8, 3, 3, n)
-    model.frame_translations(-q, frames)
-    model.translation_jacobians(-q, frames)
+    points, rotations, jac = model.frame_kinematics(q, iter(frames), jacobians=True)
+    assert points.shape == (8, 3, 3) and jac.shape == (8, 3, 6, n)
+    assert rotations.shape == (8, 3, 3, 3)
+    assert model.frame_kinematics(-q, frames)[2] is None
+    model.frame_kinematics(-q, frames, jacobians=True)
     for i, qi in enumerate(q):
         for j, name in enumerate(frames):
-            np.testing.assert_allclose(points[i, j], model.pose(qi, name).translation, atol=1e-14)
-            np.testing.assert_allclose(jac[i, j], model.jacobian(qi, name)[:3], atol=1e-14)
-    for func in (model.frame_translations, model.translation_jacobians):
-        assert func(q[:0], frames).shape[:2] == (0, 3)
-        assert func(q, ()).shape[:2] == (8, 0)
-        with pytest.raises(ValueError, match="unknown frame"):
-            func(q[:0], ("missing",))
-        for bad in (q[0], q[:, 1:], q + 1j, np.full_like(q, np.nan)):
-            with pytest.raises(ValueError):
-                func(bad, frames)
+            pose = model.pose(qi, name)
+            np.testing.assert_allclose(points[i, j], pose.translation, atol=1e-14)
+            np.testing.assert_allclose(rotations[i, j], pose.rotation, atol=1e-14)
+            np.testing.assert_allclose(jac[i, j], model.jacobian(qi, name), atol=1e-14)
+    for path, names in ((q[:0], frames), (q, ())):
+        for part in model.frame_kinematics(path, names, jacobians=True):
+            assert part.shape[:2] == (len(path), len(names))
+    with pytest.raises(ValueError, match="unknown frame"):
+        model.frame_kinematics(q[:0], ("missing",))
+    for bad in (q[0], q[:, 1:], q + 1j, np.full_like(q, np.nan)):
+        with pytest.raises(ValueError):
+            model.frame_kinematics(bad, frames)

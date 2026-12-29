@@ -158,7 +158,7 @@ reference = track(state, [.1])
 
 `FrameTrackingMPC` 使用固定基座模型和指定的末端。可以直接给出目标点，不需要先求出一条关节轨迹。
 `solve_positions` 接受形状为 `(末端数, 3)` 的固定目标，或者形状为 `(预测步数, 末端数, 3)` 的未来目标序列。
-坐标以米计，按 `frames` 的顺序排列。可用 `posture` 提供一个固定关节参考，默认使用本次实测位置。
+坐标以米计，按 `frames` 的顺序排列。帧名表示固定世界坐标系中的帧原点。可用 `posture` 提供一个固定关节参考，默认使用本次实测位置。
 
 ```python
 import numpy as np
@@ -173,6 +173,24 @@ if outcome.plan is None:
     raise RuntimeError(outcome.solver.detail)
 print(outcome.plan.velocities[0], planner.last_costs)
 ```
+
+用 `FramePoint` 把工具偏移和观测坐标系一起传入。下例跟踪左手原点、右手延伸 8 cm 的工具点，
+以及左手坐标系中的右手原点。这时 `solve_positions` 的第三个目标也要用左手坐标表示。
+
+```python
+from wholebodyx import FramePoint
+
+tool = FramePoint("right_ee", offset=(.08, 0., 0.))
+relative = FramePoint("right_ee", relative_to="left_ee")
+points = ("left_ee", tool, relative)
+planner = FrameTrackingMPC(model, points, frame_weights=[1., 1., 10.])
+position, jacobian = relative.kinematics(model, state.q)
+```
+
+局部工具点随所属帧的旋转而移动。相对目标使用观测帧的逆变换，雅可比同时计入观测帧的平移和角速度。
+`FramePoint.kinematics` 返回三维位置及对应速度雅可比，也可以用于构造速度任务。
+在同一帧上跟踪多个点能让代价反映朝向变化。两个点仍允许绕连线旋转。
+[H1 示例](h1_example.md#跟踪手臂工具点和双脚相对位置) 演示了如何在一个局部注册表中绑定模型与测量点。
 
 也可以把同一规划器传给同步的 `MPCReferenceManager` 或 `VelocitySession`。
 此时 `solve` 和 `solve_trajectory` 用正运动学将关节目标转换为末端位置，关节参考同时参与姿态代价。

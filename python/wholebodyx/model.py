@@ -107,35 +107,40 @@ class PlanarDualArm:
         Avoid constructing and validating rotations when only positions are
         needed. The returned (N, 3) array owns its storage.
         """
-        return self._translations(_configuration_path(configurations, 6), frame)
-
-    def _translations(self, q, frame):
+        q = _configuration_path(configurations, 6)
         theta, offset = self._batch_angles(q, frame)
         positions = np.zeros((len(q), 3))
         positions[:, 0] = np.cos(theta) @ self.lengths
         positions[:, 1] = np.sin(theta) @ self.lengths + (0.4 if offset == 0 else -0.4)
         return positions
 
-    def frame_translations(self, configurations, frames):
-        """Return world positions in (knot, frame, xyz) order."""
-        q = _configuration_path(configurations, 6)
-        frames = tuple(frames)
-        out = np.empty((len(q), len(frames), 3))
-        for i, frame in enumerate(frames):
-            out[:, i] = self._translations(q, frame)
-        return out
+    def frame_kinematics(self, configurations, frames, *, jacobians=False):
+        """Return world translations, rotations and optional 6-D Jacobians.
 
-    def translation_jacobians(self, configurations, frames):
-        """Return world linear Jacobians in (knot, frame, xyz, joint) order."""
+        The first two axes enumerate knots and frames. Each array owns its
+        storage. The third result is None unless jacobians is true.
+        """
         q = _configuration_path(configurations, 6)
         frames = tuple(frames)
-        out = np.zeros((len(q), len(frames), 3, 6))
+        shape = (len(q), len(frames))
+        p = np.zeros(shape + (3,))
+        r = np.zeros(shape + (3, 3))
+        j = np.zeros(shape + (6, 6)) if jacobians else None
         for i, frame in enumerate(frames):
             theta, start = self._batch_angles(q, frame)
-            x, y = self.lengths*np.cos(theta), self.lengths*np.sin(theta)
-            out[:, i, 0, start:start+3] = -np.cumsum(y[:, ::-1], axis=1)[:, ::-1]
-            out[:, i, 1, start:start+3] = np.cumsum(x[:, ::-1], axis=1)[:, ::-1]
-        return out
+            cos, sin = np.cos(theta), np.sin(theta)
+            p[:, i, 0] = cos @ self.lengths
+            p[:, i, 1] = sin @ self.lengths + (0.4 if start == 0 else -0.4)
+            r[:, i, 0, 0] = r[:, i, 1, 1] = cos[:, -1]
+            r[:, i, 1, 0] = sin[:, -1]
+            r[:, i, 0, 1] = -sin[:, -1]
+            r[:, i, 2, 2] = 1.
+            if jacobians:
+                x, y = self.lengths*cos, self.lengths*sin
+                j[:, i, 0, start:start+3] = -np.cumsum(y[:, ::-1], axis=1)[:, ::-1]
+                j[:, i, 1, start:start+3] = np.cumsum(x[:, ::-1], axis=1)[:, ::-1]
+                j[:, i, 5, start:start+3] = 1.
+        return p, r, j
 
     def jacobian(self, q, frame):
         theta, offset = self._chain(q, frame)
@@ -203,34 +208,31 @@ class PinocchioModel:
             self._pin.forwardKinematics(self._model, self._data, q)
         return tuple(map(self._pose_from_fk, frame_ids))
 
-    def frame_translations(self, configurations, frames):
-        """Return (knot, frame, xyz) positions with one FK pass per knot."""
+    def frame_kinematics(self, configurations, frames, *, jacobians=False):
+        """Return world translations, rotations and optional 6-D Jacobians.
+
+        The first two axes enumerate knots and frames. Each array owns its
+        storage. Only one kinematics pass is needed per configuration.
+        """
         q = _configuration_path(configurations, self._model.nq)
         ids = tuple(map(self._frame_id, frames))
-        out = np.empty((len(q), len(ids), 3))
+        shape = (len(q), len(ids))
+        p = np.empty(shape + (3,))
+        r = np.empty(shape + (3, 3))
+        j = np.empty(shape + (6, self._model.nv)) if jacobians else None
         if not ids:
-            return out
+            return p, r, j
+        world = self._pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
+        update = self._pin.computeJointJacobians if jacobians else self._pin.forwardKinematics
         for i, qi in enumerate(q):
-            self._pin.forwardKinematics(self._model, self._data, qi)
+            update(self._model, self._data, qi)
             for f, frame_id in enumerate(ids):
                 pose = self._pin.updateFramePlacement(self._model, self._data, frame_id)
-                out[i, f] = pose.translation
-        return out
-
-    def translation_jacobians(self, configurations, frames):
-        """Return (knot, frame, xyz, joint) Jacobians sharing each joint pass."""
-        q = _configuration_path(configurations, self._model.nq)
-        ids = tuple(map(self._frame_id, frames))
-        world = self._pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-        out = np.empty((len(q), len(ids), 3, self._model.nv))
-        if not ids:
-            return out
-        for i, qi in enumerate(q):
-            self._pin.computeJointJacobians(self._model, self._data, qi)
-            for f, frame_id in enumerate(ids):
-                jac = self._pin.getFrameJacobian(self._model, self._data, frame_id, world)
-                out[i, f] = jac.reshape(6, self._model.nv)[:3]
-        return out
+                p[i, f], r[i, f] = pose.translation, pose.rotation
+                if jacobians:
+                    jac = self._pin.getFrameJacobian(self._model, self._data, frame_id, world)
+                    j[i, f] = jac.reshape(6, self._model.nv)
+        return p, r, j
 
     def jacobian(self, q, frame):
         q, frame_id = self._configuration(q), self._frame_id(frame)

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from wholebodyx import (
-    BackendRegistry, FrameTrackingMPC, JointLimits, JointTrajectory, MPCReferenceManager,
+    BackendRegistry, FramePoint, FrameTrackingMPC, JointLimits, JointTrajectory, MPCReferenceManager,
     OSQPSolver, QPResult, QuadraticProgram, RobotState, SparseQuadraticProgram,
 )
 from wholebodyx.model import PlanarDualArm
@@ -200,3 +200,70 @@ def test_invalid_targets_and_jacobians():
     model.jacobian = lambda q, frame: np.ones((3, 2))
     with pytest.raises(ValueError, match="Jacobian"):
         planner.solve(state, [.1, -.3])
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+@pytest.mark.parametrize("observer", [None, "left_ee", "right_ee"])
+def test_offset_velocity_in_moving_coordinates_matches_finite_differences(observer, fallback):
+    full = PlanarDualArm()
+    model = (SimpleNamespace(joint_names=full.joint_names, pose=full.pose, jacobian=full.jacobian)
+             if fallback else full)
+    offset = [.27, -.12, .04]
+    point = FramePoint("right_ee", offset, relative_to=observer)
+    offset[0] = -10.
+    assert point.offset == (.27, -.12, .04)
+
+    def expected(q):
+        pose = full.pose(q, "right_ee")
+        p = pose.translation + pose.rotation @ point.offset
+        if observer is None:
+            return p
+        ref = full.pose(q, observer)
+        return ref.rotation.T @ (p - ref.translation)
+
+    q = np.array([.25, .75, -.2, -.6, .4, .12])
+    position, jacobian = point.kinematics(model, q)
+    eps = 1e-6
+    numeric = np.column_stack([(expected(q + d) - expected(q - d))/(2*eps)
+                               for d in np.eye(6)*eps])
+    np.testing.assert_allclose(position, expected(q), atol=1e-14)
+    np.testing.assert_allclose(jacobian, numeric, atol=1e-9)
+
+
+def test_multiple_local_and_relative_points_share_frames_and_preserve_input_order():
+    model = PlanarDualArm()
+    state = RobotState([.2, -.7, .4, .1, .4, -.5], np.zeros(6))
+    points = ("left_ee", FramePoint("right_ee", (.17, 0., 0.)),
+              FramePoint("left_ee", (0., -.15, 0.), relative_to="right_ee"))
+    p = FrameTrackingMPC(model, points, horizon=8, frame_weights=[1., .1, 10.])
+    goal = state.q + [.05, -.12, .09, -.08, .04, .12]
+    poses = [model.pose(goal, f) for f in ("left_ee", "right_ee")]
+    left, right = poses
+    targets = [left.translation, right.translation + .17*right.rotation[:, 0],
+               right.rotation.T @ (left.translation - .15*left.rotation[:, 1] - right.translation)]
+    actual = p.solve_positions(state, targets, posture=goal)
+    assert actual.plan is not None and p.frames == points
+    p.reset()
+    from_joint = p.solve(state, goal)
+    np.testing.assert_allclose(actual.plan.velocities, from_joint.plan.velocities, atol=1e-7)
+    with pytest.raises(ValueError, match="distinct"):
+        FrameTrackingMPC(model, ("left_ee", FramePoint("left_ee")))
+
+
+@pytest.mark.parametrize("args", [
+    ("",), ("x", [.1]), ("x", [1j, 0., 0.]), ("x", [1., np.nan, .3]),
+    ("x", [0.]*3, 3), ("x", [0.]*3, ""),
+])
+def test_frame_point_validation(args):
+    with pytest.raises(ValueError):
+        FramePoint(*args)
+
+
+def test_invalid_model_batch_outputs_are_rejected():
+    model = PlanarDualArm()
+    p = FrameTrackingMPC(model, FramePoint("left_ee", (.1, 0., 0.)))
+    state = RobotState(np.zeros(6), np.zeros(6))
+    for invalid in (np.zeros((1, 1, 6)), np.full((1, 1, 3, 3), np.inf)):
+        model.frame_kinematics = lambda *args, **kwargs: (np.zeros((1, 1, 3)), invalid, None)
+        with pytest.raises(ValueError, match="rotation"):
+            p.solve(state, state.q)

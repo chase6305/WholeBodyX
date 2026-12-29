@@ -46,7 +46,7 @@ Python/native、MPC/WBC 四种组合均通过 400 步拾取回正测试；另覆
 
 入口：`examples/python/h1_mpc_wbc.py`。默认读取相邻仓库
 `../HumanoidAssets/UnitreeH1/robot.urdf`，也可通过 `--urdf` 指定路径。
-本仓库不复制 H1 URDF 或 GLB 资产。
+无界面测试另有[保留关节和惯量的 URDF](../tests/data/h1/README.md)，其中没有可视化或碰撞网格。
 
 ## 动作幅度与原地踏步
 
@@ -84,7 +84,7 @@ uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion march --previe
 uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion pickup --preview --backend hierarchical
 ```
 
-`--preview` 默认使用 `feedforward`，可用 `--mpc-backend` 改成 `smooth`、`blocked` 或 `stopping`。
+`--preview` 默认使用 `feedforward`，可用 `--mpc-backend` 改成 `smooth`、`blocked`、`stopping` 或本示例注册的 `frames`。
 预测步长与控制周期均为 20 ms，预测 15 段，通常每 100 ms 重规划一次。踏步在第 8 秒后保持结束姿态，
 浏览器开始下一轮时重置。若选 `hierarchical`，双脚任务同级优先，随后是双臂任务，最后是关节姿态。
 其余控制器保留各任务权重。
@@ -98,6 +98,38 @@ uv run --extra urdf python examples/python/h1_mpc_wbc.py --motion pickup --previ
 
 两组同时改变了可用的目标信息、预测网格和代价项。预览允许提前响应动作，不能代表未知目标的在线表现。
 `--preview` 只适用于 `--mode mpc`。更多用法见[策略对照](control_strategies.md)。
+
+### 跟踪手臂工具点和双脚相对位置
+
+```bash
+uv run --extra urdf python examples/python/h1_mpc_wbc.py --urdf tests/data/h1/robot.urdf --motion march --mpc-backend frames --preview
+uv run --extra urdf python examples/python/h1_mpc_wbc.py --urdf tests/data/h1/robot.urdf --motion pickup --mpc-backend frames --preview
+```
+
+对比只使用当前目标的结果时去掉 `--preview`。启动图形界面时去掉 `--urdf tests/data/h1/robot.urdf`，
+换用含网格的模型并加上 `--viewer`。`frames` 由 H1 会话在本地注册，使用当前会话的机器人模型。
+
+每侧手臂跟踪肘部和沿局部 x 轴前伸 27 cm 的点，两个权重均为 1。
+脚部跟踪脚踝局部 x 轴前后 15 cm 的两个点，两个权重均为 5。
+每只脚还以另一只脚为观测坐标系跟踪脚踝原点，权重为 100。
+这对弯腰很重要。即使两脚在固定基座中各自的位置误差很小，一只脚的朝向偏差也会影响
+按支撑脚对齐后的另一只脚的位置。相对目标是软代价，不保证刚性接触。
+
+`frames` 预测 15 段，每段 20 ms，姿态权重 0.05，速度权重 0.0001，最多迭代 3 轮。
+下表为默认幅度 1.25、Python WBC、400 步的结果。每步取两脚位置误差中的较大值，
+关节 RMS 则在 19 个关节和所有时间步上一起统计。
+
+| 动作 | 参考 | 脚位峰值，mm | 脚位 RMS，mm | 关节 RMS，mrad | 重规划次数 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 踏步 | 即时 | 57.65 | 26.86 | 47.86 | 345 |
+| 踏步 | 已知未来轨迹 | 6.50 | 0.80 | 1.45 | 80 |
+| 拾取 | 即时 | 1.224 | 0.545 | 38.27 | 241 |
+| 拾取 | 已知未来轨迹 | 0.135 | 0.048 | 24.29 | 80 |
+
+上述两次拾取均触发虚拟附着，物体抬高约 0.335 m。对同一段已知踏步轨迹，
+默认关节前馈规划的脚位 RMS 约 1.65 mm，关节 RMS 约 1.06 mrad。
+空间规划偏向减小脚部误差，允许关节更偏离参考。它也需要反复求正运动学，
+对几何模型和代价权重较敏感。此处比较的是两组给定配置。
 
 ### 分开比较预测信息、速度前馈和网格
 

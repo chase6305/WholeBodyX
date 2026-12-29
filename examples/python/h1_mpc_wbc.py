@@ -20,6 +20,7 @@ DEFAULT_URDF = Path(__file__).resolve().parents[3] / "HumanoidAssets/UnitreeH1/r
 ARMS = ("left_elbow_link", "right_elbow_link")
 FEET = ("left_ankle_link", "right_ankle_link")
 GRASP_FRAME = ARMS[1]
+HAND_OFFSET = (.27, 0., 0.)
 
 
 class H1Session:
@@ -48,6 +49,8 @@ class H1Session:
         velocity_cap, acceleration_cap = (4., 24.) if motion == "march" else (.6, 2.)
         self.limits = JointLimits(bounds.lower, bounds.upper, np.minimum(bounds.velocity, velocity_cap), np.full(19, acceleration_cap))
         registry = BackendRegistry()
+        # This factory owns references to this session's kinematic model.
+        registry.register("frames", planner=self._make_frame_planner)
         self.controller = registry.create_controller(backend, self.limits)
         self._hierarchical = backend == "hierarchical"
         self.mpc_backend = mpc_backend or ("feedforward" if preview else registry.default_planner(backend))
@@ -63,6 +66,24 @@ class H1Session:
             self.manager = MPCReferenceManager(planner, self.limits)
         self.reset()
 
+    def _make_frame_planner(self, limits, *, dt=None):
+        from wholebodyx import FramePoint, FrameTrackingMPC
+
+        # Track both ends of each forearm and two points on each ankle.
+        # Opposite relative observations also capture observer rotation.
+        points, weights = [], []
+        for arm in ARMS:
+            points.extend((arm, FramePoint(arm, HAND_OFFSET)))
+            weights.extend((1., 1.))
+        for foot, other in (FEET, FEET[::-1]):
+            points.extend((FramePoint(foot, (.15, 0., 0.)), FramePoint(foot, (-.15, 0., 0.)),
+                           FramePoint(foot, relative_to=other)))
+            weights.extend((5., 5., 100.))
+        return FrameTrackingMPC(
+            self.model, points, limits=limits, horizon=15, dt=self.dt if dt is None else dt,
+            posture_weight=.05, control_weight=1e-4, frame_weights=weights, max_iterations=3,
+        )
+
     def reset(self):
         self.plant = JointIntegrator(self.limits, RobotState(np.zeros(19), np.zeros(19)))
         self.controller.reset()
@@ -71,6 +92,7 @@ class H1Session:
         self.feet = list(self.model.poses(self.plant.read().q, FEET))
         self.steps = self.replans = 0
         self.max_violation = self.max_foot_error = 0.
+        self.foot_squares = self.joint_squares = 0.
         self.max_pelvis_pitch = 0.
         self.max_foot_lift = 0.
         self.max_foot_separation = 0.
@@ -90,7 +112,7 @@ class H1Session:
     @staticmethod
     def _hand_from_pose(hand, world_r, world_t):
         return (world_r @ hand.rotation,
-                world_r @ (hand.translation + hand.rotation @ np.array([.27, 0, 0])) + world_t)
+                world_r @ (hand.translation + hand.rotation @ HAND_OFFSET) + world_t)
 
     def world_transform(self, q):
         """Kinematic support-foot anchoring, not a floating-base dynamics solve."""
@@ -264,6 +286,8 @@ class H1Session:
         self.max_foot_lift = max(self.max_foot_lift, *lifts)
         foot_error = max(np.linalg.norm(position - target)
                          for position, target in zip(positions, target_positions))
+        self.foot_squares += float(foot_error)**2
+        self.joint_squares += float(np.mean((state.q - goal)**2))
         self.max_foot_error = max(self.max_foot_error, float(foot_error))
         self.max_violation = max(self.max_violation, result.solver.violation)
         row = dict(time=state.stamp, joint_error_rad=float(np.max(np.abs(state.q - goal))),
@@ -314,6 +338,8 @@ def run(urdf=DEFAULT_URDF, mode="mpc", backend="python", mpc_backend=None, steps
                 object_attached=session.object_attached, grasp_time_s=session.grasp_time,
                 object_lift_m=row["object_lift_m"],
                 duration_s=row["time"], final_joint_error_rad=row["joint_error_rad"],
+                rms_foot_error_m=float(np.sqrt(session.foot_squares / steps)),
+                rms_joint_error_rad=float(np.sqrt(session.joint_squares / steps)),
                 max_foot_error_m=session.max_foot_error, max_constraint_violation=session.max_violation,
                 replans=session.replans, backend=backend, mpc_backend=session.mpc_backend, preview=preview)
 
@@ -441,7 +467,7 @@ if __name__ == "__main__":
     parser.add_argument("--amplitude", type=float, default=1.25, help="Bow/pickup/march scale, 0.5–1.4 (default: 1.25)")
     registry = BackendRegistry()
     parser.add_argument("--backend", choices=registry.names("controller"), default="python")
-    parser.add_argument("--mpc-backend", choices=registry.names("planner"))
+    parser.add_argument("--mpc-backend", choices=registry.names("planner") + ("frames",))
     parser.add_argument("--preview", action="store_true",
                         help="Preview the scheduled motion on the 20 ms grid (default planner: feedforward)")
     parser.add_argument("--steps", type=int, default=400)

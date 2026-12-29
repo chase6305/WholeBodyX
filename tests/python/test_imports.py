@@ -27,6 +27,7 @@ assert "hierarchical" in registry.names("controller")
 assert "wholebodyx.preview_mpc" not in sys.modules
 assert "wholebodyx.reach_mpc" not in sys.modules
 assert "wholebodyx.frame_mpc" not in sys.modules
+assert "wholebodyx.points" not in sys.modules
 assert "wholebodyx.task_wbc" not in sys.modules
 assert "wholebodyx.huber_wbc" not in sys.modules
 assert "wholebodyx.prediction" not in sys.modules
@@ -47,6 +48,8 @@ from wholebodyx.reach_mpc import ReachabilityJointMPC
 assert ReachabilityJointMPC is wbx.ReachabilityJointMPC
 from wholebodyx.frame_mpc import FrameTrackingMPC
 assert FrameTrackingMPC is wbx.FrameTrackingMPC
+from wholebodyx.points import FramePoint
+assert FramePoint is wbx.FramePoint
 from wholebodyx.task_wbc import MinimaxWBC
 from wholebodyx.huber_wbc import HuberWBC
 from wholebodyx.task_scaling import TaskScalingWBC
