@@ -85,6 +85,42 @@ print(reference.position, reference.velocity)
 `QPResult.x` 按时间、关节排列，每块一个向量。下游参考使用完整的 `JointPlan`，即 N 段速度与 N+1 个位置。
 关节重排只改变轨迹的关节列，保留求解器的决策顺序。
 
+### 只有过去的参考位置时
+
+如果上游只在当前控制周期给出关节参考位置，`KernelJointPredictor` 可以用一小段历史估计近期目标。
+它只读取传给 `observe` 的时间和位置。示例中 `state`、`manager` 沿用前文，
+`position` 来自上游的参考信号。
+
+```python
+from wholebodyx import KernelJointPredictor
+
+predictor = KernelJointPredictor(history_size=16, length_scale=.2, regularization=5e-4)
+
+def track(state, position, *, new_target=False):
+    if new_target:
+        predictor.reset()
+    path = predictor.observe(state.stamp, position)
+    return manager.update(state, path, control_dt=.02)
+
+reference = track(state, [.1])
+```
+
+同一段轨迹的时间戳必须严格递增，单位为秒。每次观测都会复制位置并返回同一个
+`JointTrajectory` 实例，下一次重规划时才重新拟合。可在最近一次观测时刻或未来采样。
+`reset()` 会清除历史。下一次观测返回新的轨迹实例，调度器会按换目标处理。
+旧实例保留原片段的历史，不能用来继续读取新片段。
+
+预测器以最后一次观测为常量基线。对历史时间用高斯核
+`K[i,j] = exp(-0.5 * ((t[i]-t[j])/length_scale)²)`，将去掉基线的位置矩阵作为右端项，
+用 `K + regularization * I` 的一次 Cholesky 分解求解所有关节的系数。
+预测时将该时刻的核向量乘以系数再加回基线。只有一个样本时保持位置不变。
+正则项允许拟合值与最新观测有偏差，可减小对采样噪声的敏感性。
+超过有效历史的远期预测趋向基线，不适合长期外推。
+
+已知目标切换时调用 `reset()`，避免将位置跳变延续成较大的预测速度。
+预测器不检查关节范围，规划和执行仍分别验收。历史长度为 M 时，核矩阵有 M² 个元素，
+分解耗时随 M³ 增长。使用单一控制线程维护预测器，异步规划只向工作进程传递数值快照。
+
 ### 按可达范围规划停车
 
 `ReachabilityJointMPC(limits, horizon=15, dt=.1)` 接受固定关节目标。可指定步长与步数，

@@ -11,7 +11,7 @@ import sys
 import numpy as np
 
 from wholebodyx import (BackendRegistry, FeedforwardJointMPC, JointTrajectory,
-                        MPCReferenceManager)
+                        KernelJointPredictor, MPCReferenceManager)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/python"))
 from h1_mpc_wbc import DEFAULT_URDF, H1Session
@@ -42,7 +42,9 @@ def trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std=0., s
 
     # Keep one path identity for all methods. Reference sampling happens
     # only on replans. The forecast is anchored at the current control tick.
-    session.trajectory = JointTrajectory(predict)
+    history = KernelJointPredictor() if forecast == "kernel" else None
+    if history is None:
+        session.trajectory = JointTrajectory(predict)
     session.reset()
     errors, changes = [], []
     counts = Counter()
@@ -50,7 +52,10 @@ def trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std=0., s
         state = session.plant.read()
         now = state.stamp
         current = reference(now)
-        rate = session.goal_velocity(now)
+        if history is not None:
+            session.trajectory = history.observe(now, current)
+        elif forecast == "linear":
+            rate = session.goal_velocity(now)
         row = session.step()
         errors.append(row["foot_error_m"] * 1000.)
         counts[row["replan_reason"]] += 1
@@ -76,7 +81,7 @@ def compare(urdf, backend="python", amplitude=1.25, noise_std=0., seed=0, slew_w
     rows = []
     digest = sha256(urdf.read_bytes()).hexdigest()
     for dt, horizon in ((.02, 15), (.1, 3)):
-        for forecast in ("hold", "linear", "preview"):
+        for forecast in ("hold", "linear", "kernel", "preview"):
             # A held forecast has zero feedforward on every interval.
             for gain in ((0.,) if forecast == "hold" else (0., .5, 1.)):
                 rows.append(trial(urdf, backend, amplitude, dt, horizon, forecast, gain,

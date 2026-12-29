@@ -616,3 +616,27 @@ def test_custom_worker_strategy_is_used_for_preview_and_reply_validation(backend
     adopted = manager.update(state(.2), path, .02)
     assert adopted.replanned and adopted.success
     np.testing.assert_allclose(adopted.velocity, reply.outcome.plan.velocities[0], atol=1e-7)
+
+
+def test_live_predictor_does_not_change_a_pending_window_and_reset_fences_it():
+    from wholebodyx import KernelJointPredictor
+
+    manager, worker = runtime(replan_period=.4)
+    worker.backend = "feedforward"
+    predictor = KernelJointPredictor()
+    path = predictor.observe(0., [.01])
+    assert manager.update(state(), path, .02).success
+    old_token, _, snapshot = worker.request
+    assert predictor.observe(.02, [.012]) is path
+    assert manager.update(state(.02), path, .02).success
+    np.testing.assert_array_equal(snapshot, np.full((21, 1), .01))
+    assert worker.request[0] == old_token
+    finish_preview(worker)
+    predictor.reset()
+    new = predictor.observe(.04, [-.02])
+    assert manager.update(state(.04), new, .02).reason == "goal_changed"
+    assert worker.request[0].generation > old_token.generation
+    np.testing.assert_array_equal(worker.request[2], np.full((21, 1), -.02))
+    finish_preview(worker)
+    assert manager.update(state(.24), new, .02).replanned
+    assert manager.active_goal is new
