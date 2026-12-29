@@ -7,7 +7,7 @@ bounds. Keep this implementation private to the known preview structure.
 
 import numpy as np
 from scipy import sparse
-from scipy.linalg import cho_solve_banded, cholesky_banded
+from scipy.linalg import cho_solve_banded, cholesky_banded, lstsq
 
 from ._banded import _gram_map, _predictor_corrector
 from .qp import QPResult
@@ -81,6 +81,9 @@ class _BandedPreview:
                 iterations += steps
             v = (self.d @ x).ravel()
             violation = self._violations(problem, v, dual)
+            if not pending.size and np.isinf(violation).any():
+                self._refine(problem, v, dual, np.flatnonzero(np.isinf(violation)))
+                violation = self._violations(problem, v, dual)
             active = violation > 1e-7
             active[pending] = True
             if not active.any():
@@ -99,6 +102,10 @@ class _BandedPreview:
         # from the barrier until the stationarity residual has decreased.
         s = np.maximum(1. if retry else 1e-4, np.vstack((upper - a, a - lower)))
         z = np.ones_like(s)
+        if retry:
+            # Large target offsets can make the first dual step enormous
+            # relative to unit multipliers and stall the line search.
+            z *= np.maximum(1., np.max(np.abs(g), axis=0))
         delta = 1e-10
 
         def factorize(weights):
@@ -113,9 +120,12 @@ class _BandedPreview:
             primal = np.vstack((a - upper, lower - a)) + s
             stationarity = self.h @ x + g + ct @ (z[:m] - z[m:])
             product = s * z
+            # Scale only the retry's internal stopping test. Both passes
+            # must still pass the original KKT checks in velocity space.
+            scale = np.maximum(1., np.max(np.abs(g), axis=0)) if retry else 1.
             done = ((np.sum(product, axis=0) < 1e-11)
                     & (np.max(np.abs(primal), axis=0) < 1e-9)
-                    & (np.max(np.abs(stationarity), axis=0) < 1e-9))
+                    & (np.max(np.abs(stationarity), axis=0) < 1e-9*scale))
             if done.any():
                 solution[:, active[done]] = x[:, done]
                 dual[:, active[done]] = z[:, done]
@@ -142,6 +152,27 @@ class _BandedPreview:
             x += step * dx
             s += step * ds
             z += step * dz
+
+    def _refine(self, problem, v, dual, columns):
+        """Restore strongly binding rows after differencing displacements.
+
+        A few ULPs of cancellation in slew can dominate the duality gap
+        with large multipliers. Project onto the associated velocity faces
+        and recheck the original problem. Never move a fixed last command.
+        """
+        joints, n = self.joints, self.d.shape[1]
+        rows = problem.constraint[::joints, ::joints][self.keep, :n]
+        hi = problem.upper.reshape(-1, joints)[self.keep]
+        lo = problem.lower.reshape(-1, joints)[self.keep]
+        above, below = np.split(dual, 2)
+        y = (above - below) / self.scale
+        for j in columns:
+            selected = np.abs(y[:, j]) > 1.
+            if selected.any():
+                u = v[j::joints][:n]
+                active = rows[selected].toarray()
+                bound = np.where(y[selected, j] > 0., hi[selected, j], lo[selected, j])
+                u += lstsq(active, bound - active @ u, lapack_driver="gelsy")[0]
 
     def _violations(self, problem, v, dual):
         """Maximum violation per joint, infinite without a valid KKT certificate."""
