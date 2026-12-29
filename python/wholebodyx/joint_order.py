@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .mpc import JointPlan, PlanResult
+from .mpc import JointPlan, JointTrajectory, PlanResult
 from .qp import QPResult, _real_qp_array
 from .types import JointLimits, LinearTask, RobotState, VelocityCommand, array
 from .wbc import ControlResult
@@ -174,8 +174,11 @@ class ReorderedPlanner:
         method = getattr(self.planner, "solve_trajectory", None)
         if not callable(method):
             raise TypeError("wrapped planner does not support solve_trajectory")
-        targets = _real_qp_array(targets, 2, "targets")
-        result = method(self.order.state_to_backend(state), self.order.to_backend(targets))
+        if isinstance(targets, JointTrajectory):
+            mapped = JointTrajectory(lambda stamp: self.order.to_backend(targets.sample(stamp)))
+        else:
+            mapped = self.order.to_backend(_real_qp_array(targets, 2, "targets"))
+        result = method(self.order.state_to_backend(state), mapped)
         return self._plan_result(result)
 
     def _plan_result(self, result):

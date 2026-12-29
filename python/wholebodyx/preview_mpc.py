@@ -5,8 +5,9 @@ from dataclasses import replace
 import numpy as np
 from scipy import sparse
 
-from .mpc import PlanResult, _JointMPC, _MPCSettings, _time_window
-from .qp import OSQPSolver, QPResult, _real_qp_array
+from .mpc import JointTrajectory, PlanResult, _JointMPC, _MPCSettings, _time_window
+from .qp import (OSQPSolver, QPResult, _OSQP_SOLVE, _immutable_matrix_key,
+                 _real_qp_array, _same_immutable_key, _validated_qp_solution)
 from .sparse_qp import _SparseFixedQP, _sparse_template_bytes
 from .types import array, positive
 
@@ -18,6 +19,11 @@ def _default_blocks(horizon):
     return (1,) * head + (3,) * count + ((tail,) if tail else ())
 
 
+def _suffix_sum(values):
+    """Multiply by the transpose of the unit lower triangular sum matrix."""
+    return np.cumsum(values[::-1], axis=0)[::-1]
+
+
 class _PreviewJointMPC(_JointMPC):
     """Condense q_1..q_N into a sequence of constant velocity blocks.
 
@@ -25,12 +31,19 @@ class _PreviewJointMPC(_JointMPC):
     JointPlan always contains every original interval, including held ones.
     """
 
-    def __init__(self, settings, solver, *, blocks=None, slew_weight=0., stop=False):
+    def __init__(self, settings, solver, *, blocks=None, slew_weight=0., stop=False,
+                 feedforward=False):
         self._settings = settings
-        self.solver = OSQPSolver() if solver is None else solver
+        self.solver = OSQPSolver(adaptive_rho_interval=100) if solver is None else solver
+        self._default_solver_token = None
+        self._increments = None
+        if solver is None:
+            self._default_solver_token = object()
+            self.solver._preview_owner = self._default_solver_token
         self._last_plan = None
         self._slew_weight = slew_weight
         self._stop = stop
+        self._feedforward = feedforward
         try:
             blocks = (1,) * self.horizon if blocks is None else tuple(blocks)
         except TypeError as exc:
@@ -50,7 +63,10 @@ class _PreviewJointMPC(_JointMPC):
     @property
     def fixed_matrix_bytes(self):
         """Storage for the fixed sparse QP matrices and reference map."""
-        return _sparse_template_bytes(self._template) + self._reference_map.nbytes
+        total = _sparse_template_bytes(self._template) + self._reference_map.nbytes
+        if self._increments is not None:
+            total += _sparse_template_bytes(self._increments)
+        return total
 
     def _prepare(self):
         n, m = self.horizon, len(self._blocks)
@@ -98,13 +114,27 @@ class _PreviewJointMPC(_JointMPC):
         return self._problem(state, goal)
 
     def formulate_trajectory(self, state, targets):
-        """Track N joint positions at stamp + dt through stamp + N*dt."""
-        targets = _real_qp_array(targets, 2, "targets")
-        if targets.shape != (self.horizon, state.q.size):
-            raise ValueError("targets must have one position per future knot")
-        return self._problem(state, targets)
+        """Track a JointTrajectory or an array of N future positions."""
+        initial = None
+        if isinstance(targets, JointTrajectory):
+            self.limits.check_state(state)
+            _time_window(state.stamp, self.dt, self.horizon)
+            start = 0 if self._feedforward else 1
+            # Snapshot each sample before evaluating the callback again.
+            knots = [targets.sample(state.stamp + i * self.dt)
+                     for i in range(start, self.horizon + 1)]
+            if any(q.shape != state.q.shape for q in knots):
+                raise ValueError("trajectory and state dimensions differ")
+            if self._feedforward:
+                initial = knots.pop(0)
+            targets = np.stack(knots)
+        else:
+            targets = _real_qp_array(targets, 2, "targets")
+            if targets.shape != (self.horizon, state.q.size):
+                raise ValueError("targets must have one position per future knot")
+        return self._problem(state, targets, initial)
 
-    def _problem(self, state, targets):
+    def _problem(self, state, targets, initial=None):
         self.limits.check_state(state)
         _time_window(state.stamp, self.dt, self.horizon)
         joints = state.q.size
@@ -116,6 +146,15 @@ class _PreviewJointMPC(_JointMPC):
                     gradient = self._goal_weights * error
                 else:
                     gradient = self._reference_map @ error
+                    if self._feedforward:
+                        # The Hessian for ||v - v_ref||² is unchanged.
+                        delta = np.diff(targets, axis=0)
+                        scale = self.control_weight / self.dt
+                        gradient[1:] -= scale * delta
+                        if initial is not None:
+                            gradient[0] -= scale * (targets[0] - initial)
+                        elif self.horizon > 1:
+                            gradient[0] -= scale * delta[0]
                 if self._slew_weight:
                     gradient[0] -= self._slew_weight * state.v
                 lower[self._position_rows].reshape(-1, joints)[:] -= state.q
@@ -135,13 +174,70 @@ class _PreviewJointMPC(_JointMPC):
         """Solve for the supplied future knots without modifying the targets."""
         return self._solve(state, self.formulate_trajectory(state, targets))
 
+    def _solve_increments(self, problem, warm):
+        """Use z = [v_0, v_1-v_0, ...] to turn tight slew rows into boxes."""
+        joints = self.limits.lower.size
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                if self._increments is None:
+                    # v = T z. Form T' H T and A T on just one temporal
+                    # block, using suffix sums instead of dense products.
+                    h = problem.hessian[::joints, ::joints].toarray()
+                    h = _suffix_sum(_suffix_sum(h.T).T)
+                    h = np.triu(h) + np.triu(h, 1).T
+                    a = problem.constraint[::joints, ::joints].toarray()
+                    constraint = sparse.kron(_suffix_sum(a.T).T, sparse.eye(joints), format="csc")
+                    self._increments = _SparseFixedQP.separable(h, joints, constraint)
+                gradient = _suffix_sum(problem.gradient.reshape(-1, joints)).ravel()
+                transformed = self._increments.problem(gradient, problem.lower, problem.upper)
+                if warm is not None:
+                    warm = np.r_[warm[:joints], warm[joints:] - warm[:-joints]]
+        except (ValueError, FloatingPointError) as exc:
+            return QPResult("error", detail=str(exc))
+        result = self.solver.solve(transformed, warm_start=warm)
+        if not result.success:
+            return result
+        velocities = np.cumsum(result.x.reshape(-1, joints), axis=0).ravel()
+        velocities.setflags(write=False)
+        return _validated_qp_solution(
+            velocities, problem.constraint, problem.lower, problem.upper,
+            iterations=result.iterations, detail="velocity increments",
+        )
+
+    def _solve_qp(self, problem, warm):
+        # Custom solvers and changed matrices always see the public model.
+        builtin = (
+            self.limits.acceleration is not None
+            and self._default_solver_token is not None
+            and type(self.solver) is OSQPSolver
+            and getattr(self.solver, "_preview_owner", None) is self._default_solver_token
+            and getattr(self.solver.solve, "__func__", None) is _OSQP_SOLVE
+            and _same_immutable_key(self._template._hessian_key, _immutable_matrix_key(problem.hessian))
+            and _same_immutable_key(self._template._constraint_key, _immutable_matrix_key(problem.constraint))
+        )
+        if not builtin:
+            return self.solver.solve(problem, warm_start=warm)
+        prefer_changes = (self.dt <= .02
+                          and np.any(self.dt * self.limits.acceleration <= .1 * self.limits.velocity))
+        if prefer_changes:
+            first = self._solve_increments(problem, warm)
+            if first.success:
+                return first
+            second = self.solver.solve(problem, warm_start=warm)
+        else:
+            first = self.solver.solve(problem, warm_start=warm)
+            if first.status not in ("iteration_limit", "error"):
+                return first
+            second = self._solve_increments(problem, warm)
+        return replace(second, iterations=first.iterations + second.iterations)
+
     def _solve(self, state, problem):
         warm = self._warm_velocities(state)
         if warm is not None:
             if len(self._blocks) < self.horizon:
                 warm = warm[self._starts]
             warm = warm.ravel()
-        result = self.solver.solve(problem, warm_start=warm)
+        result = self._solve_qp(problem, warm)
         if not result.success:
             return PlanResult(result)
         decision = np.asarray(result.x)
@@ -199,3 +295,17 @@ class StoppingJointMPC(_PreviewJointMPC):
                  terminal_weight=30., solver=None):
         settings = _MPCSettings(limits, horizon, dt, tracking_weight, control_weight, terminal_weight)
         super().__init__(settings, solver, stop=True)
+
+
+class FeedforwardJointMPC(_PreviewJointMPC):
+    """Penalize deviation from the average reference velocity on each interval.
+
+    JointTrajectory supplies the current position and all future knots.
+    For a future-only array, use the first available secant for interval 0,
+    or zero if there is only one knot. Constant goals have zero feedforward.
+    """
+
+    def __init__(self, limits, horizon=15, dt=.1, tracking_weight=10., control_weight=.1,
+                 terminal_weight=30., solver=None):
+        settings = _MPCSettings(limits, horizon, dt, tracking_weight, control_weight, terminal_weight)
+        super().__init__(settings, solver, feedforward=True)

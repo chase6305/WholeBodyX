@@ -2,7 +2,7 @@
 
 from importlib import import_module as _import_module
 
-from .mpc import JointMPC, JointPlan, PlanResult
+from .mpc import JointMPC, JointPlan, JointTrajectory, PlanResult
 from .qp import OSQPSolver, QPResult, QPSolver, QuadraticProgram
 from .runtime import MPCReferenceManager, ReferenceUpdate
 from .types import Controller, JointLimits, LinearTask, Planner, RobotState, VelocityCommand
@@ -24,7 +24,7 @@ _LAZY_EXPORTS = {
     "ContactSpec": ".contact",
     "HierarchicalWBC": ".task_wbc", "MinimaxWBC": ".task_wbc",
     "SmoothJointMPC": ".preview_mpc", "MoveBlockingMPC": ".preview_mpc",
-    "StoppingJointMPC": ".preview_mpc",
+    "StoppingJointMPC": ".preview_mpc", "FeedforwardJointMPC": ".preview_mpc",
     "SparseQuadraticProgram": ".sparse_qp", "SparseJointMPC": ".sparse_mpc",
     "CoMReferenceManager": ".centroidal_runtime", "CoMReferenceUpdate": ".centroidal_runtime",
     "CoMPlan": ".centroidal", "CoMPlanner": ".centroidal", "CoMPreviewMPC": ".centroidal",
@@ -56,7 +56,8 @@ __all__ = [
     "VelocitySession", "VelocityStep",
     "ContactSpec",
     "HierarchicalWBC", "MinimaxWBC",
-    "SmoothJointMPC", "MoveBlockingMPC", "StoppingJointMPC",
+    "SmoothJointMPC", "MoveBlockingMPC", "StoppingJointMPC", "FeedforwardJointMPC",
+    "JointTrajectory",
     "SparseQuadraticProgram", "SparseJointMPC",
     "TorqueCommandGate", "TorqueControlLoop", "TorqueCycleResult", "TorqueRobotBackend",
     "FixedContactSimulator",

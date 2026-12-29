@@ -5,11 +5,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from wholebodyx import JointLimits, JointMPC, OSQPSolver, QPResult, QuadraticProgram, RobotState
-from wholebodyx.preview_mpc import MoveBlockingMPC, SmoothJointMPC, StoppingJointMPC
+from wholebodyx import (FeedforwardJointMPC, JointLimits, JointMPC, JointTrajectory,
+                       MoveBlockingMPC, OSQPSolver, QPResult, QuadraticProgram, RobotState,
+                       SmoothJointMPC, StoppingJointMPC)
 
 
-PLANNERS = (SmoothJointMPC, MoveBlockingMPC, StoppingJointMPC)
+PLANNERS = (SmoothJointMPC, MoveBlockingMPC, StoppingJointMPC, FeedforwardJointMPC)
 LIMITS = JointLimits([-1., -2.], [1., 2.], [1., .7], [3., 2.])
 STATE = RobotState([.92, -.4], [.12, -.2], 5.)
 
@@ -30,6 +31,9 @@ def reference_qp(planner, state, targets):
     if isinstance(planner, SmoothJointMPC):
         h += planner.slew_weight * (changes.T @ changes)
         g -= planner.slew_weight * changes.T @ prior
+    if isinstance(planner, FeedforwardJointMPC):
+        velocities = np.diff(targets, axis=0) / planner.dt
+        g -= planner.control_weight * np.vstack((velocities[0], velocities)).ravel()
     limits = planner.limits
     rows = [eye, dynamics]
     bound = np.tile(limits.velocity, n)
@@ -195,3 +199,100 @@ def test_complex_goals_are_rejected_before_lossy_conversion(kind):
         planner.solve(STATE, np.zeros(2, dtype=complex))
     with pytest.raises(ValueError, match="real"):
         planner.solve_trajectory(STATE, np.zeros((15, 2), dtype=complex))
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+def test_trajectory_samples_at_absolute_future_knots_and_snapshots_reused_buffer(kind):
+    buffer = np.empty(2)
+    visits = []
+
+    def position(stamp):
+        visits.append(stamp)
+        buffer[:] = (stamp / 10., -stamp / 20.)
+        return buffer
+
+    planner = kind(LIMITS, horizon=5, dt=.07)
+    callback = JointTrajectory(position)
+    problem = planner.formulate_trajectory(STATE, callback)
+    future = STATE.stamp + np.arange(1, 6) * .07
+    expected = planner.formulate_trajectory(STATE, np.c_[future / 10., -future / 20.])
+    np.testing.assert_allclose(problem.gradient, expected.gradient, atol=1e-12)
+    np.testing.assert_allclose(visits, np.r_[STATE.stamp, future] if kind is FeedforwardJointMPC else future)
+    assert not callback.sample(STATE.stamp).flags.writeable
+
+
+def test_zero_cost_motion_is_exact_when_reference_secants_are_feasible():
+    planner = FeedforwardJointMPC(JointLimits([-2.], [2.], [1.], [2.]), horizon=6, dt=.1)
+    state = RobotState([0.], [0.], 2.)
+    trajectory = JointTrajectory(lambda t: [.5 * (t - 2.)**2])
+    reply = planner.solve_trajectory(state, trajectory)
+    np.testing.assert_allclose(reply.plan.velocities[:, 0], .05 + np.arange(6)*.1, atol=1e-7)
+    np.testing.assert_allclose(reply.plan.positions[:, 0], .5 * (np.arange(7)*.1)**2, atol=1e-7)
+
+
+def test_one_interval_feedforward_requires_a_current_reference_sample():
+    planner = FeedforwardJointMPC(JointLimits([-1.], [1.], [1.]), horizon=1)
+    state = RobotState([0.], [0.])
+    reply = planner.solve_trajectory(state, JointTrajectory(lambda t: [.5*t]))
+    np.testing.assert_allclose(reply.plan.velocities, [[.5]], atol=1e-7)
+    point = planner.solve(state, [.05])
+    future_only = planner.solve_trajectory(state, [[.05]])
+    np.testing.assert_allclose(future_only.plan.velocities, point.plan.velocities, atol=1e-7)
+    assert point.plan.velocities[0, 0] < .5
+
+
+def test_trajectory_invalid_shape_clock_and_complex_samples_fail_before_solve():
+    with pytest.raises(TypeError, match="callable"):
+        JointTrajectory(None)
+    for stamp in [np.nan, np.inf, -.1]:
+        with pytest.raises(ValueError, match="stamp"):
+            JointTrajectory(lambda t: [0.]).sample(stamp)
+    planner = SmoothJointMPC(LIMITS)
+    for bad in ([1.], [1., 2j], [1., np.inf], [[1., 2.]]):
+        with pytest.raises(ValueError):
+            planner.solve_trajectory(STATE, JointTrajectory(lambda t: bad))
+    assert planner._last_plan is None
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+def test_tight_slew_coordinate_change_returns_original_block_velocities(kind):
+    planner = kind(LIMITS, horizon=10, dt=.02)
+    initial_bytes = planner.fixed_matrix_bytes
+    targets = np.linspace([.93, -.35], [.65, -.7], planner.horizon)
+    result = planner.solve_trajectory(STATE, targets)
+    assert result.solver.success and result.solver.detail == "velocity increments"
+    assert planner.fixed_matrix_bytes > initial_bytes
+    expected = reference_qp(planner, STATE, targets)
+    np.testing.assert_allclose(result.plan.velocities, expected, atol=2e-6)
+    repeated = np.repeat(result.solver.x.reshape(-1, 2), planner.block_lengths, axis=0)
+    np.testing.assert_array_equal(repeated, result.plan.velocities)
+    problem = planner.formulate_trajectory(STATE, targets)
+    values = problem.constraint @ result.solver.x
+    assert np.all(values >= problem.lower - 1e-6) and np.all(values <= problem.upper + 1e-6)
+
+
+def test_explicit_solver_and_solve_hooks_only_see_public_velocity_formulation(monkeypatch):
+    for solver in (None, OSQPSolver()):
+        planner = SmoothJointMPC(LIMITS, dt=.02, solver=solver)
+        public = planner.formulate(STATE, [.8, -.2])
+        captured = []
+
+        def fail(qp, warm_start):
+            captured.append(qp)
+            return QPResult("iteration_limit")
+
+        monkeypatch.setattr(planner.solver, "solve", fail)
+        result = planner.solve(STATE, [.8, -.2])
+        assert result.plan is None and result.solver.status == "iteration_limit"
+        assert len(captured) == 1 and planner._increments is None
+        np.testing.assert_array_equal(captured[0].gradient, public.gradient)
+        np.testing.assert_array_equal(captured[0].constraint.toarray(), public.constraint.toarray())
+
+
+def test_increment_failure_retries_original_model_and_counts_both_attempts(monkeypatch):
+    planner = MoveBlockingMPC(LIMITS, dt=.02)
+    monkeypatch.setattr(planner, "_solve_increments", lambda *args: QPResult("iteration_limit", iterations=37))
+    result = planner.solve(STATE, [.8, -.2])
+    assert result.plan is not None and result.solver.iterations > 37
+    np.testing.assert_allclose(result.plan.velocities,
+                               reference_qp(planner, STATE, np.tile([.8, -.2], (15, 1))), atol=2e-6)

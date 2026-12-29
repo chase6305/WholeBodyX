@@ -399,3 +399,37 @@ def test_h1_amplitude_and_march_feedforward():
     for stamp in (0., .3, .6, .7, 2., 3., 4., 4.7, 6., 6.3, 6.6, 7., 8.):
         derivative = (session.goal(stamp + 1e-7) - session.goal(stamp - 1e-7)) / 2e-7
         np.testing.assert_allclose(session.goal_velocity(stamp), derivative, atol=2e-6)
+
+
+def test_control_strategies_compare_conflict_and_full_resolution_plans():
+    results = example("control_strategies").run()
+    velocities = results["conflict_velocity_rad_s"]
+    assert velocities["python"] == pytest.approx(.6, abs=1e-6)
+    assert velocities["hierarchical"] == pytest.approx(1.)
+    assert velocities["minimax"] == pytest.approx(1/3)
+    summaries = results["tracking"]
+    assert summaries["blocked"]["decisions"] < summaries["full"]["decisions"]
+    assert summaries["smooth"]["delta_v_rms_rad_s"] < summaries["full"]["delta_v_rms_rad_s"]
+    assert summaries["stopping"]["peak_terminal_rad_s"] == 0.
+    assert summaries["feedforward"]["joint_rms_rad"] < 1e-5
+    for metrics in summaries.values():
+        assert metrics["replans"] == 40
+        assert metrics["peak_speed_rad_s"] <= 1. + 1e-6
+        assert metrics["peak_acceleration_rad_s2"] <= 4. + 1e-6
+
+
+@pytest.mark.parametrize("motion", ["march", "pickup"])
+def test_h1_known_motion_preview_reuses_references_and_settles(motion):
+    pytest.importorskip("pinocchio")
+    module = example("h1_mpc_wbc")
+    if not module.DEFAULT_URDF.is_file():
+        pytest.skip("external H1 asset is not present")
+    result = module.run(backend="hierarchical", motion=motion, preview=True)
+    assert result["mpc_backend"] == "feedforward" and result["replans"] == 80
+    assert result["max_constraint_violation"] <= 1e-6
+    assert result["final_joint_error_rad"] < 1e-5
+    if motion == "march":
+        assert result["max_foot_error_m"] < .02
+    else:
+        assert result["object_attached"] and result["object_lift_m"] > .2
+        assert result["max_foot_error_m"] < .001

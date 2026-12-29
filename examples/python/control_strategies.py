@@ -1,0 +1,86 @@
+"""Compare task conflicts and joint previews using only the core dependencies."""
+
+import argparse
+import json
+
+import numpy as np
+
+from wholebodyx import (BackendRegistry, JointLimits, JointTrajectory, LinearTask,
+                       RobotState, VelocitySession)
+from wholebodyx.experiments import INITIAL_Q
+from wholebodyx.model import PlanarDualArm
+from wholebodyx.simulation import JointIntegrator
+
+
+def task_conflict():
+    """Two tasks request opposite velocities on the same joint."""
+    registry = BackendRegistry()
+    limits = JointLimits([-2.], [2.], [1.])
+    state = RobotState([0.], [0.])
+    tasks = [LinearTask([[1.]], [1.], 4.), LinearTask([[1.]], [-1.])]
+    commands = {}
+    for name in ("python", "hierarchical", "minimax"):
+        controller = registry.create_controller(name, limits)
+        result = controller.step(state, tasks, .02)
+        if result.command is None:
+            raise RuntimeError(result.solver.detail)
+        commands[name] = float(result.command.velocity[0])
+    return commands
+
+
+def position_at(stamp):
+    # Both arms sweep out and back. Hold still beyond the final target.
+    phase = min(stamp, 4.) * np.pi / 2.
+    sweep = 1. - np.cos(phase * np.array([1., 2., 3.]))
+    offset = np.array([.24, -.18, .10]) * sweep
+    return np.asarray(INITIAL_Q) + np.r_[offset, -offset]
+
+
+def track(name, controller_name):
+    model = PlanarDualArm()
+    dt, horizon = .02, 20
+    driver = JointIntegrator(model.limits, RobotState(INITIAL_Q, np.zeros(6)), control_dt=dt)
+    registry = BackendRegistry()
+    controller = registry.create_controller(controller_name, model.limits)
+    if name == "full":
+        # A position-only preview with one free command per interval.
+        planner = registry.create_planner("blocked", model.limits, dt=dt, horizon=horizon,
+                                          block_lengths=(1,) * horizon)
+    else:
+        planner = registry.create_planner(name, model.limits, dt=dt, horizon=horizon)
+    session = VelocitySession(model, driver, controller, dt, planner=planner)
+    session.reset()
+    trajectory = JointTrajectory(position_at)
+    errors, commands, terminal = [], [np.zeros(6)], []
+    for _ in range(200):
+        step = session.step(trajectory)
+        state = driver.read()
+        errors.append(state.q - trajectory.sample(state.stamp))
+        commands.append(state.v)
+        if step.reference.replanned:
+            terminal.append(np.max(np.abs(session.plan.velocities[-1])))
+    changes = np.diff(commands, axis=0)
+    return {
+        "decisions": len(planner.block_lengths) * 6,
+        "replans": len(terminal),
+        "joint_rms_rad": float(np.sqrt(np.mean(np.square(errors)))),
+        "delta_v_rms_rad_s": float(np.sqrt(np.mean(changes**2))),
+        "peak_terminal_rad_s": float(max(terminal)),
+        "peak_speed_rad_s": float(np.max(np.abs(commands))),
+        "peak_acceleration_rad_s2": float(np.max(np.abs(changes)) / dt),
+    }
+
+
+def run(backend="python"):
+    names = ("full", "smooth", "blocked", "stopping", "feedforward")
+    return {
+        "conflict_velocity_rad_s": task_conflict(),
+        "tracking_wbc": backend,
+        "tracking": {name: track(name, backend) for name in names},
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=BackendRegistry().names("controller"), default="python")
+    print(json.dumps(run(parser.parse_args().backend), indent=2, allow_nan=False))

@@ -97,7 +97,7 @@ def test_preview_and_priority_cli_choices_are_role_specific(tmp_path):
 
 
 def test_doctor_exercises_all_task_and_preview_backends(tmp_path):
-    planners = ["smooth", "blocked", "stopping"]
+    planners = ["smooth", "blocked", "stopping", "feedforward"]
     controllers = ["hierarchical", "minimax"]
     result = invoke(tmp_path, "doctor", "--require", *planners, *controllers)
     assert result.returncode == 0, result.stderr

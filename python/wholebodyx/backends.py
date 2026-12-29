@@ -43,6 +43,11 @@ def _stopping_planner(limits, **settings):
     return StoppingJointMPC(limits, **settings)
 
 
+def _feedforward_planner(limits, **settings):
+    from .preview_mpc import FeedforwardJointMPC
+    return FeedforwardJointMPC(limits, **settings)
+
+
 def _hierarchical_controller(limits):
     from .task_wbc import HierarchicalWBC
     return HierarchicalWBC(limits)
@@ -89,6 +94,7 @@ _BUILTINS = {
     "smooth": _Backend(None, _smooth_planner, None),
     "blocked": _Backend(None, _blocked_planner, None),
     "stopping": _Backend(None, _stopping_planner, None),
+    "feedforward": _Backend(None, _feedforward_planner, None),
     "hierarchical": _Backend(_hierarchical_controller, None, None),
     "minimax": _Backend(_minimax_controller, None, None),
 }
@@ -153,13 +159,13 @@ class BackendRegistry:
             return tuple(s.name for s in self.status() if s.available and getattr(s, role))
         return tuple(name for name, backend in self._backends.items() if getattr(backend, role) is not None)
 
-    def _create(self, name, limits, role):
+    def _create(self, name, limits, role, **settings):
         if name not in self._backends:
             raise ValueError(f"unknown backend: {name}")
         factory = getattr(self._backends[name], role)
         if factory is None:
             raise ValueError(f"backend {name!r} does not provide a {role}")
-        instance = factory(limits)
+        instance = factory(limits, **settings)
         methods = ("reset", "step" if role == "controller" else "solve")
         if not all(callable(getattr(instance, method, None)) for method in methods):
             raise TypeError(f"backend {name!r} must implement {role} methods: {', '.join(methods)}")
@@ -168,5 +174,6 @@ class BackendRegistry:
     def create_controller(self, name, limits) -> Controller:
         return self._create(name, limits, "controller")
 
-    def create_planner(self, name, limits) -> Planner:
-        return self._create(name, limits, "planner")
+    def create_planner(self, name, limits, **settings) -> Planner:
+        """Pass explicitly requested settings to the selected planner factory."""
+        return self._create(name, limits, "planner", **settings)

@@ -2,12 +2,13 @@
 
 from dataclasses import dataclass
 from math import isfinite, ulp
+from typing import Callable
 from weakref import ref
 
 import numpy as np
 from scipy import sparse
 
-from .qp import OSQPSolver, QPResult, _OSQP_SOLVE, _immutable, _validated_qp_solution
+from .qp import OSQPSolver, QPResult, _OSQP_SOLVE, _immutable, _real_qp_array, _validated_qp_solution
 from .sparse_qp import _SparseFixedQP, _sparse_template_bytes
 from .types import JointLimits, array, positive
 
@@ -107,6 +108,27 @@ class _MPCSettings:
                 object.__setattr__(limits, name, _immutable(getattr(limits, name)))
         object.__setattr__(self, "limits", limits)
         _time_window(0.0, self.dt, self.horizon)
+
+
+@dataclass(frozen=True, eq=False)
+class JointTrajectory:
+    """A time-indexed joint position reference for synchronous preview.
+
+    Keep the same instance while following one trajectory. A new instance
+    requests an immediate replan, even when the function object is reused.
+    The sampler receives absolute state time, in seconds.
+    """
+
+    position_at: Callable[[float], np.ndarray]
+
+    def __post_init__(self):
+        if not callable(self.position_at):
+            raise TypeError("position_at must be callable")
+
+    def sample(self, stamp):
+        if not isfinite(stamp) or stamp < 0:
+            raise ValueError("invalid trajectory stamp")
+        return _real_qp_array(self.position_at(float(stamp)), 1, "trajectory position")
 
 
 @dataclass(frozen=True)

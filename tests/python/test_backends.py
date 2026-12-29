@@ -223,7 +223,7 @@ def test_scenario_switch_rolls_back_when_new_component_reset_fails(component, ex
     assert session.steps == 1
 
 @pytest.mark.parametrize("controller", ["hierarchical", "minimax"])
-@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping"])
+@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward"])
 def test_task_and_preview_backends_compose_without_changing_defaults(controller, planner):
     registry = BackendRegistry()
     assert controller not in registry.names("planner")
@@ -236,3 +236,12 @@ def test_task_and_preview_backends_compose_without_changing_defaults(controller,
     session.reset()
     session.step()
     assert session.plan is not None
+
+
+def test_planner_factory_forwards_explicit_strategy_settings():
+    registry = BackendRegistry()
+    limits = TrackingSession(mode="WBC").model.limits
+    planner = registry.create_planner("smooth", limits, horizon=7, dt=.02, slew_weight=.35)
+    assert (planner.horizon, planner.dt, planner.slew_weight) == (7, .02, .35)
+    other = registry.create_planner("smooth", limits)
+    assert other.dt == .1 and other.horizon == 15 and other.slew_weight == 1.

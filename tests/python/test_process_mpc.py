@@ -32,7 +32,7 @@ def receive(worker, timeout=10.):
 
 
 @pytest.mark.parametrize("backend", [
-    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping",
+    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping", "feedforward",
 ])
 def test_spawned_backend_returns_validated_current_request_and_closes(backend):
     if backend.startswith("native"):

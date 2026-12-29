@@ -215,3 +215,15 @@ def test_optional_operations_reject_incompatible_wrapped_types():
         ReorderedController(KinematicWBC(limits()), order()).step_levels(state, [], .1)
     with pytest.raises(TypeError, match="solve_trajectory"):
         ReorderedPlanner(JointMPC(limits()), order()).solve_trajectory(state, np.zeros((15, 3)))
+
+
+def test_time_indexed_reference_is_mapped_per_sample():
+    from wholebodyx import FeedforwardJointMPC, JointTrajectory
+
+    names = order()
+    state = RobotState([0.]*3, [0.]*3)
+    path = JointTrajectory(lambda t: [.05*t, -.15*t, .1*t**2])
+    inner = FeedforwardJointMPC(names.limits_to_backend(limits()), horizon=4)
+    result = ReorderedPlanner(inner, names).solve_trajectory(state, path)
+    expected = np.stack([path.sample(i*.1) for i in range(5)])
+    np.testing.assert_allclose(result.plan.positions, expected, atol=2e-7)

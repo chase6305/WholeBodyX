@@ -212,3 +212,21 @@ def test_urdf_pipeline_combines_cartesian_tasks_mpc_and_reordered_backend(backen
     assert report["final_position_error_m"] < 1e-4
     assert report["final_orientation_error_rad"] < 1e-4
     assert report["max_constraint_violation"] <= 1e-6
+
+
+def test_scheduled_trajectory_and_driver_share_one_clock_and_one_state_read():
+    from wholebodyx import FeedforwardJointMPC, HierarchicalWBC, JointTrajectory
+
+    model, driver = setup(2)
+    controller = HierarchicalWBC(model.limits)
+    planner = FeedforwardJointMPC(model.limits, horizon=10, dt=.02)
+    session = VelocitySession(model, driver, controller, planner=planner)
+    session.reset()
+    reference = JointTrajectory(lambda t: [.25*t**2, -.5*t**2])
+    updates = [session.step(reference) for _ in range(20)]
+    assert driver.reads == driver.writes == 20
+    assert sum(u.reference.replanned for u in updates) == 4
+    np.testing.assert_allclose(driver._state.q, reference.sample(.4), atol=2e-6)
+    with pytest.raises(RuntimeError, match="MPC"):
+        session.step(JointTrajectory(lambda t: [np.nan, 0.]))
+    assert driver.writes == 20 and driver.stops == 1 and session.plan is None

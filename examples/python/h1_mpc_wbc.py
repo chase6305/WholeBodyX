@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from wholebodyx import BackendRegistry, JointLimits, MPCReferenceManager, RobotState
+from wholebodyx import BackendRegistry, JointLimits, JointTrajectory, MPCReferenceManager, RobotState
 from wholebodyx.model import PinocchioModel
 from wholebodyx.simulation import JointIntegrator
 from wholebodyx.tasks import FramePoseTask, PostureTask, _linearize_frame_poses
@@ -25,7 +25,7 @@ GRASP_FRAME = ARMS[1]
 class H1Session:
     dt = .02
 
-    def __init__(self, urdf=DEFAULT_URDF, mode="mpc", backend="python", mpc_backend=None, motion="arms", amplitude=1.25):
+    def __init__(self, urdf=DEFAULT_URDF, mode="mpc", backend="python", mpc_backend=None, motion="arms", amplitude=1.25, preview=False):
         if mode not in ("mpc", "wbc"):
             raise ValueError("mode must be mpc or wbc")
         self.urdf, self.mode = Path(urdf).resolve(), mode
@@ -33,6 +33,9 @@ class H1Session:
             raise ValueError("motion must be arms, bow, pickup or march")
         if not np.isfinite(amplitude) or not .5 <= amplitude <= 1.4:
             raise ValueError("amplitude must be between 0.5 and 1.4")
+        if preview and mode != "mpc":
+            raise ValueError("preview requires MPC mode")
+        self.preview = preview
         self.amplitude = float(amplitude)
         self.motion = motion
         self.model = PinocchioModel(self.urdf)
@@ -46,9 +49,18 @@ class H1Session:
         self.limits = JointLimits(bounds.lower, bounds.upper, np.minimum(bounds.velocity, velocity_cap), np.full(19, acceleration_cap))
         registry = BackendRegistry()
         self.controller = registry.create_controller(backend, self.limits)
-        self.mpc_backend = mpc_backend or registry.default_planner(backend)
-        self.manager = (MPCReferenceManager(registry.create_planner(self.mpc_backend, self.limits), self.limits)
-                        if mode == "mpc" else None)
+        self._hierarchical = backend == "hierarchical"
+        self.mpc_backend = mpc_backend or ("feedforward" if preview else registry.default_planner(backend))
+        self.manager = None
+        self.trajectory = JointTrajectory(self.goal) if preview else None
+        if mode == "mpc":
+            # With preview, align the prediction and command grids while
+            # keeping the existing 100 ms periodic replanning cadence.
+            settings = {"dt": self.dt} if preview else {}
+            planner = registry.create_planner(self.mpc_backend, self.limits, **settings)
+            if preview and not callable(getattr(planner, "solve_trajectory", None)):
+                raise ValueError("preview requires a trajectory-capable MPC backend")
+            self.manager = MPCReferenceManager(planner, self.limits)
         self.reset()
 
     def reset(self):
@@ -133,7 +145,9 @@ class H1Session:
     def goal(self, stamp):
         q = np.zeros(19)
         if self.motion == "march":
-            return self.march_target(stamp)
+            # The viewer resets between 8 s runs. Hold the last reference
+            # at the end of this run instead of anticipating the next one.
+            return self.march_target(min(stamp, 8.) if self.preview else stamp)
         if self.motion in ("bow", "pickup"):
             # Cubic easing gives zero target velocity at the start/end of
             # each bend. The solver still enforces velocity and slew bounds.
@@ -190,7 +204,8 @@ class H1Session:
         goal = self.goal(state.stamp)
         qref, vref, reason = goal, self.goal_velocity(state.stamp), "disabled"
         if self.manager is not None:
-            update = self.manager.update(state, goal, self.dt)
+            reference = self.trajectory if self.preview else goal
+            update = self.manager.update(state, reference, self.dt)
             if not update.success:
                 raise RuntimeError(f"MPC failed: {update.solver}")
             qref, vref, reason = update.position, update.velocity, update.reason
@@ -209,7 +224,12 @@ class H1Session:
             frame_tasks.append(FramePoseTask(frame, target, weight=10., feedforward=twist))
         tasks.extend(_linearize_frame_poses(self.model, state, frame_tasks))
         start = time.perf_counter()
-        result = self.controller.step(state, tasks, self.dt)
+        if self._hierarchical:
+            # Both feet share priority, followed by both arms and posture.
+            split = 1 + len(ARMS)
+            result = self.controller.step_levels(state, [tasks[split:], tasks[1:split], tasks[:1]], self.dt)
+        else:
+            result = self.controller.step(state, tasks, self.dt)
         elapsed = (time.perf_counter() - start) * 1000
         if not result.solver.success or result.command is None:
             raise RuntimeError(f"WBC failed: {result.solver}")
@@ -266,10 +286,10 @@ class H1Session:
         return row
 
 
-def run(urdf=DEFAULT_URDF, mode="mpc", backend="python", mpc_backend=None, steps=400, csv_path=None, motion="arms", amplitude=1.25):
+def run(urdf=DEFAULT_URDF, mode="mpc", backend="python", mpc_backend=None, steps=400, csv_path=None, motion="arms", amplitude=1.25, preview=False):
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ValueError("steps must be a positive integer")
-    session = H1Session(urdf, mode, backend, mpc_backend, motion, amplitude)
+    session = H1Session(urdf, mode, backend, mpc_backend, motion, amplitude, preview)
     stream = None
     try:
         if csv_path is not None:
@@ -295,14 +315,14 @@ def run(urdf=DEFAULT_URDF, mode="mpc", backend="python", mpc_backend=None, steps
                 object_lift_m=row["object_lift_m"],
                 duration_s=row["time"], final_joint_error_rad=row["joint_error_rad"],
                 max_foot_error_m=session.max_foot_error, max_constraint_violation=session.max_violation,
-                replans=session.replans, backend=backend, mpc_backend=session.mpc_backend)
+                replans=session.replans, backend=backend, mpc_backend=session.mpc_backend, preview=preview)
 
 
-def view(urdf, mode, backend, mpc_backend, host, port, motion="arms", autoplay=True, loop=True, amplitude=1.25):
+def view(urdf, mode, backend, mpc_backend, host, port, motion="arms", autoplay=True, loop=True, amplitude=1.25, preview=False):
     import trimesh
     import viser
 
-    session = H1Session(urdf, mode, backend, mpc_backend, motion, amplitude)
+    session = H1Session(urdf, mode, backend, mpc_backend, motion, amplitude, preview)
     server = viser.ViserServer(host=host, port=port)
     try:
         server.scene.set_up_direction("+z")
@@ -422,6 +442,8 @@ if __name__ == "__main__":
     registry = BackendRegistry()
     parser.add_argument("--backend", choices=registry.names("controller"), default="python")
     parser.add_argument("--mpc-backend", choices=registry.names("planner"))
+    parser.add_argument("--preview", action="store_true",
+                        help="Preview the scheduled motion on the 20 ms grid (default planner: feedforward)")
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--viewer", action="store_true")
@@ -436,6 +458,6 @@ if __name__ == "__main__":
         if args.csv is not None or args.steps != 400:
             parser.error("--csv and --steps are headless-only")
         view(args.urdf, args.mode, args.backend, args.mpc_backend, args.host, args.port, args.motion,
-             args.autoplay, args.loop, args.amplitude)
+             args.autoplay, args.loop, args.amplitude, args.preview)
     else:
-        print(json.dumps(run(args.urdf, args.mode, args.backend, args.mpc_backend, args.steps, args.csv, args.motion, args.amplitude), indent=2))
+        print(json.dumps(run(args.urdf, args.mode, args.backend, args.mpc_backend, args.steps, args.csv, args.motion, args.amplitude, args.preview), indent=2))
