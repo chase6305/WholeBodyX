@@ -29,9 +29,11 @@ class _BandedNewton:
         # Time invariance lets us use the final interval as a template.
         # Earlier intervals simply drop columns preceding the first input.
         edges = len(planner.normals)
+        self.capture_count = planner._capture_count
         a = planner.problem._constraint
         rows = np.vstack((a[2*n-2:2*n, -8:], a[8*n-6:8*n, -8:],
-                          a[10*n-2:10*n, -8:], a[-5*edges:, -8:]))
+                          a[10*n-2:10*n, -8:], planner._zmp_rows[-4*edges:, -8:],
+                          a[-edges:, -8:]))
         local = rows @ np.kron(difference[-4:, -4:], np.eye(2))
         # Store each row's outer product in LAPACK lower-band order,
         # grouped by the four possible offsets from the current time.
@@ -39,15 +41,19 @@ class _BandedNewton:
         packed = np.zeros((len(rows), 8, 8))
         packed[:, j, i-j] = local[:, i] * local[:, j]
         self.stage = packed[:-edges].reshape(-1, 64)
-        self.terminal = packed[-edges:].reshape(-1, 64)
+        self.capture = packed[-edges:].reshape(-1, 64)
 
     def normal_matrix(self, weights):
         n = len(self.cost)
-        edges = len(self.terminal)
+        edges = len(self.capture)
+        split = len(weights) - self.capture_count * edges
         by_time = np.hstack((weights[:2*n].reshape(n, 2), weights[2*n:8*n].reshape(n, 6),
-                             weights[8*n:10*n].reshape(n, 2), weights[10*n:-edges].reshape(n, -1)))
+                             weights[8*n:10*n].reshape(n, 2), weights[10*n:split].reshape(n, -1)))
         blocks = by_time @ self.stage
-        blocks[-1] += weights[-edges:] @ self.terminal
+        if self.capture_count == 1:
+            blocks[-1] += weights[split:] @ self.capture
+        else:
+            blocks += weights[split:].reshape(n, edges) @ self.capture
         blocks = blocks.reshape(n, 4, 2, 8)
         band = self.cost.copy()
         for lag in range(4):
@@ -97,12 +103,13 @@ class _PreviewCoordinates:
         factor = planner._unconstrained_factor[::2, ::2]
         self.transform = solve_triangular(factor, np.eye(n))
         capture = np.array([1., np.sqrt(planner.height / planner.gravity), 0.])
+        capture_states = planner.state_control if planner.capture_reserve else planner.state_control[-1]
         # One axis of each jerk, velocity and acceleration row, followed
-        # by one planar point for each ZMP control and terminal capture.
+        # by one planar point for each ZMP control and capture point.
         self.pairs = 5 * n
         self.mapping = np.vstack((
             np.eye(n), planner.v_control, planner.state_control[:, 2],
-            planner.z_control, capture @ planner.state_control[-1],
+            planner.z_control, capture @ capture_states,
         )) @ self.transform
         self.normals = planner.normals
         nx, ny = self.normals.T

@@ -133,7 +133,7 @@ def worker(args):
                 )
                 band = getattr(coordinates, 'band', None)
                 band_bytes = 0 if band is None else sum(
-                    value.nbytes for value in (band.change, band.cost, band.stage, band.terminal)
+                    value.nbytes for value in vars(band).values() if isinstance(value, np.ndarray)
                 )
                 report['results'].append(dict(horizon=n, mode=mode, initialization_ms=initialization_ms,
                     first_call_us=first_call_us, accepted=accepted, rejected=len(rejections),

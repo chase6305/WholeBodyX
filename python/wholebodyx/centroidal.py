@@ -105,10 +105,21 @@ class _PreviewSettings:
     velocity_limit: float
     acceleration_limit: float
     jerk_limit: float
+    capture_reserve: float
     unconstrained_fast_path: bool
 
 
 class CoMPreviewMPC:
+    """Plan planar CoM motion with continuous ZMP bounds.
+
+    With capture_reserve=0, constrain the capture point at the terminal
+    knot only. A positive reserve in metres additionally insets the capture
+    polygon and applies it at every predicted knot, excluding the measured
+    initial state. This can make an otherwise feasible preview infeasible.
+    """
+
+    capture_reserve = property(lambda self: self._settings.capture_reserve)
+    _capture_count = property(lambda self: self.horizon if self.capture_reserve else 1)
     horizon = property(lambda self: self._settings.horizon)
     dt = property(lambda self: self._settings.dt)
     height = property(lambda self: self._settings.height)
@@ -131,6 +142,7 @@ class CoMPreviewMPC:
         gravity=9.81,
         *,
         unconstrained_fast_path=True,
+        capture_reserve=0.0,
     ):
         points = array(support_points, 2, "support points")
         if (
@@ -146,6 +158,10 @@ class CoMPreviewMPC:
                 raise ValueError("MPC height, timing and bounds must be finite and positive")
         if not np.isfinite(margin) or margin < 0:
             raise ValueError("support margin must be nonnegative")
+        if (isinstance(capture_reserve, (bool, np.bool_))
+                or not isinstance(capture_reserve, (int, float, np.integer, np.floating))
+                or not np.isfinite(float(capture_reserve)) or capture_reserve < 0):
+            raise ValueError("capture reserve must be finite and nonnegative")
         if not isinstance(unconstrained_fast_path, bool):
             raise ValueError("unconstrained_fast_path must be boolean")
         hull = ConvexHull(points)
@@ -160,6 +176,7 @@ class CoMPreviewMPC:
             float(velocity_limit),
             float(acceleration_limit),
             float(jerk_limit),
+            float(capture_reserve),
             unconstrained_fast_path,
         )
         self.solver = OSQPSolver(eps_abs=1e-7, eps_rel=1e-7, max_iter=50000)
@@ -241,18 +258,24 @@ class CoMPreviewMPC:
         self.capture_start = capture @ self.state_start[-1]
         self.capture_control = np.kron((capture @ self.state_control[-1])[None], self.normals)
         edges = len(self.normals)
-        constraint = np.empty((10 * n + (4 * n + 1) * edges, 2 * n))
+        capture_row = (10 + 4 * edges) * n
+        constraint = np.empty((capture_row + self._capture_count * edges, 2 * n))
         constraint[:2*n] = np.eye(2 * n)
         constraint[2*n:8*n] = planar_map(self.v_control)
         constraint[8*n:10*n] = self.acceleration_map
-        # Write kron(z_control, normals) into the final row block directly.
-        support = constraint[10*n:-edges].reshape(4*n, edges, n, 2)
+        # Write kron(z_control, normals) into the support block directly.
+        support = constraint[10*n:capture_row].reshape(4*n, edges, n, 2)
         for axis in range(2):
             np.multiply(self.z_control[:, None, :], self.normals[None, :, axis, None],
                         out=support[..., axis])
-        constraint[-edges:] = self.capture_control
+        if self.capture_reserve:
+            # Keep the original terminal rows at the end of the matrix.
+            self._capture_starts = capture @ self.state_start
+            constraint[capture_row:] = np.kron(capture @ self.state_control, self.normals)
+        else:
+            constraint[-edges:] = self.capture_control
         self.problem = _FixedQP(hessian / 1000.0, constraint)
-        self._zmp_rows = self.problem._constraint[10*n:-edges]
+        self._zmp_rows = self.problem._constraint[10*n:capture_row]
         self.__dict__.pop("zmp_map", None)
         self._unconstrained_factor = None
         self._coordinates = None
@@ -299,13 +322,18 @@ class CoMPreviewMPC:
             zmp[:-1] + 2 * dt / 3 * slope + dt**2 / 6 * a,
         ))
         velocity_controls = np.concatenate((states[:, 1], v + dt / 2 * a))
-        capture = states[-1, 0] + np.sqrt(h) * states[-1, 1]
+        if self.capture_reserve:
+            capture = states[1:, 0] + np.sqrt(h) * states[1:, 1]
+            capture_error = capture @ self.normals.T - (self.offsets - self.capture_reserve)
+        else:
+            capture = states[-1, 0] + np.sqrt(h) * states[-1, 1]
+            capture_error = self.normals @ capture - self.offsets
         values = (
             np.abs(j).max() - self.jerk_limit,
             np.abs(velocity_controls).max() - self.velocity_limit,
             np.abs(states[:, 2]).max() - self.acceleration_limit,
             (zmp_controls @ self.normals.T - self.offsets).max(),
-            (self.normals @ capture - self.offsets).max(),
+            capture_error.max(),
         )
         if not np.isfinite(values).all():
             raise ValueError("nonfinite CoM plan constraint evaluation")
@@ -397,7 +425,7 @@ class CoMPreviewMPC:
         velocity_end = jerk_end + velocity_offset.size
         support_start = velocity_end + acceleration_offset.size
         capture_start = support_start + support.size
-        lower = np.empty(capture_start + len(self.normals))
+        lower = np.empty(capture_start + self._capture_count * len(self.normals))
         upper = np.empty_like(lower)
         lower[:jerk_end] = -self.jerk_limit
         upper[:jerk_end] = self.jerk_limit
@@ -407,7 +435,12 @@ class CoMPreviewMPC:
         upper[velocity_end:support_start] = self.acceleration_limit - acceleration_offset
         lower[support_start:] = -np.inf
         np.subtract(self.offsets, support, out=upper[support_start:capture_start].reshape(support.shape))
-        upper[capture_start:] = self.offsets - self.normals @ (self.capture_start @ initial)
+        if self.capture_reserve:
+            offsets = (self._capture_starts @ initial) @ self.normals.T
+            np.subtract(self.offsets - self.capture_reserve, offsets,
+                        out=upper[capture_start:].reshape(offsets.shape))
+        else:
+            upper[capture_start:] = self.offsets - self.normals @ (self.capture_start @ initial)
         problem = self.problem.problem(gradient / 1000.0, lower, upper)
         plan = self._fast_plan(problem, initial, nominal, stamp)
         if plan is None:
