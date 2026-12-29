@@ -288,16 +288,25 @@ def _trials(planner, initial, stamp, model):
     if model.band is None:
         start, barrier = next(dense)
         yield start, barrier, {}
-    else:
+
+    # For large capture multipliers try a smaller padding first without
+    # damping. This retains narrow feasible trajectories during replans.
+    recovery = (0., 1e-12, 1e-13) if planner.capture_reserve else ()
+    if previous is None and recovery and model.band is not None:
+        # A cold start within one reserve width of the tightened boundary
+        # can spend most of the first solve fighting ill-conditioning.
+        point = initial[0] + np.sqrt(planner.height / planner.gravity) * initial[1]
+        clearance = np.min(planner.offsets - planner.normals @ point)
+        if clearance <= 2 * planner.capture_reserve:
+            start, _ = next(_starts(planner, initial, stamp))
+            yield start, .01, dict(band=model.band, recovery=True, damping=1e-12)
+            recovery = (0., 1e-13)
+    if model.band is not None:
         start, barrier = next(_starts(planner, initial, stamp))
         yield start, barrier, dict(band=model.band)
-    if planner.capture_reserve:
-        # Large capture multipliers can amplify the interior padding past
-        # the allowed complementarity gap. Never change the certificate.
-        # Try a weaker regularizer if the first one impedes convergence.
-        for damping in (1e-12, 1e-13):
-            start, _ = next(_starts(planner, initial, stamp))
-            yield start, .01, dict(band=model.band, damping=damping)
+    for damping in recovery:
+        start, _ = next(_starts(planner, initial, stamp))
+        yield start, .01, dict(band=model.band, recovery=True, damping=damping)
     for start, barrier in dense:
         yield start, barrier, {}
 
@@ -335,7 +344,7 @@ def _interior_decision(planner, problem, initial, stamp):
 
 
 def _predict_correct(model, problem, bounds, start, barrier, *,
-                     band=None, guess=None, damping=0.):
+                     band=None, guess=None, recovery=False, damping=0.):
     newton = model if band is None else band
     rows = len(problem.upper)
     paired = 2 * model.pairs
@@ -353,11 +362,11 @@ def _predict_correct(model, problem, bounds, start, barrier, *,
     gradient = (model.transform.T @ problem.gradient.reshape(-1, 2)).ravel()
     x = start
     # Leave roundoff room at active faces. Acceptance uses unshifted bounds.
-    target = bounds - (5e-14 if damping else 1e-12)
+    target = bounds - (5e-14 if recovery else 1e-12)
     # A tiny time offset at the next sample changes v + dt*a/2 even
     # with perfect tracking. Keep extra room on both velocity faces.
     velocity = slice(len(x), 4 * len(x))
-    padding = 1e-12 if damping else 1e-10
+    padding = 1e-12 if recovery else 1e-10
     target[velocity] -= padding
     target[rows + velocity.start:rows + velocity.stop] -= padding
     # These already checked constant rows have zero response. A measured
@@ -397,7 +406,7 @@ def _predict_correct(model, problem, bounds, start, barrier, *,
                 return decision
             # Another banded step is often cheaper than two dense least
             # squares fits. Dense retries keep the original refinement rule.
-            if band is None or damping or gap <= 1e-12:
+            if band is None or recovery or gap <= 1e-12:
                 refined = _refine(problem, model.transform, x, dual, stationarity)
                 if refined is not None:
                     # Keep the positive interior iterate as a hint. The
@@ -408,7 +417,7 @@ def _predict_correct(model, problem, bounds, start, barrier, *,
         # Eliminate the slack and multiplier steps. Both Newton directions
         # share the same factor of I + G.T diag(dual/slack) G.
         # As a face becomes active, dual/slack may overwhelm the positive
-        # definite cost. On retries add damping to the dual diagonal
+        # definite cost. When requested add damping to the dual diagonal
         # slack/dual in both Newton directions. The actual slack still
         # determines complementarity, step lengths and acceptance.
         denominator = slack + damping * dual if damping else slack

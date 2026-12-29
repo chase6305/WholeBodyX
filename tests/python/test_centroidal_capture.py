@@ -123,14 +123,14 @@ def test_rotated_support_recovery_keeps_original_certificate(monkeypatch):
     original = _preview_qp._predict_correct
 
     def solve(*args, **kwargs):
-        attempts.append(kwargs.get("damping", 0.))
+        attempts.append(kwargs.get("damping"))
         if len(attempts) <= 2:
             return None  # Exercise the retry even on a different BLAS.
         return original(*args, **kwargs)
 
     monkeypatch.setattr(_preview_qp, "_predict_correct", solve)
     plan = planner.plan(*initial, np.tile(target, (32, 1)))
-    assert attempts[:3] == [0., 1e-12, 1e-13]
+    assert attempts[:3] == [1e-12, None, 0.]
     assert planner._interior_solves == 1 and planner._qp_solves == 0
     assert planner.validate_plan(plan) <= 1e-10
 
@@ -164,3 +164,36 @@ def test_long_preview_reverses_from_near_capture_boundary():
                         np.tile(goal, (100, 1)))
     assert planner._interior_solves == 1 and planner._qp_solves == 0
     assert planner.validate_plan(plan) <= 1e-10
+
+
+def test_damping_priority_only_changes_on_cold_start_near_capture_face():
+    from wholebodyx._preview_qp import _trials
+
+    planner = CoMPreviewMPC(SUPPORT, .8, capture_reserve=.005)
+    model = _PreviewCoordinates(planner)
+    initial = np.zeros((3, 2))
+
+    def order():
+        return [kw.get("damping") for _, _, kw in _trials(planner, initial, 0., model)
+                if "band" in kw]
+
+    assert order() == [None, 0., 1e-12, 1e-13]
+    # The position alone is clear of the face. Outward velocity puts
+    # the capture point just inside the additional inset.
+    initial[:, 0] = [.1, .03, 0.]
+    assert order() == [1e-12, None, 0., 1e-13]
+    planner.plan(*initial, np.zeros((20, 2)))
+    assert order() == [None, 0., 1e-12, 1e-13]
+    planner.reset()
+    assert order() == [1e-12, None, 0., 1e-13]
+
+
+def test_replans_keep_undamped_recovery_at_narrow_faces():
+    from check_com_capture import replay
+
+    # This switch near the lateral acceleration limit loses feasibility
+    # numerically if the undamped, reduced-padding attempt is dropped.
+    result = replay(20, 4, .05, .8, .01, 1182, 200)
+    assert result["completed"] == 200
+    assert result["backend"] == 0
+    assert result["max_violation"] <= 1e-10
