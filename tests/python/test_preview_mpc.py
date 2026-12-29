@@ -60,14 +60,17 @@ def reference_qp(planner, state, targets):
 
 @pytest.mark.parametrize("kind", PLANNERS)
 @pytest.mark.parametrize("acceleration", [None, [3., 2.]])
-def test_trajectory_matches_full_velocity_model(kind, acceleration):
+@pytest.mark.parametrize("banded", [False, True])
+def test_trajectory_matches_full_velocity_model(kind, acceleration, banded, monkeypatch):
     limits = JointLimits(LIMITS.lower, LIMITS.upper, LIMITS.velocity, acceleration)
     options = {"block_lengths": (2, 1, 4, 2)} if kind is MoveBlockingMPC else {}
     planner = kind(limits, horizon=9, dt=.09, **options)
+    monkeypatch.setattr(planner, "_prefer_banded", lambda: banded)
     targets = np.column_stack((np.linspace(1.2, .8, 9), np.linspace(.3, -.9, 9)))
     answer = planner.solve_trajectory(STATE, targets)
     expected = reference_qp(planner, STATE, targets)
     assert answer.solver.success and answer.plan.stamp == STATE.stamp
+    assert (answer.solver.detail == "banded preview") == banded
     assert answer.solver.x.size == len(planner.block_lengths) * 2
     np.testing.assert_allclose(answer.plan.velocities, expected, atol=2e-6)
     np.testing.assert_allclose(answer.plan.positions[1:],
@@ -255,12 +258,13 @@ def test_trajectory_invalid_shape_clock_and_complex_samples_fail_before_solve():
 
 
 @pytest.mark.parametrize("kind", PLANNERS)
-def test_tight_slew_coordinate_change_returns_original_block_velocities(kind):
+def test_banded_solver_returns_original_block_velocities(kind, monkeypatch):
     planner = kind(LIMITS, horizon=10, dt=.02)
+    monkeypatch.setattr(planner, "_prefer_banded", lambda: True)
     initial_bytes = planner.fixed_matrix_bytes
     targets = np.linspace([.93, -.35], [.65, -.7], planner.horizon)
     result = planner.solve_trajectory(STATE, targets)
-    assert result.solver.success and result.solver.detail == "velocity increments"
+    assert result.solver.success and result.solver.detail == "banded preview"
     assert planner.fixed_matrix_bytes > initial_bytes
     expected = reference_qp(planner, STATE, targets)
     np.testing.assert_allclose(result.plan.velocities, expected, atol=2e-6)
@@ -274,6 +278,7 @@ def test_tight_slew_coordinate_change_returns_original_block_velocities(kind):
 def test_explicit_solver_and_solve_hooks_only_see_public_velocity_formulation(monkeypatch):
     for solver in (None, OSQPSolver()):
         planner = SmoothJointMPC(LIMITS, dt=.02, solver=solver)
+        monkeypatch.setattr(planner, "_prefer_banded", lambda: True)
         public = planner.formulate(STATE, [.8, -.2])
         captured = []
 
@@ -284,15 +289,116 @@ def test_explicit_solver_and_solve_hooks_only_see_public_velocity_formulation(mo
         monkeypatch.setattr(planner.solver, "solve", fail)
         result = planner.solve(STATE, [.8, -.2])
         assert result.plan is None and result.solver.status == "iteration_limit"
-        assert len(captured) == 1 and planner._increments is None
+        assert len(captured) == 1 and planner._banded is None
         np.testing.assert_array_equal(captured[0].gradient, public.gradient)
         np.testing.assert_array_equal(captured[0].constraint.toarray(), public.constraint.toarray())
 
 
-def test_increment_failure_retries_original_model_and_counts_both_attempts(monkeypatch):
+def test_banded_failure_retries_original_model_and_counts_both_attempts(monkeypatch):
     planner = MoveBlockingMPC(LIMITS, dt=.02)
-    monkeypatch.setattr(planner, "_solve_increments", lambda *args: QPResult("iteration_limit", iterations=37))
+    monkeypatch.setattr(planner, "_prefer_banded", lambda: True)
+    monkeypatch.setattr(planner, "_solve_banded", lambda *args: QPResult("iteration_limit", iterations=37))
     result = planner.solve(STATE, [.8, -.2])
     assert result.plan is not None and result.solver.iterations > 37
     np.testing.assert_allclose(result.plan.velocities,
                                reference_qp(planner, STATE, np.tile([.8, -.2], (15, 1))), atol=2e-6)
+
+
+def test_banded_retry_handles_a_single_free_command():
+    planner = StoppingJointMPC(JointLimits([-1.], [1.], [.5], [2.]), horizon=2, dt=.04)
+    state = RobotState([-.925], [.016])
+    qp = planner.formulate(state, [.92])
+    result = planner._solve_banded(qp, None)
+    assert result.success and not result.x.flags.writeable
+    np.testing.assert_allclose(result.x, [.08, 0.], atol=1e-8)
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+def test_long_horizon_mixed_active_and_free_joints_reuse_fixed_structure(kind):
+    options = {"block_lengths": (1, 2)*20} if kind is MoveBlockingMPC else {}
+    planner = kind(LIMITS, horizon=60, dt=.02, **options)
+    state = RobotState([.9, 0.], [0., 0.])
+    for goal in ([.9, 0.], [1.3, 0.], [-.7, -.3]):
+        reply = planner.solve(state, goal)
+        assert reply.solver.detail == "banded preview"
+        if goal[0] == .9:
+            assert reply.solver.iterations == 0
+            initial = planner.fixed_matrix_bytes
+        else:
+            assert reply.solver.iterations > 0
+            assert planner.fixed_matrix_bytes == initial
+        if goal[1] == 0.:
+            np.testing.assert_array_equal(reply.plan.velocities[:, 1], 0.)
+        values = reply.plan.velocities
+        assert np.max(np.abs(values) - LIMITS.velocity) <= 1e-7
+        assert np.max(np.abs(np.diff(np.vstack((state.v, values)), axis=0))
+                      - planner.dt*LIMITS.acceleration) <= 1e-7
+        assert np.max(reply.plan.positions - LIMITS.upper) <= 1e-7
+        state = RobotState(reply.plan.positions[1], values[0], state.stamp + planner.dt)
+
+
+def test_banded_certificate_checks_original_velocity_model_and_dual_signs():
+    planner = MoveBlockingMPC(LIMITS, horizon=7, block_lengths=(3, 2, 2))
+    state = RobotState([0., 0.], [0., 0.])
+    qp = planner.formulate(state, [0., 0.])
+    assert planner._solve_banded(qp, None).success
+    model = planner._banded
+    dual = np.zeros((2 * len(model.scale), 2))
+    # A feasible command can still be suboptimal.
+    assert not model._check(qp, np.full_like(qp.gradient, .001), dual, 3).success
+    # Equal upper/lower multipliers cancel in stationarity, but both
+    # constraints are slack at the origin.
+    dual[:, 1] = .01
+    assert not model._check(qp, np.zeros_like(qp.gradient), dual, 3).success
+    dual[:, 1] = -1e-12
+    assert not model._check(qp, np.zeros_like(qp.gradient), dual, 3).success
+
+
+def test_overridden_problem_does_not_reuse_banded_factors(monkeypatch):
+    planner = SmoothJointMPC(LIMITS, horizon=45)
+    state = RobotState([0., 0.], [0., 0.])
+    assert planner.solve(state, [0., 0.]).solver.detail == "banded preview"
+    v = np.full(90, .02)
+    identity = np.eye(len(v))
+    changed = QuadraticProgram(identity, -v, identity, -v, v)
+    monkeypatch.setattr(planner, "formulate", lambda *_: changed)
+    result = planner.solve(state, [0., 0.])
+    assert result.solver.success and result.solver.detail != "banded preview"
+    np.testing.assert_allclose(result.solver.x, v, atol=1e-7)
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+def test_common_objective_scale_preserves_constrained_preview(kind):
+    state = RobotState([-.6, .4], [.04, 0.])
+    plans = []
+    for scale in (1., 1e-12, 1e8):
+        options = {"slew_weight": scale} if kind is SmoothJointMPC else {}
+        planner = kind(LIMITS, horizon=45, dt=.02, tracking_weight=10.*scale,
+                       control_weight=.1*scale, terminal_weight=30.*scale, **options)
+        out = planner.solve(state, [.15, .37])
+        assert out.solver.success
+        plans.append(out.plan.velocities)
+    for velocities in plans[1:]:
+        np.testing.assert_allclose(velocities, plans[0], atol=1e-7)
+
+
+def test_infeasible_long_preview_keeps_last_plan_and_reports_failure():
+    planner = StoppingJointMPC(LIMITS, horizon=45, dt=.02)
+    last = planner.solve(STATE, [0., 0.]).plan
+    assert last is not None
+    bad = planner.solve(RobotState([1., 0.], [1., 0.]), [0., 0.])
+    assert not bad.solver.success and bad.plan is None
+    assert planner._last_plan is last
+
+
+@pytest.mark.parametrize("kind", [SmoothJointMPC, FeedforwardJointMPC])
+def test_nearly_fixed_velocity_recovers_from_stale_opposite_motion(kind):
+    planner = kind(JointLimits([-1.], [.72], [.8], [.01]), horizon=90, dt=.01)
+    state = RobotState([0.], [.8])
+    # Every step at the speed limit reaches the position bound exactly.
+    reference = JointTrajectory(lambda t: [1. + .8*t])
+    problem = planner.formulate_trajectory(state, reference)
+    for warm in (None, np.full(90, -.8)):
+        result = planner._solve_banded(problem, warm)
+        assert result.success
+        np.testing.assert_allclose(result.x, .8, atol=1e-8)

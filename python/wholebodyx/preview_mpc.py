@@ -7,7 +7,7 @@ from scipy import sparse
 
 from .mpc import JointTrajectory, PlanResult, _JointMPC, _MPCSettings, _time_window
 from .qp import (OSQPSolver, QPResult, _OSQP_SOLVE, _immutable_matrix_key,
-                 _real_qp_array, _same_immutable_key, _validated_qp_solution)
+                 _real_qp_array, _same_immutable_key)
 from .sparse_qp import _SparseFixedQP, _sparse_template_bytes
 from .types import array, positive
 
@@ -17,11 +17,6 @@ def _default_blocks(horizon):
     head = min(3, horizon)
     count, tail = divmod(horizon - head, 3)
     return (1,) * head + (3,) * count + ((tail,) if tail else ())
-
-
-def _suffix_sum(values):
-    """Multiply by the transpose of the unit lower triangular sum matrix."""
-    return np.cumsum(values[::-1], axis=0)[::-1]
 
 
 class _PreviewJointMPC(_JointMPC):
@@ -34,9 +29,13 @@ class _PreviewJointMPC(_JointMPC):
     def __init__(self, settings, solver, *, blocks=None, slew_weight=0., stop=False,
                  feedforward=False):
         self._settings = settings
-        self.solver = OSQPSolver(adaptive_rho_interval=100) if solver is None else solver
+        # Long holds can amplify a relative stationarity error into
+        # substantial velocity error even in a small condensed problem.
+        self.solver = (OSQPSolver(eps_abs=1e-9, eps_rel=1e-10, max_iter=4000,
+                                  adaptive_rho_interval=100)
+                       if solver is None else solver)
         self._default_solver_token = None
-        self._increments = None
+        self._banded = None
         if solver is None:
             self._default_solver_token = object()
             self.solver._preview_owner = self._default_solver_token
@@ -64,8 +63,8 @@ class _PreviewJointMPC(_JointMPC):
     def fixed_matrix_bytes(self):
         """Storage for the fixed sparse QP matrices and reference map."""
         total = _sparse_template_bytes(self._template) + self._reference_map.nbytes
-        if self._increments is not None:
-            total += _sparse_template_bytes(self._increments)
+        if self._banded is not None:
+            total += self._banded.fixed_matrix_bytes
         return total
 
     def _prepare(self):
@@ -174,40 +173,44 @@ class _PreviewJointMPC(_JointMPC):
         """Solve for the supplied future knots without modifying the targets."""
         return self._solve(state, self.formulate_trajectory(state, targets))
 
-    def _solve_increments(self, problem, warm):
-        """Use z = [v_0, v_1-v_0, ...] to turn tight slew rows into boxes."""
-        joints = self.limits.lower.size
+    def _solve_banded(self, problem, warm):
+        from ._preview_banded import _BandedPreview
+
         try:
-            with np.errstate(over="raise", invalid="raise"):
-                if self._increments is None:
-                    # v = T z. Form T' H T and A T on just one temporal
-                    # block, using suffix sums instead of dense products.
-                    h = problem.hessian[::joints, ::joints].toarray()
-                    h = _suffix_sum(_suffix_sum(h.T).T)
-                    h = np.triu(h) + np.triu(h, 1).T
-                    a = problem.constraint[::joints, ::joints].toarray()
-                    constraint = sparse.kron(_suffix_sum(a.T).T, sparse.eye(joints), format="csc")
-                    self._increments = _SparseFixedQP.separable(h, joints, constraint)
-                gradient = _suffix_sum(problem.gradient.reshape(-1, joints)).ravel()
-                transformed = self._increments.problem(gradient, problem.lower, problem.upper)
-                if warm is not None:
-                    warm = np.r_[warm[:joints], warm[joints:] - warm[:-joints]]
-        except (ValueError, FloatingPointError) as exc:
+            with np.errstate(over="raise", divide="raise", invalid="raise"):
+                if self._banded is None:
+                    self._banded = _BandedPreview(
+                        problem, self._blocks, self._stop, self.limits.lower.size
+                    )
+                if self.limits.acceleration is not None:
+                    # A nearly fixed velocity can make a zero or stale
+                    # starting point very far from the feasible corridor.
+                    joints = self.limits.lower.size
+                    first = slice(self._position_rows.stop, self._position_rows.stop + joints)
+                    lo, hi = problem.lower[first], problem.upper[first]
+                    seed = np.zeros_like(problem.gradient) if warm is None else warm
+                    invalid = (seed[:joints] < lo) | (seed[:joints] > hi)
+                    if invalid.any():
+                        warm = np.where(invalid, .5*lo + .5*hi, seed.reshape(-1, joints)).ravel()
+                return self._banded.solve(problem, warm)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             return QPResult("error", detail=str(exc))
-        result = self.solver.solve(transformed, warm_start=warm)
-        if not result.success:
-            return result
-        velocities = np.cumsum(result.x.reshape(-1, joints), axis=0).ravel()
-        velocities.setflags(write=False)
-        return _validated_qp_solution(
-            velocities, problem.constraint, problem.lower, problem.upper,
-            iterations=result.iterations, detail="velocity increments",
-        )
+
+    def _prefer_banded(self):
+        # OSQP typically wins on small constrained problems. Its condensed
+        # model grows quadratically with block count and tight slew bounds
+        # can require many more iterations.
+        acceleration = self.limits.acceleration
+        tight = (acceleration is not None
+                 and np.any(self.dt * acceleration <= .1 * self.limits.velocity))
+        m = len(self._blocks)
+        return (m >= 30 or m*m * self.limits.lower.size >= (384 if tight else 4096)
+                or not 1e-4 <= self.control_weight <= 1e3)
 
     def _solve_qp(self, problem, warm):
         # Custom solvers and changed matrices always see the public model.
         builtin = (
-            self.limits.acceleration is not None
+            len(self._blocks) > int(self._stop)
             and self._default_solver_token is not None
             and type(self.solver) is OSQPSolver
             and getattr(self.solver, "_preview_owner", None) is self._default_solver_token
@@ -217,18 +220,20 @@ class _PreviewJointMPC(_JointMPC):
         )
         if not builtin:
             return self.solver.solve(problem, warm_start=warm)
-        prefer_changes = (self.dt <= .02
-                          and np.any(self.dt * self.limits.acceleration <= .1 * self.limits.velocity))
-        if prefer_changes:
-            first = self._solve_increments(problem, warm)
+        if self._prefer_banded():
+            first = self._solve_banded(problem, warm)
             if first.success:
                 return first
             second = self.solver.solve(problem, warm_start=warm)
         else:
             first = self.solver.solve(problem, warm_start=warm)
-            if first.status not in ("iteration_limit", "error"):
+            if first.success:
                 return first
-            second = self._solve_increments(problem, warm)
+            # Tight, nearly coincident bounds can be mistaken for
+            # infeasibility. Only a verified solution can override it.
+            second = self._solve_banded(problem, warm)
+            if not second.success and first.status == "infeasible":
+                return replace(first, iterations=first.iterations + second.iterations)
         return replace(second, iterations=first.iterations + second.iterations)
 
     def _solve(self, state, problem):
