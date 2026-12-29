@@ -63,7 +63,7 @@ def _find_feasible(velocity, matrix, bounds):
     )
     velocity += shift[:-1]
     if np.max(matrix @ velocity - bounds, initial=0.) > 1e-9:
-        raise _Infeasible("incompatible velocity constraints")
+        raise _Infeasible("incompatible linear constraints")
     return count
 
 

@@ -1,0 +1,233 @@
+"""Fixed-contact inverse dynamics with force uncertainty and CoM priorities."""
+
+from dataclasses import replace
+
+import numpy as np
+
+from ._contact_qp import ACTIVE_TOLERANCE, constraint_violation
+from .constrained_wbc import _find_feasible, _Infeasible
+from .dynamics import ContactWBC, _forward_system, _FORWARD_RANK_CUTOFF
+from .qp import QPResult, _immutable, _real_qp_array
+from .task_wbc import _fit
+from .types import _braking_speed
+
+
+def _force_basis(value, nv):
+    matrix = _real_qp_array(value, 2, "force basis")
+    if matrix.shape[0] != nv or not matrix.shape[1]:
+        raise ValueError("force basis must have nv rows and at least one column")
+    return _immutable(matrix)
+
+
+def _posture_radius(value, joints):
+    if value is None:
+        return None
+    radius = np.asarray(value)
+    if radius.dtype.kind not in "iuf" or radius.shape not in ((), (joints,)):
+        raise ValueError("posture_radius must be a scalar or one value per actuated joint")
+    radius = _immutable(np.broadcast_to(radius, (joints,)))
+    if not (radius >= 0.).all():
+        raise ValueError("posture_radius must be nonnegative")
+    return radius
+
+
+def _response(terms, basis):
+    """Change of acceleration and wrench at fixed torque and contact acceleration."""
+    system = _forward_system(terms.mass, terms.contact_jacobian)
+    rhs = np.zeros((len(system), basis.shape[1]))
+    rhs[:len(basis)] = basis
+    response, _, rank, _ = np.linalg.lstsq(system, rhs, rcond=_FORWARD_RANK_CUTOFF)
+    if rank != len(system):
+        # Even the nominal QP can choose an internal force different from
+        # the minimum-norm reaction of the forward simulator in this case.
+        raise RuntimeError("force bounds require unique fixed-contact reactions")
+    residual = np.abs(system @ response-rhs).sum(axis=1)
+    if not np.max(residual) <= ACTIVE_TOLERANCE:
+        raise RuntimeError("unreliable fixed-contact force response")
+    return response
+
+
+def _braking_acceleration(distance, speed, dt):
+    """Upper bound on acceleration towards one limit using trapezoidal travel."""
+    # After this tick the velocity is u. Stopping with deceleration 20
+    # uses dt*(speed+u)/2 now, then dt*u/2 and the remaining positive
+    # samples of u - k*20*dt. A negative budget requires reversing now.
+    budget = distance - .5*dt*speed
+    u = np.where(budget < 0., 2.*budget/dt, _braking_speed(budget, 20., dt))
+    return (u-speed)/dt
+
+
+def _affine_space(matrix, rhs):
+    """Particular solution and orthonormal free directions, including dependent rows."""
+    u, singular, vt = np.linalg.svd(matrix, full_matrices=True)
+    tol = 64*np.finfo(float).eps*max(matrix.shape)*max(1., singular.max(initial=0.))
+    rank = np.count_nonzero(singular > tol)
+    point = vt[:rank].T @ ((u[:, :rank].T @ rhs)/singular[:rank])
+    if np.max(abs(matrix @ point-rhs), initial=0.) > ACTIVE_TOLERANCE:
+        raise _Infeasible("inconsistent inverse-dynamics equalities")
+    return point, vt[rank:].T
+
+
+def _project_contact(scaled, task, target):
+    """Optionally project and lock the CoM request before solving the weighted QP."""
+    hessian, gradient, matrix, lower, upper = scaled
+    fixed = (lower == upper) & np.isfinite(lower)
+    origin, basis = _affine_space(matrix[fixed], lower[fixed])
+    above = ~fixed & np.isfinite(upper)
+    below = ~fixed & np.isfinite(lower)
+    faces = np.vstack((matrix[above], -matrix[below]))
+    room = np.r_[upper[above], -lower[below]] - faces @ origin
+    faces = faces @ basis
+    size = np.linalg.norm(faces, axis=1)
+    free = size > 1.e-12
+    if np.min(room[~free], initial=0.) < -ACTIVE_TOLERANCE:
+        raise _Infeasible("a fixed inverse-dynamics row exceeds its bound")
+    faces, room = faces[free]/size[free, None], room[free]/size[free]
+
+    position = np.zeros(basis.shape[1])
+    iterations = _find_feasible(position, faces, room)
+    if task is None:
+        remaining = np.eye(basis.shape[1])
+    else:
+        primary = task @ basis
+        step, count, binding = _fit(primary, target-task @ (origin+basis @ position),
+                                    faces, room-faces @ position)
+        position += step
+        iterations += count
+
+        # Every optimum has the same CoM acceleration. Faces with positive
+        # multipliers must also stay tight. Removing their normal directions
+        # avoids repeated degenerate pivots at a saturated solution.
+        locks = np.vstack((primary, faces[binding]))
+        _, remaining = _affine_space(locks, np.zeros(len(locks)))
+    decision = origin + basis @ position
+    if task is not None:
+        achieved = task @ decision
+    if remaining.shape[1]:
+        directions = basis @ remaining
+        factor = np.linalg.cholesky(directions.T @ hessian @ directions)
+        rhs = np.linalg.solve(factor, -directions.T @ (hessian @ decision + gradient))
+        step, count, _ = _fit(factor.T, rhs, faces @ remaining, room-faces @ position)
+        iterations += count
+        decision += directions @ step
+    if task is not None and not np.max(np.abs(task @ decision-achieved)) <= ACTIVE_TOLERANCE:
+        raise ArithmeticError("secondary optimization changed the CoM acceleration")
+    return decision, iterations
+
+
+class RobustContactWBC(ContactWBC):
+    """Weighted inverse dynamics with discrete braking and bounded external forces.
+
+    force_basis is an (nv, k) matrix or a callback of the measured state.
+    At the current tick any generalized force force_basis @ w, |w_i| <= 1,
+    can act in addition to the nominal model. The same actuator torque must
+    respect acceleration and wrench limits throughout this box. The default
+    None only tightens the braking bounds. The optional posture_radius
+    limits excursions around the initial joint positions. Contacts must
+    remain fixed.
+    """
+
+    def __init__(self, dynamics, initial, friction=.6, *, force_basis=None, posture_radius=None):
+        super().__init__(dynamics, initial, friction)
+        if force_basis is not None and not callable(force_basis):
+            force_basis = _force_basis(force_basis, dynamics.nv)
+        self._force_basis = force_basis
+        self._posture_radius = _posture_radius(posture_radius, dynamics.na)
+
+    force_basis = property(lambda self: self._force_basis)
+    posture_radius = property(lambda self: self._posture_radius)
+
+    def _tighten_bounds(self, state, dt, terms, constraint, lower, upper):
+        robot = self.robot
+        model, nv = robot.model, robot.nv
+        q, v = state.q[7:], state.v[6:]
+        low, high = model.lowerPositionLimit[7:], model.upperPositionLimit[7:]
+        if self.posture_radius is not None:
+            low = np.maximum(low, self.nominal[7:]-self.posture_radius)
+            high = np.minimum(high, self.nominal[7:]+self.posture_radius)
+        joints = slice(self._bounds_start+6, self._bounds_start+nv)
+        lower[joints] = np.maximum(lower[joints], -_braking_acceleration(q-low, -v, dt))
+        upper[joints] = np.minimum(upper[joints], _braking_acceleration(high-q, v, dt))
+        basis = self.force_basis
+        if callable(basis):
+            basis = _force_basis(basis(state), nv)
+        if basis is None or not basis.any():
+            return
+        response = _response(terms, basis)
+        change = np.zeros((constraint.shape[1], basis.shape[1]))
+        change[:nv] = response[:nv]
+        change[nv+robot.na:] = response[nv:]
+        # The disturbance enters the dynamics RHS, so the nominal equality
+        # rows stay unchanged. Each remaining row has an exact box support.
+        rows = slice(self._bounds_start, None)
+        radius = np.abs(constraint[rows] @ change).sum(axis=1)
+        if not np.isfinite(radius).all():
+            raise RuntimeError("nonfinite fixed-contact force margin")
+        lower[rows] += radius
+        upper[rows] -= radius
+
+    def solve(self, state, target_com, dt=.005, *, target_velocity=None, target_acceleration=None):
+        formulation = self.formulate(
+            state, target_com, dt, target_velocity=target_velocity,
+            target_acceleration=target_acceleration
+        )
+        return self._solve_formulation(state, dt, formulation)
+
+    def _solve_formulation(self, state, dt, formulation, target=None):
+        problem, terms, contact_rhs = formulation
+        exact = scaled = self._scaled_problem(problem)
+        task = None
+        if target is not None:
+            # A checked equality-constrained optimum solves both levels
+            # when the requested CoM acceleration can be reached exactly.
+            task = np.zeros((3, len(self._scale)))
+            task[:, :self.robot.nv] = terms.com_jacobian
+            task *= self._scale
+            exact = scaled._replace(
+                constraint=np.vstack((scaled.constraint, task)),
+                lower=np.r_[scaled.lower, target], upper=np.r_[scaled.upper, target]
+            )
+        seed = self._last_dual if self._last_dual is not None else np.zeros_like(exact.lower)
+        candidate = self._try_working_set(problem, exact, seed)
+        if candidate is not None:
+            result, dual = candidate
+            if task is not None:
+                result = replace(result, detail="exact CoM working set")
+        else:
+            try:
+                with np.errstate(invalid="raise", over="raise", divide="raise"):
+                    decision, count = _project_contact(scaled, task, target)
+                    physical = decision*self._scale
+                    violation = constraint_violation(
+                        problem.constraint, problem.lower, problem.upper, physical
+                    )
+            except (_Infeasible, ArithmeticError, np.linalg.LinAlgError) as exc:
+                raise RuntimeError(f"contact projection failed: {exc}") from exc
+            if not violation <= ACTIVE_TOLERANCE:
+                raise RuntimeError(f"contact constraint violation: {violation}")
+            detail = "projected CoM" if task is not None else "projected contact QP"
+            result = QPResult("solved", physical, count, violation, detail)
+            dual = None
+        return self._control_result(state, dt, terms, contact_rhs, result, dual)
+
+
+class PriorityContactWBC(RobustContactWBC):
+    """Track CoM acceleration first, then optimize posture, effort and load sharing.
+
+    The primary objective minimizes the Euclidean norm of the nominal
+    acceleration error. All levels respect the same physical constraints,
+    including any external force box. formulate() exposes the secondary
+    QP and its constraints. formulate_levels() also returns the primary RHS.
+    """
+
+    def formulate_levels(self, state, target_com, dt=.005, *, target_velocity=None,
+                         target_acceleration=None):
+        """Return (ContactFormulation, desired CoM acceleration minus drift)."""
+        return self._formulate(state, target_com, dt, target_velocity, target_acceleration)
+
+    def solve(self, state, target_com, dt=.005, *, target_velocity=None, target_acceleration=None):
+        formulation, target = self.formulate_levels(
+            state, target_com, dt, target_velocity=target_velocity,
+            target_acceleration=target_acceleration
+        )
+        return self._solve_formulation(state, dt, formulation, target)

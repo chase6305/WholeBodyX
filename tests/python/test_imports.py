@@ -40,6 +40,7 @@ assert "wholebodyx.prediction" not in sys.modules
 assert "wholebodyx.task_scaling" not in sys.modules
 assert "wholebodyx.constrained_wbc" not in sys.modules
 assert "wholebodyx.interval_task" not in sys.modules
+assert "wholebodyx.contact_wbc" not in sys.modules
 assert "wholebodyx.sparse_mpc" not in sys.modules
 planner = wbx.JointMPC(wbx.JointLimits([-1.], [1.], [1.]), horizon=3)
 assert ("scipy.sparse.linalg" in sys.modules) == linear_algebra_loaded
@@ -47,6 +48,9 @@ from wholebodyx import ContactSpec, SparseJointMPC, CoMReferenceManager
 from wholebodyx.contact import ContactSpec as DirectContact
 from wholebodyx.sparse_mpc import SparseJointMPC as DirectMPC
 assert ContactSpec is DirectContact is wbx.ContactSpec
+from wholebodyx.contact_wbc import RobustContactWBC, PriorityContactWBC
+assert RobustContactWBC is wbx.RobustContactWBC
+assert PriorityContactWBC is wbx.PriorityContactWBC
 assert SparseJointMPC is DirectMPC is wbx.SparseJointMPC
 assert CoMReferenceManager is wbx.CoMReferenceManager
 from wholebodyx.preview_mpc import SmoothJointMPC

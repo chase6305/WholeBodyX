@@ -90,8 +90,8 @@ def _fit(a, b, c, d, *, resolution=0.):
                 # and checks the physical command after solving.
                 blocking &= rate > room + resolution
             np.divide(np.maximum(room, 0.), rate, out=fraction, where=blocking)
-            blocker = np.argmin(fraction)
-            if fraction[blocker] < 1.:
+            if (fraction < 1.).any():
+                blocker = np.argmin(fraction)
                 x += fraction[blocker] * step
                 active.append(blocker)
                 continue
