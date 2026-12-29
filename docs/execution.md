@@ -101,7 +101,8 @@ PYTHONPATH=build/native uv run --extra urdf python examples/python/urdf_tracking
 ## 独立进程关节 MPC
 
 `ProcessMPCWorker` 在 `spawn` 子进程中运行内置 `python`、`native`、`sparse`、
-`native-sparse` 关节规划器或[轨迹预览规划器](control_strategies.md)。
+`native-sparse`、`reach` 关节规划器或[轨迹预览规划器](control_strategies.md)。
+`reach` 只接受固定目标，采用默认或指定的预测步数和步长，不使用代价权重。
 父进程的 relay 线程负责全部管道收发、结果快照和物理校验。
 控制线程的 `submit/poll/cancel` 不等待管道、求解器或被占用的 relay 锁。
 速度轨迹和求解器决策中的速度分量逐位一致时，子进程只发送一份速度数据。

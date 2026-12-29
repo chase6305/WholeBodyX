@@ -35,6 +35,24 @@ def task_outlier():
     return task_commands([LinearTask([[1.]], [v]) for v in (.1, .1, 10.)])
 
 
+def rest_target():
+    """Use the same six intervals to approach a point with or without rest."""
+    limits = JointLimits([-1., -2.], [1., 1.], [1., 2.], [4., 10.])
+    state = RobotState([0., 0.], [0., 0.])
+    results = {}
+    registry = BackendRegistry()
+    for name in ("python", "stopping", "reach"):
+        planner = registry.create_planner(name, limits, horizon=6, dt=.1)
+        result = planner.solve(state, [.32, .1])
+        if result.plan is None:
+            raise RuntimeError(result.solver.detail)
+        results[name] = {
+            "final_position_rad": result.plan.positions[-1].tolist(),
+            "velocities_rad_s": result.plan.velocities.tolist(),
+        }
+    return results
+
+
 def position_at(stamp):
     # Both arms sweep out and back. Hold still beyond the final target.
     phase = min(stamp, 4.) * np.pi / 2.
@@ -83,6 +101,7 @@ def run(backend="python"):
     return {
         "conflict_velocity_rad_s": task_conflict(),
         "outlier_velocity_rad_s": task_outlier(),
+        "rest_target": rest_target(),
         "tracking_wbc": backend,
         "tracking": {name: track(name, backend) for name in names},
     }

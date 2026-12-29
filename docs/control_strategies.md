@@ -8,7 +8,8 @@ uv run python examples/python/control_strategies.py
 uv run wholebodyx run disturbance_recovery --backend hierarchical --mpc-backend blocked
 uv run wholebodyx run coordination --backend minimax
 uv run python examples/python/control_strategies.py --backend huber
-uv run wholebodyx doctor --require smooth blocked stopping feedforward hierarchical minimax huber
+uv run wholebodyx run mpc_retargeting --mpc-backend reach
+uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hierarchical minimax huber
 ```
 
 ## 选择 MPC
@@ -19,8 +20,13 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward hierarchi
 | 用较少的决策变量覆盖预测时域 | `blocked` | `MoveBlockingMPC` | 同一块的速度保持不变，可能失去逐步调速才能得到的可行解 |
 | 执行到预测末端时可以静止 | `stopping` | `StoppingJointMPC` | 末段速度固定为零，制动距离或步数不足时可能无解 |
 | 已知随时间变化的参考位置 | `feedforward` | `FeedforwardJointMPC` | 同时跟踪位置与各段平均参考速度，依赖未来目标的质量 |
+| 多个关节尽早在固定目标处停住 | `reach` | `ReachabilityJointMPC` | 优先减小停车位置误差，再最小化共同停车步数。只能用于固定目标 |
 
-以上规划器都接受 `solve(state, goal)`。使用固定目标时，`feedforward` 的参考速度为零，
+以上规划器都接受 `solve(state, goal)`。`reach` 的用法见下文。
+
+### 预览未来轨迹
+
+前四种规划器支持预览。使用固定目标时，`feedforward` 的参考速度为零，
 和位置跟踪基线的目标函数一致。需要提前跟踪运动时，向 `solve_trajectory` 传入
 `JointTrajectory`，或者传形状为 `(horizon, joints)` 的数组。数组第 1 行对应
 `state.stamp + dt`，末行对应 `state.stamp + horizon * dt`。
@@ -71,6 +77,38 @@ print(reference.position, reference.velocity)
 
 `QPResult.x` 按时间、关节排列，每块一个向量。下游参考使用完整的 `JointPlan`，即 N 段速度与 N+1 个位置。
 关节重排只改变轨迹的关节列，保留求解器的决策顺序。
+
+### 按可达范围规划停车
+
+`ReachabilityJointMPC(limits, horizon=15, dt=.1)` 接受固定关节目标。可指定步长与步数，
+没有代价权重。目标函数按以下顺序取舍。
+
+1. 在最后一段速度必须为零的条件下，把关节目标投影到各轴可达的停车区间。无法在时域内停住时返回
+   `infeasible`，目标过远时则给出最接近目标的可达停车点。
+2. 找到所有轴能在上述位置停住的最早间隔 K。第 K 段及其后的速度为零。
+3. 固定终点和 K，最小化速度平方和。这有助于把较短的行程分配到可用的时间段中。
+
+先用离散制动边界限制第一段，再按每段允许的速度变化向前推算。与从第 K 段零速向后推算的范围取交集，
+得到每段的速度上下界。若实测位置已越界，第一段结束时必须回到关节范围内。
+把各段下界和上界分别求和并乘以步长，得到可达位移的两个端点，还要与关节位置范围取交集。
+因为停车后可追加零速指令，所以能用二分搜索找最早停车间隔。
+
+对于给定终点，每轴最小速度范数解等于将一个常数裁剪到各段的速度范围内。沿时间相邻的上下界
+变化不超过单段允许的速度变化，所以裁剪后的速度也满足此限制。若初速与所需方向相反，
+计划会先按最大允许减速度制动，随后单调走向停车点。求解器按速度界的断点排序，求出位移总和匹配
+终点的常数。它不构造稠密预测矩阵，每次调用独立求解，`QPResult.x` 直接给出全部速度。
+
+运行 `uv run python examples/python/control_strategies.py` 查看 `rest_target`。两个关节从静止出发，
+目标为 0.32 和 0.10 rad，步长 0.1 s，共 6 段。速度上限分别为 1 和 2 rad/s，加速度上限为 4 和 10 rad/s²。
+
+| MPC | 最后位置，rad | 末段速度，rad/s |
+| --- | --- | --- |
+| `python` | 0.31655，0.09981 | 0.10345，0.00576 |
+| `stopping` | 0.31286，0.09961 | 0，0 |
+| `reach` | 0.32000，0.10000 | 0，0 |
+
+`reach` 的首个关节依次执行 0.4、0.8、0.8、0.8、0.4、0 rad/s，另一个关节在前五段保持 0.2 rad/s。
+最早停车针对关节独立、分段恒速的预测模型。WBC 限幅、额外任务、跟踪误差和控制网格都会改变实际到达时间。
 
 ## 选择 WBC
 

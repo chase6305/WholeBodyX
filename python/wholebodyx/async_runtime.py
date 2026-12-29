@@ -10,7 +10,7 @@ import numpy as np
 from .backends import _PREVIEW_PLANNERS
 from .mpc import JointPlan, JointTrajectory, PlanResult, _validated_joint_plan
 from .process_mpc import (PlanningReply, PlanningToken, ProcessMPCWorker,
-                          _check_preview_decision, _decision_size, _worker_preview)
+                          _check_planner_decision, _decision_size, _worker_preview)
 from .qp import QPResult, _real_qp_array
 from .runtime import (MPCReferenceManager, ReferenceUpdate, _deadline_reached,
                       _reference_goal, _same_goal)
@@ -232,7 +232,7 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
             plan = _validated_joint_plan(outcome.plan, pending.state, self.limits, control_dt)
             if plan.dt != self.planner.dt or len(plan.velocities) != self.planner.horizon:
                 raise ValueError("worker returned a different planning model")
-            _check_preview_decision(self.planner.backend, plan, solution)
+            _check_planner_decision(self.planner.backend, plan, solution)
         self._future = _CompletedPlan(plan, reply, pending.reason, pending.nominal_start)
         self._pending = None
 

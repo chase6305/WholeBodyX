@@ -28,6 +28,11 @@ def _native_sparse_planner(limits, **settings):
     return NativeSparseMPC(limits, **settings)
 
 
+def _reach_planner(limits, **settings):
+    from .reach_mpc import ReachabilityJointMPC
+    return ReachabilityJointMPC(limits, **settings)
+
+
 def _smooth_planner(limits, **settings):
     from .preview_mpc import SmoothJointMPC
     return SmoothJointMPC(limits, **settings)
@@ -104,6 +109,7 @@ _BUILTINS = {
     "sparse": _Backend(None, _sparse_planner, None),
     "native-sparse": _Backend(None, _native_sparse_planner, _check_native_sparse),
     **{name: _Backend(None, factory, None) for name, factory in _PREVIEW_PLANNERS.items()},
+    "reach": _Backend(None, _reach_planner, None),
     "hierarchical": _Backend(_hierarchical_controller, None, None),
     "minimax": _Backend(_minimax_controller, None, None),
     "huber": _Backend(_huber_controller, None, None),

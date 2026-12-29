@@ -23,6 +23,7 @@ from .mpc import (
     JointTrajectory,
     PlanResult,
     _check_plan_acceptance,
+    _JointGrid,
     _MPCSettings,
     _preview_positions,
     _time_window,
@@ -127,9 +128,9 @@ def _decision_size(backend, horizon, joints):
     return horizon * joints * (2 if "sparse" in backend else 1)
 
 
-def _check_preview_decision(backend, plan, decision):
-    """Validate preview-specific invariants even on a custom relay path."""
-    if backend not in _PREVIEW_PLANNERS:
+def _check_planner_decision(backend, plan, decision):
+    """Check model-specific invariants even on a custom relay path."""
+    if backend not in _PREVIEW_PLANNERS and backend != "reach":
         return
     velocities = plan.velocities
     blocks = decision.reshape(-1, velocities.shape[1])
@@ -138,21 +139,14 @@ def _check_preview_decision(backend, plan, decision):
         blocks = np.repeat(blocks, _default_blocks(len(velocities)), axis=0)
     if not np.array_equal(velocities, blocks):
         raise ValueError("worker returned inconsistent block velocities")
-    if backend == "stopping" and np.any(velocities[-1] != 0.):
+    if backend in ("stopping", "reach") and np.any(velocities[-1] != 0.):
         raise ValueError("worker returned a nonzero terminal velocity")
 
 
 def _child_main(connection, backend, settings):
     try:
         factory = _builtin_planner(backend)
-        planner = factory(
-            settings.limits,
-            horizon=settings.horizon,
-            dt=settings.dt,
-            tracking_weight=settings.tracking_weight,
-            control_weight=settings.control_weight,
-            terminal_weight=settings.terminal_weight,
-        )
+        planner = factory(**vars(settings))
         package = Path(__file__).resolve().parent
         import osqp
         import scipy
@@ -234,9 +228,14 @@ class ProcessMPCWorker:
         terminal_weight=30.0,
     ):
         _builtin_planner(backend)
-        self._settings = _MPCSettings(
-            limits, horizon, dt, tracking_weight, control_weight, terminal_weight
-        )
+        if backend == "reach":
+            if (tracking_weight, control_weight, terminal_weight) != (10., .1, 30.):
+                raise ValueError("reach does not use cost weights")
+            self._settings = _JointGrid(limits, horizon, dt)
+        else:
+            self._settings = _MPCSettings(
+                limits, horizon, dt, tracking_weight, control_weight, terminal_weight
+            )
         self._backend = backend
         self._generation = self._sequence = 0
         self._latest = self._outbox = self._reply = None
@@ -436,7 +435,7 @@ class ProcessMPCWorker:
             plan = _validated_joint_plan(outcome.plan, state, self._settings.limits, self.dt)
         if plan.velocities.shape != shape or plan.dt != self.dt:
             raise ValueError("worker returned a different planning model")
-        _check_preview_decision(self.backend, plan, x)
+        _check_planner_decision(self.backend, plan, x)
         return PlanResult(
             QPResult("solved", x, result.iterations, result.violation, result.detail), plan
         )

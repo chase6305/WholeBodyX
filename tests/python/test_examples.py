@@ -411,6 +411,11 @@ def test_control_strategies_compare_conflict_and_full_resolution_plans():
     outlier = results["outlier_velocity_rad_s"]
     assert outlier["python"] == pytest.approx(1.)
     assert outlier["huber"] == pytest.approx(.225)
+    rest = results["rest_target"]
+    assert rest["python"]["velocities_rad_s"][-1][0] > .1
+    assert rest["stopping"]["velocities_rad_s"][-1] == [0., 0.]
+    assert rest["reach"]["final_position_rad"] == pytest.approx([.32, .1])
+    assert rest["reach"]["velocities_rad_s"][-1] == [0., 0.]
     summaries = results["tracking"]
     assert summaries["blocked"]["decisions"] < summaries["full"]["decisions"]
     assert summaries["smooth"]["delta_v_rms_rad_s"] < summaries["full"]["delta_v_rms_rad_s"]

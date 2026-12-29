@@ -33,7 +33,7 @@ def receive(worker, timeout=10.):
 
 
 @pytest.mark.parametrize("backend", [
-    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping", "feedforward",
+    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping", "feedforward", "reach",
 ])
 def test_spawned_backend_returns_validated_current_request_and_closes(backend):
     if backend.startswith("native"):
@@ -64,7 +64,7 @@ def test_spawned_backend_returns_validated_current_request_and_closes(backend):
                 worker._snapshot(bad, reply.state)
         else:
             expected = decision[-velocities.size:].reshape(velocities.shape)
-        if backend == "stopping":
+        if backend in ("stopping", "reach"):
             np.testing.assert_array_equal(velocities[-1], np.zeros(3))
         np.testing.assert_array_equal(velocities.view(np.uint64), expected.view(np.uint64))
         for value in (reply.state.q, reply.state.v, reply.goal, reply.outcome.solver.x):
@@ -145,6 +145,8 @@ def test_worker_death_is_reported_and_can_be_reaped():
 
 
 def test_worker_configuration_rejects_invalid_values_before_spawning():
+    with pytest.raises(ValueError, match="does not use cost weights"):
+        ProcessMPCWorker(limits(), backend="reach", tracking_weight=2.)
     for kwargs in ({"backend": "other"}, {"horizon": True}, {"dt": float("nan")}, {"horizon": 0}):
         with pytest.raises(ValueError):
             ProcessMPCWorker(limits(), **kwargs)

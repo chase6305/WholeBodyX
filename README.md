@@ -77,7 +77,7 @@ uv run --extra viz wholebodyx view tracking
 
 默认 `python` 采用加权 WBC 和关节 MPC。可切换到分层 `hierarchical`、最坏误差 `minimax` 或抗异常目标的 `huber`，
 也可选用平滑 `smooth`、分块 `blocked`、末段静止 `stopping` 或参考速度前馈 `feedforward` MPC。
-四种规划器均支持未来轨迹，详见[策略对照](docs/control_strategies.md)。
+这四种规划器支持未来轨迹。固定目标还可选择按可达范围尽早停车的 `reach`，详见[策略对照](docs/control_strategies.md)。
 
 原有 `native` 提供 C++ 后端。`sparse` 和 `native-sparse` 采用未消元稀疏问题，
 适合单独评估较长预测范围。`native-sparse` 需要重新构建匹配的扩展。

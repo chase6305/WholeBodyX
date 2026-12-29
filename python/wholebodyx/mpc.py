@@ -82,13 +82,10 @@ def _joint_plan_violation(limits, positions, velocities, initial_velocity, dt):
 
 
 @dataclass(frozen=True)
-class _MPCSettings:
+class _JointGrid:
     limits: JointLimits
     horizon: int
     dt: float
-    tracking_weight: float
-    control_weight: float
-    terminal_weight: float
 
     def __post_init__(self):
         if (
@@ -98,8 +95,7 @@ class _MPCSettings:
         ):
             raise ValueError("horizon must be a positive integer")
         object.__setattr__(self, "horizon", int(self.horizon))
-        for name in ("dt", "tracking_weight", "control_weight", "terminal_weight"):
-            object.__setattr__(self, name, positive(getattr(self, name), name))
+        object.__setattr__(self, "dt", positive(self.dt, "dt"))
         limits = JointLimits(
             self.limits.lower, self.limits.upper, self.limits.velocity, self.limits.acceleration
         )
@@ -108,6 +104,18 @@ class _MPCSettings:
                 object.__setattr__(limits, name, _immutable(getattr(limits, name)))
         object.__setattr__(self, "limits", limits)
         _time_window(0.0, self.dt, self.horizon)
+
+
+@dataclass(frozen=True)
+class _MPCSettings(_JointGrid):
+    tracking_weight: float
+    control_weight: float
+    terminal_weight: float
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in ("tracking_weight", "control_weight", "terminal_weight"):
+            object.__setattr__(self, name, positive(getattr(self, name), name))
 
 
 @dataclass(frozen=True, eq=False)

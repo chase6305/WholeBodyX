@@ -223,7 +223,7 @@ def test_scenario_switch_rolls_back_when_new_component_reset_fails(component, ex
     assert session.steps == 1
 
 @pytest.mark.parametrize("controller", ["hierarchical", "minimax", "huber"])
-@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward"])
+@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward", "reach"])
 def test_task_and_preview_backends_compose_without_changing_defaults(controller, planner):
     registry = BackendRegistry()
     assert controller not in registry.names("planner")
