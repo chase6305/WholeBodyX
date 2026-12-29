@@ -420,6 +420,12 @@ def test_control_strategies_compare_conflict_and_full_resolution_plans():
     assert rest["stopping"]["velocities_rad_s"][-1] == [0., 0.]
     assert rest["reach"]["final_position_rad"] == pytest.approx([.32, .1])
     assert rest["reach"]["velocities_rad_s"][-1] == [0., 0.]
+    retract = results["retract"]
+    assert retract["local_peak_speed_rad_s"] < 1e-7
+    assert retract["initial_distances_m"] == pytest.approx([.25, .27])
+    assert max(retract["final_distances_m"]) < 1e-5
+    assert retract["peak_speed_rad_s"] <= 1. + 1e-6
+    assert retract["peak_acceleration_rad_s2"] <= 4. + 1e-6
     summaries = results["tracking"]
     assert summaries["blocked"]["decisions"] < summaries["full"]["decisions"]
     assert summaries["smooth"]["delta_v_rms_rad_s"] < summaries["full"]["delta_v_rms_rad_s"]

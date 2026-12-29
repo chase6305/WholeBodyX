@@ -13,7 +13,7 @@ C++ 与 Python 均可实现控制器和规划器的机器人控制框架。
 ## 文档
 
 - [功能、接口和算法设计](docs/design.md)
-- [关节 MPC 与速度级 WBC 的选型、轨迹预览和对照实验](docs/control_strategies.md)
+- [关节和空间位置 MPC 与速度级 WBC 的选型、轨迹预览和对照实验](docs/control_strategies.md)
 - [开源仓库参考与取舍](docs/open_source_references.md)
 - [可视化工具与操作](docs/visualization.md)
 - [验证结果与界面截图](docs/validation.md)
@@ -77,7 +77,8 @@ uv run --extra viz wholebodyx view tracking
 
 默认 `python` 采用加权 WBC 和关节 MPC。可切换到分层 `hierarchical`、最坏误差 `minimax`、抗异常目标的 `huber` 或保持任务方向的 `task-scaling`，
 也可选用平滑 `smooth`、分块 `blocked`、末段静止 `stopping` 或参考速度前馈 `feedforward` MPC。
-这四种规划器支持未来轨迹。固定目标还可选择按可达范围尽早停车的 `reach`，详见[策略对照](docs/control_strategies.md)。
+这四种规划器支持未来轨迹。固定目标还可选择按可达范围尽早停车的 `reach`。
+提供机器人模型时可以直接用 `FrameTrackingMPC` 预览一个或多个末端的位置，详见[策略对照](docs/control_strategies.md)。
 
 原有 `native` 提供 C++ 后端。`sparse` 和 `native-sparse` 采用未消元稀疏问题，
 适合单独评估较长预测范围。`native-sparse` 需要重新构建匹配的扩展。
@@ -157,7 +158,7 @@ CMake toolchain 或依赖查找配置。当前 wheel 为本机构建产物，尚
 | Python 状态与 QP | `python/wholebodyx/types.py`、`qp.py` |
 | Python WBC / MPC | `python/wholebodyx/wbc.py`、`mpc.py` |
 | 任务优先级与误差处理 | `task_wbc.py`、`huber_wbc.py`、`task_scaling.py` |
-| 关节预览与可达停车 | `preview_mpc.py`、`reach_mpc.py` |
+| 轨迹预览、可达停车与空间跟踪 | `preview_mpc.py`、`prediction.py`、`reach_mpc.py`、`frame_mpc.py` |
 | 模型、任务、积分仿真 | `python/wholebodyx/model.py`、`tasks.py`、`simulation.py` |
 | 跨语言适配 | `python/wholebodyx/native.py`、`bindings/` |
 | 关节顺序映射与控制器/规划器包装 | `python/wholebodyx/joint_order.py`、`include/wholebodyx/joint_order.hpp` |

@@ -1,4 +1,4 @@
-# 如何选择关节 MPC 和速度级 WBC
+# 如何选择 MPC 和速度级 WBC
 
 现有的 `python`、`native`、`sparse`、`native-sparse` 保留原有行为。以下策略使用 Python 核心依赖，
 可以在同一个控制循环里分别选择规划器和控制器。先用双臂积分模型对照各自的目标。
@@ -22,6 +22,7 @@ uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hie
 | 执行到预测末端时可以静止 | `stopping` | `StoppingJointMPC` | 末段速度固定为零，制动距离或步数不足时可能无解 |
 | 已知随时间变化的参考位置 | `feedforward` | `FeedforwardJointMPC` | 同时跟踪位置与各段平均参考速度，依赖未来目标的质量 |
 | 多个关节尽早在固定目标处停住 | `reach` | `ReachabilityJointMPC` | 优先减小停车位置误差，再最小化共同停车步数。只能用于固定目标 |
+| 给定一个或多个空间目标 | 需传入机器人模型 | [`FrameTrackingMPC`](#直接预览空间位置) | 直接优化末端位置误差，使用有限次局部迭代 |
 
 以上规划器都接受 `solve(state, goal)`。`reach` 的用法见下文。
 
@@ -152,6 +153,50 @@ reference = track(state, [.1])
 
 `reach` 的首个关节依次执行 0.4、0.8、0.8、0.8、0.4、0 rad/s，另一个关节在前五段保持 0.2 rad/s。
 最早停车针对关节独立、分段恒速的预测模型。WBC 限幅、额外任务、跟踪误差和控制网格都会改变实际到达时间。
+
+### 直接预览空间位置
+
+`FrameTrackingMPC` 使用固定基座模型和指定的末端。可以直接给出目标点，不需要先求出一条关节轨迹。
+`solve_positions` 接受形状为 `(末端数, 3)` 的固定目标，或者形状为 `(预测步数, 末端数, 3)` 的未来目标序列。
+坐标以米计，按 `frames` 的顺序排列。可用 `posture` 提供一个固定关节参考，默认使用本次实测位置。
+
+```python
+import numpy as np
+from wholebodyx import FrameTrackingMPC, RobotState
+from wholebodyx.model import PlanarDualArm
+
+model = PlanarDualArm()
+state = RobotState(np.zeros(6), np.zeros(6))
+planner = FrameTrackingMPC(model, ("left_ee", "right_ee"), horizon=20, dt=.05)
+outcome = planner.solve_positions(state, [[.65, .4, 0.], [.63, -.4, 0.]])
+if outcome.plan is None:
+    raise RuntimeError(outcome.solver.detail)
+print(outcome.plan.velocities[0], planner.last_costs)
+```
+
+也可以把同一规划器传给同步的 `MPCReferenceManager` 或 `VelocitySession`。
+此时 `solve` 和 `solve_trajectory` 用正运动学将关节目标转换为末端位置，关节参考同时参与姿态代价。
+规划器需要模型实例，不能只由关节范围构造，未注册为通用进程后端。
+一个实例及其模型由同一线程使用。
+
+每个预测时刻的跟踪项为各末端位置误差平方和乘以各自的 `frame_weights`，再加
+`posture_weight * ||q - q_ref||²`。该项整体乘以跟踪权重，最后一个时刻改用终端权重。
+各段另加 `control_weight * ||v||²`。报告的代价为上述各项之和的一半。
+
+从制动、上一条计划的剩余速度和朝向参考姿态的匀速运动中选择代价较低的可行起点。
+手臂伸直时，沿臂向内的目标可能让一阶梯度为零。此时尝试沿雅可比零空间逐渐加速，
+只保留满足关节边界且能降低实际代价的方向。运行 `examples/python/control_strategies.py`，
+查看 `retract`。初始双手分别离目标 25 和 27 cm，单步末端任务给出零速。
+每 50 ms 重新规划并交给 WBC 执行首段速度，3 秒后两手的目标距离均小于 0.01 mm。
+
+每轮高斯–牛顿迭代线性化所有预测时刻的正运动学，用带状 QP 保留同一时刻的关节耦合。
+先检查无约束解，必要时再引入位置、速度和速度变化约束的内点迭代。
+显式传入 `solver` 时，子问题为稀疏 QP，变量是各步相对于实测关节位置的位移除以 `dt`。
+返回的 `QPResult.x` 是按时间展开的完整速度，`iterations` 累计所有子问题的内部迭代次数。
+每轮回溯都重新计算实际位置和代价。`last_costs` 保留最近一次成功规划的起始代价与逐轮下降记录。
+
+这是有限次局部优化，默认最多 4 轮。成功表示得到了预测窗口内关节约束通过验收的计划。
+目标可能不可达，窗口外也可能需要额外制动。该模型不包含碰撞、接触力或浮动基座平衡约束。
 
 ## 选择 WBC
 
