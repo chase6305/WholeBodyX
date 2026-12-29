@@ -12,8 +12,9 @@ from weakref import ref
 import numpy as np
 import pytest
 
-from wholebodyx import (AsyncMPCReferenceManager, BackendRegistry, JointLimits, JointPlan,
-                        FrameTrajectory, JointTrajectory, ProcessMPCWorker, RobotState)
+from wholebodyx import (AsyncMPCReferenceManager, BackendRegistry, BallObstacle, ClearanceCost,
+                        FrameTrajectory, JointLimits, JointPlan, JointTrajectory,
+                        ProcessMPCWorker, RobotState)
 
 
 def limits(n=3):
@@ -33,7 +34,7 @@ def receive(worker, timeout=10.):
 
 
 @pytest.mark.parametrize("backend", [
-    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping", "feedforward", "reach",
+    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping", "feedforward", "cem", "mppi", "reach",
 ])
 def test_spawned_backend_returns_validated_current_request_and_closes(backend):
     if backend.startswith("native"):
@@ -64,7 +65,7 @@ def test_spawned_backend_returns_validated_current_request_and_closes(backend):
                 worker._snapshot(bad, reply.state)
         else:
             expected = decision[-velocities.size:].reshape(velocities.shape)
-        if backend in ("stopping", "reach"):
+        if backend in ("stopping", "reach", "cem", "mppi"):
             np.testing.assert_array_equal(velocities[-1], np.zeros(3))
         np.testing.assert_array_equal(velocities.view(np.uint64), expected.view(np.uint64))
         for value in (reply.state.q, reply.state.v, reply.goal, reply.outcome.solver.x):
@@ -346,7 +347,7 @@ def test_close_during_real_pending_solve_reaps_child_and_relay():
         worker.close()
     assert not worker._relay.is_alive() and not Path(f"/proc/{worker.pid}").exists()
 
-@pytest.mark.parametrize("name", ["hierarchical", "minimax", "huber", "task-scaling", "constrained", "other"])
+@pytest.mark.parametrize("name", ["hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier", "other"])
 def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
     with pytest.raises(ValueError, match="built-in joint MPC"):
         ProcessMPCWorker(limits(), backend=name)
@@ -357,6 +358,8 @@ def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
     ("smooth", {"slew_weight": .2}), ("blocked", {"block_lengths": (3, 2, 7)}),
     ("feedforward", {"feedforward_gain": .5, "slew_weight": .4}),
     ("feedforward", {"feedforward_gain": 0.}),
+    ("cem", {"samples": 18, "iterations": 3, "knots": 4, "noise": .3, "elite_fraction": .25}),
+    ("mppi", {"seed": 731, "batch_size": 9, "temperature": .7}),
 ])
 def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(backend, options):
     state = RobotState([.1, -.2, .3], [0.]*3, 4.)
@@ -407,10 +410,37 @@ def test_spawned_preview_matches_in_process_and_sends_only_numeric_positions(bac
                 worker.submit(state, invalid)
         repeated = receive(worker)
         np.testing.assert_array_equal(repeated.goal, reply.goal)
+        # Sampling planners carry their random stream and shifted solution
+        # into the next request. Compare matching steps in both processes.
+        if backend in ("cem", "mppi"):
+            reference = direct.solve_trajectory(state, reply.goal)
         np.testing.assert_allclose(repeated.outcome.plan.velocities,
                                    reference.plan.velocities, atol=1e-7)
         assert worker.statistics["submitted"] == 2
     assert not worker._relay.is_alive() and not Path(f"/proc/{worker.pid}").exists()
+
+
+@pytest.mark.parametrize("backend", ["cem", "mppi"])
+def test_spawned_sampling_copies_builtin_cost_and_rechecks_padded_segments(backend):
+    lim = JointLimits([-1., -.72], [1., .72], [1.1, 1.1], [3., 3.])
+    state = RobotState([-.7, 0.], [0., 0.])
+    goal = [.7, 0.]
+    ball = BallObstacle([0., 0.], .23, projection=np.eye(2), padding=.03)
+    cost = ClearanceCost([ball], buffer=.04, weight=400., goal=goal)
+    params = dict(horizon=28, dt=.1, samples=128, knots=7, noise=.55,
+                  tracking_weight=5., control_weight=.05, terminal_weight=45.)
+    direct = BackendRegistry().create_planner(backend, lim, rollout_cost=cost, **params)
+    expected = direct.solve(state, goal).plan
+    with ProcessMPCWorker(lim, backend=backend, rollout_cost=cost, **params) as worker:
+        assert worker.rollout_cost is not cost and worker.rollout_cost.obstacles[0] is not ball
+        assert worker.submit(state, goal) is not None
+        actual = receive(worker).outcome.plan
+        np.testing.assert_allclose(actual.velocities, expected.velocities, atol=1e-8)
+        assert ball.segment_clearance(actual.positions).min() >= 0.
+        assert actual.positions[:, 0].max() > .3
+        straight = BackendRegistry().create_planner("reach", lim, horizon=28, dt=.1)
+        with pytest.raises(ValueError, match="padded obstacle"):
+            worker._snapshot(straight.solve(state, goal), state)
 
 
 def test_fixed_goal_backend_rejects_path_without_sampling_or_replacing_request():
@@ -432,6 +462,11 @@ def test_fixed_goal_backend_rejects_path_without_sampling_or_replacing_request()
     ("feedforward", {"feedforward_gain": np.nan}, ValueError),
     ("feedforward", {"slew_weight": -1.}, ValueError),
     ("reach", {"block_lengths": (30,)}, TypeError),
+    ("cem", {"samples": 0}, ValueError),
+    ("cem", {"rollout_cost": lambda *args: None}, TypeError),
+    ("mppi", {"rollout_cost": ClearanceCost([BallObstacle([0.], .1)])}, ValueError),
+    ("mppi", {"elite_fraction": .2}, TypeError),
+    ("mppi", {"temperature": 0.}, ValueError),
     ("stopping", {"feedforward_gain": 1.}, TypeError),
     ("smooth", {"block_lengths": (30,)}, TypeError),
     ("python", {"slew_weight": .1}, TypeError),

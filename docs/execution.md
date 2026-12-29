@@ -109,6 +109,12 @@ PYTHONPATH=build/native uv run --extra urdf python examples/python/urdf_tracking
 `blocked` 可设 `block_lengths`，`feedforward` 可设 `feedforward_gain` 和 `slew_weight`。
 创建进程前会校验并复制这些参数。自定义 worker 使用非默认分块时，应暴露不可变的
 `block_lengths`，以便调度器核对分块决策与展开后的逐步速度。
+
+`cem` 和 `mppi` 支持 `samples`、`iterations`、`knots`、`noise`、`batch_size` 和 `seed`，
+还分别接受 `elite_fraction` 和 `temperature`。子进程支持由内置 `BallObstacle` 构成的
+[`ClearanceCost`](sampled_navigation.md)。构造时复制几何与缓冲设置，
+relay 会检查返回计划的每个线段。自定义 `rollout_cost` 只能在进程内使用。
+
 父进程的 relay 线程负责全部管道收发、结果快照和物理校验。
 控制线程的 `submit/poll/cancel` 不等待管道、求解器或被占用的 relay 锁。
 速度轨迹和求解器决策中的速度分量逐位一致时，子进程只发送一份速度数据。
@@ -125,7 +131,7 @@ relay 重建速度轨迹并验收其维度、积分、边界和速度变化率�
 和当前控制区间。使用自定义 worker、替换轮询方法，或接收时的限位与 worker 不一致时，
 控制线程对回复执行完整验收。
 
-使用 `smooth`、`blocked`、`stopping` 或 `feedforward` 时，可在 `seed` 与后续的
+使用 `smooth`、`blocked`、`stopping`、`feedforward`、`cem` 或 `mppi` 时，可在 `seed` 与后续的
 `session.step` 中传入同一个 `JointTrajectory` 实例。新实例会隔离旧请求。申请重规划时，
 调用方按预测状态的时间采样，未来 N 个位置构成一份数值快照。前馈系数大于零时还会采样该预测起点。
 `PlanningReply.goal` 保留本次请求的数值快照，`references.active_goal` 返回已接续的轨迹实例

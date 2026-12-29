@@ -53,6 +53,16 @@ def _feedforward_planner(limits, **settings):
     return FeedforwardJointMPC(limits, **settings)
 
 
+def _cem_planner(limits, **settings):
+    from .sampling_mpc import CrossEntropyMPC
+    return CrossEntropyMPC(limits, **settings)
+
+
+def _mppi_planner(limits, **settings):
+    from .sampling_mpc import PathIntegralMPC
+    return PathIntegralMPC(limits, **settings)
+
+
 def _hierarchical_controller(limits):
     from .task_wbc import HierarchicalWBC
     return HierarchicalWBC(limits)
@@ -76,6 +86,11 @@ def _task_scaling_controller(limits, **settings):
 def _constrained_controller(limits, **settings):
     from .constrained_wbc import ConstrainedWBC
     return ConstrainedWBC(limits, **settings)
+
+
+def _barrier_controller(limits, **settings):
+    from .barrier_wbc import BrakingBarrierWBC
+    return BrakingBarrierWBC(limits, **settings)
 
 
 def _check_native():
@@ -111,6 +126,8 @@ _PREVIEW_PLANNERS = {
     "blocked": _blocked_planner,
     "stopping": _stopping_planner,
     "feedforward": _feedforward_planner,
+    "cem": _cem_planner,
+    "mppi": _mppi_planner,
 }
 
 _BUILTINS = {
@@ -125,6 +142,7 @@ _BUILTINS = {
     "huber": _Backend(_huber_controller, None, None),
     "task-scaling": _Backend(_task_scaling_controller, None, None),
     "constrained": _Backend(_constrained_controller, None, None),
+    "barrier": _Backend(_barrier_controller, None, None),
 }
 
 

@@ -66,7 +66,7 @@ def test_missing_native_api_is_reported_without_python_fallback(monkeypatch):
     statuses = {s.name: s for s in registry.status()}
     assert statuses["python"].available and not statuses["native"].available
     assert "missing JointLimits" in statuses["native"].detail
-    assert registry.names("controller", available_only=True) == ("python", "hierarchical", "minimax", "huber", "task-scaling", "constrained")
+    assert registry.names("controller", available_only=True) == ("python", "hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier")
     with pytest.raises(ImportError, match="Incompatible"):
         TrackingSession("native")
     TrackingSession().step()
@@ -222,8 +222,8 @@ def test_scenario_switch_rolls_back_when_new_component_reset_fails(component, ex
     session.step()
     assert session.steps == 1
 
-@pytest.mark.parametrize("controller", ["hierarchical", "minimax", "huber", "task-scaling", "constrained"])
-@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward", "reach"])
+@pytest.mark.parametrize("controller", ["hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier"])
+@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward", "cem", "mppi", "reach"])
 def test_task_and_preview_backends_compose_without_changing_defaults(controller, planner):
     registry = BackendRegistry()
     assert controller not in registry.names("planner")

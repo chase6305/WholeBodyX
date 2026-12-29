@@ -145,8 +145,14 @@ def _check_planner_decision(worker, plan, decision):
         blocks = np.repeat(blocks, _worker_blocks(worker), axis=0)
     if not np.array_equal(velocities, blocks):
         raise ValueError("worker returned inconsistent block velocities")
-    if backend in ("stopping", "reach") and np.any(velocities[-1] != 0.):
+    if backend in ("stopping", "reach", "cem", "mppi") and np.any(velocities[-1] != 0.):
         raise ValueError("worker returned a nonzero terminal velocity")
+    if backend in ("cem", "mppi") and getattr(worker, "rollout_cost", None) is not None:
+        from .obstacles import ClearanceCost
+        if isinstance(worker.rollout_cost, ClearanceCost):
+            for obstacle in worker.rollout_cost.obstacles:
+                if (obstacle.segment_clearance(plan.positions) < 0.).any():
+                    raise ValueError("worker plan intersects a padded obstacle")
 
 
 def _child_main(connection, backend, settings):
@@ -223,7 +229,9 @@ class ProcessMPCWorker:
 
     As in the in-process planners, smooth takes slew_weight,
     blocked takes block_lengths, feedforward takes feedforward_gain and
-    slew_weight. Options are validated and copied before the process starts.
+    slew_weight. Sampling planners support ClearanceCost with built-in
+    BallObstacle geometry. Arbitrary callbacks stay in-process.
+    Options are validated and copied before the process starts.
     """
 
     def __init__(
@@ -245,7 +253,16 @@ class ProcessMPCWorker:
             self._settings = _JointGrid(limits, horizon, dt, **strategy)
         else:
             settings = _MPCSettings
-            if backend in _PREVIEW_PLANNERS:
+            if backend in ("cem", "mppi"):
+                from .obstacles import ClearanceCost
+                from .sampling_mpc import _CEMSettings, _MPPISettings
+                settings = _CEMSettings if backend == "cem" else _MPPISettings
+                cost = strategy.get("rollout_cost")
+                if cost is not None:
+                    if type(cost) is not ClearanceCost:
+                        raise TypeError("process planner requires a built-in ClearanceCost")
+                    strategy["rollout_cost"] = cost._snapshot()
+            elif backend in _PREVIEW_PLANNERS:
                 from .preview_mpc import _BlockedSettings, _FeedforwardSettings, _SmoothSettings
                 settings = {"blocked": _BlockedSettings, "feedforward": _FeedforwardSettings,
                             "smooth": _SmoothSettings, "stopping": _MPCSettings}[backend]
@@ -317,6 +334,15 @@ class ProcessMPCWorker:
     block_lengths = property(lambda self: getattr(self._settings, "block_lengths", None))
     feedforward_gain = property(lambda self: getattr(self._settings, "feedforward_gain", None))
     slew_weight = property(lambda self: getattr(self._settings, "slew_weight", None))
+    samples = property(lambda self: getattr(self._settings, "samples", None))
+    iterations = property(lambda self: getattr(self._settings, "iterations", None))
+    knots = property(lambda self: getattr(self._settings, "knots", None))
+    noise = property(lambda self: getattr(self._settings, "noise", None))
+    seed = property(lambda self: getattr(self._settings, "seed", None))
+    batch_size = property(lambda self: getattr(self._settings, "batch_size", None))
+    elite_fraction = property(lambda self: getattr(self._settings, "elite_fraction", None))
+    temperature = property(lambda self: getattr(self._settings, "temperature", None))
+    rollout_cost = property(lambda self: getattr(self._settings, "rollout_cost", None))
     horizon = property(lambda self: self._settings.horizon)
     backend = property(lambda self: self._backend)
     dt = property(lambda self: self._settings.dt)
