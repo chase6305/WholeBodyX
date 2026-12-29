@@ -163,43 +163,63 @@ class HierarchicalWBC(_TaskController):
     def _velocity(self, levels, lo, hi):
         velocity = np.clip(np.zeros_like(lo), lo, hi)
         basis = np.eye(len(lo))[:, lo != hi]
-        iterations = 0
-        locks = []
-        for tasks in levels:
-            rows = _rows(tasks, len(lo))
-            if rows is None or not basis.shape[1]:
-                continue
-            jacobian, target, scale = rows
-            # A positive-weight posture target can be projected joint by
-            # joint. It fixes every output, including saturated ones.
-            if not locks and np.array_equal(jacobian, np.eye(len(lo))):
-                velocity = np.clip(target, lo, hi)
-                basis = basis[:, :0]
-                continue
-            weighted = _scaled(jacobian, target, scale)
-            if weighted is None:
-                continue
-            matrix, rhs = weighted
-            step, count, binding = _fit(
-                matrix @ basis, rhs - matrix @ velocity,
-                np.vstack((basis, -basis)), np.r_[hi - velocity, velocity - lo],
-            )
-            velocity += basis @ step
-            iterations += count
-            # The objective is strictly convex in the achieved outputs of
-            # positive-weight rows, even if joint velocities are nonunique.
-            # Check preservation in joint-velocity units, independent of
-            # the common units of a task or the weights of other rows.
-            magnitude = np.max(np.abs(jacobian), axis=1, keepdims=True)
-            jacobian /= np.where(magnitude > 0., magnitude, 1.)
-            locks.append((jacobian, jacobian @ velocity))
+        return _priority_velocity(levels, lo, hi, velocity, basis)
+
+
+def _priority_velocity(levels, lo, hi, velocity, basis, *, faces=None, bounds=None):
+    """Solve successive levels from a feasible velocity and its free directions.
+
+    With coupled bounds, faces @ velocity <= bounds includes all joint boxes.
+    Otherwise the joint boxes alone admit a simpler projection.
+    """
+    iterations = 0
+    locks = []
+    for tasks in levels:
+        rows = _rows(tasks, len(lo))
+        if rows is None or not basis.shape[1]:
+            continue
+        jacobian, target, scale = rows
+        # A positive-weight posture target can be projected joint by
+        # joint. It fixes every output, including saturated ones.
+        if faces is None and not locks and np.array_equal(jacobian, np.eye(len(lo))):
+            velocity = np.clip(target, lo, hi)
+            basis = basis[:, :0]
+            continue
+        weighted = _scaled(jacobian, target, scale)
+        if weighted is None:
+            continue
+        matrix, rhs = weighted
+        if faces is None:
+            projected, room = np.vstack((basis, -basis)), np.r_[hi - velocity, velocity - lo]
+        else:
+            projected, room = faces @ basis, bounds - faces @ velocity
+        step, count, binding = _fit(matrix @ basis, rhs - matrix @ velocity, projected, room)
+        velocity += basis @ step
+        iterations += count
+        # The objective is strictly convex in the achieved outputs of
+        # positive-weight rows, even if joint velocities are nonunique.
+        # Check preservation in joint-velocity units, independent of
+        # the common units of a task or the weights of other rows.
+        magnitude = np.max(np.abs(jacobian), axis=1, keepdims=True)
+        jacobian /= np.where(magnitude > 0., magnitude, 1.)
+        locks.append((jacobian, jacobian @ velocity))
+        if faces is None:
             basis = _nullspace(jacobian, basis, [row % len(lo) for row in binding])
+        else:
+            # A face with a positive multiplier binds at every optimum.
+            fixed = np.vstack((jacobian, faces[binding])) if binding else jacobian
+            basis = _nullspace(fixed, basis, [])
+    if faces is None:
         iterations += _minimum_norm(velocity, basis, lo, hi)
-        command = np.clip(velocity, lo, hi)
-        violation = np.max(np.abs(command - velocity))
-        for jacobian, achieved in locks:
-            violation = max(violation, np.max(np.abs(jacobian @ command - achieved)))
-        return command, iterations, violation
+    elif basis.shape[1]:
+        step, count, _ = _fit(basis, -velocity, faces @ basis, bounds - faces @ velocity)
+        velocity += basis @ step
+        iterations += count
+    command = np.clip(velocity, lo, hi)
+    violation = np.max(np.abs(command - velocity))
+    for jacobian, achieved in locks:
+        violation = max(violation, np.max(np.abs(jacobian @ command - achieved)))
+    return command, iterations, violation
 
 
 class MinimaxWBC(_TaskController):

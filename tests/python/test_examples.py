@@ -407,6 +407,7 @@ def test_control_strategies_compare_conflict_and_full_resolution_plans():
     assert velocities["python"] == pytest.approx(.6, abs=1e-6)
     assert velocities["hierarchical"] == pytest.approx(1.)
     assert velocities["minimax"] == pytest.approx(1/3)
+    assert velocities["constrained"] == pytest.approx(.6)
     assert velocities["huber"] == pytest.approx(3.75 / (4. + 1e-6))
     outlier = results["outlier_velocity_rad_s"]
     assert outlier["python"] == pytest.approx(1.)
@@ -496,3 +497,16 @@ def test_h1_frame_preview_tracks_virtual_points(motion):
     else:
         assert result["object_attached"] and result["object_lift_m"] > .2
         assert result["max_foot_error_m"] < .0005
+
+
+def test_relative_velocity_bounds_trade_midpoint_accuracy_for_coordination():
+    results = example("relative_velocity").run()
+    soft, bounded, locked = (results[k] for k in ("soft", "bounded", "equality"))
+    assert bounded["peak_axis_velocity_error_m_s"] <= .003 + 1e-9
+    assert locked["peak_axis_velocity_error_m_s"] < 1e-9
+    assert locked["peak_relative_error_mm"] < bounded["peak_relative_error_mm"] < 1.
+    assert soft["peak_relative_error_mm"] > 10.
+    assert soft["peak_midpoint_error_mm"] < bounded["peak_midpoint_error_mm"] < 5.
+    for result in results.values():
+        assert result["peak_speed_rad_s"] <= 1. + 1e-6
+        assert result["peak_acceleration_rad_s2"] <= 4. + 1e-6

@@ -73,6 +73,11 @@ def _task_scaling_controller(limits, **settings):
     return TaskScalingWBC(limits, **settings)
 
 
+def _constrained_controller(limits, **settings):
+    from .constrained_wbc import ConstrainedWBC
+    return ConstrainedWBC(limits, **settings)
+
+
 def _check_native():
     from .native import _extension
     _extension()
@@ -119,6 +124,7 @@ _BUILTINS = {
     "minimax": _Backend(_minimax_controller, None, None),
     "huber": _Backend(_huber_controller, None, None),
     "task-scaling": _Backend(_task_scaling_controller, None, None),
+    "constrained": _Backend(_constrained_controller, None, None),
 }
 
 

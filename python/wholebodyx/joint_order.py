@@ -91,6 +91,12 @@ class JointOrder:
     def task_to_backend(self, task):
         return LinearTask(self.to_backend(task.jacobian), task.target_velocity, task.weight)
 
+    def constraint_to_backend(self, constraint):
+        from .constrained_wbc import VelocityConstraint
+        if not isinstance(constraint, VelocityConstraint):
+            raise TypeError("expected a VelocityConstraint")
+        return VelocityConstraint(self.to_backend(constraint.jacobian), constraint.lower, constraint.upper)
+
     def command_to_model(self, command):
         return VelocityCommand(self.to_model(command.velocity), command.stamp, command.valid_until)
 
@@ -122,21 +128,27 @@ class ReorderedController:
     def reset(self):
         self.controller.reset()
 
-    def step(self, state, tasks, dt):
+    def _constraint_options(self, constraints):
+        rows = [self.order.constraint_to_backend(item) for item in constraints]
+        return {"constraints": rows} if rows else {}
+
+    def step(self, state, tasks, dt, *, constraints=()):
         result = self.controller.step(
             self.order.state_to_backend(state),
             [self.order.task_to_backend(task) for task in tasks],
-            dt,
+            dt, **self._constraint_options(constraints),
         )
         return self._control_result(result)
 
-    def step_levels(self, state, levels, dt):
+    def step_levels(self, state, levels, dt, *, constraints=()):
         """Preserve task priority groups when the controller supports them."""
         method = getattr(self.controller, "step_levels", None)
         if not callable(method):
             raise TypeError("wrapped controller does not support step_levels")
         tasks = [[self.order.task_to_backend(task) for task in level] for level in levels]
-        return self._control_result(method(self.order.state_to_backend(state), tasks, dt))
+        return self._control_result(method(
+            self.order.state_to_backend(state), tasks, dt, **self._constraint_options(constraints)
+        ))
 
     def _control_result(self, result):
         if not isinstance(result, ControlResult):

@@ -10,7 +10,7 @@ uv run wholebodyx run coordination --backend minimax
 uv run python examples/python/control_strategies.py --backend huber
 uv run wholebodyx run coordination --backend task-scaling
 uv run wholebodyx run mpc_retargeting --mpc-backend reach
-uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hierarchical minimax huber task-scaling
+uv run wholebodyx doctor --require smooth blocked stopping feedforward reach hierarchical minimax huber task-scaling constrained
 ```
 
 ## 选择 MPC
@@ -245,6 +245,7 @@ if not reference.success:
 | 最小化最坏误差 `MinimaxWBC` | `minimax` | 约 0.33 | 最小化所有行中最大的 `sqrt(weight) * abs(J v - target)` |
 | Huber 损失 `HuberWBC` | `huber` | 约 0.94 | 误差超过 `delta` 后，各行对目标函数的斜率保持不变 |
 | 统一任务缩放 `TaskScalingWBC` | `task-scaling` | 0.60 | 先按权重消解冲突，再尽量按统一的比例完成任务变化 |
+| 线性速度约束 `ConstrainedWBC` | `constrained` | 0.60 | 本例没有额外硬约束，两个软任务同级 |
 
 `hierarchical.step(state, tasks, dt)` 按列表顺序逐项降低优先级。要让多个任务同级，
 用 `step_levels` 显式分组。同层的权重决定平方误差的相对重要性。高优先级任务即使因饱和未达到目标，
@@ -323,6 +324,59 @@ print(result.command.velocity, controller.last_scale)
 比例为 1 也可能存在原始任务误差。当没有保留的变化量时比例按 1 计，复位或失败后为 `None`。
 若需要制动，缩放从 `v0` 对应的输出开始。某个分量完全无法按要求前进时，两个分量都可能暂停推进。
 若需要独立追踪其他目标，应考虑分层或加权最小二乘。
+
+### 限制多个关节或末端的组合速度
+
+`ConstrainedWBC` 接受 `VelocityConstraint(J, lower, upper)`，要求每一行满足
+`lower <= J @ v <= upper`。边界可为标量或每行一个数，允许用 `-np.inf` 省略下界，
+用 `np.inf` 省略上界。两侧相等就规定了一个速度。所有层都要满足这些约束。
+`step` 把软任务放在同一层，`step_levels` 按组从高到低优化，最后保留最小速度范数的解。
+
+```python
+import numpy as np
+from wholebodyx import ConstrainedWBC, JointLimits, LinearTask, RobotState, VelocityConstraint
+
+limits = JointLimits([-2., -2.], [2., 2.], [1., 1.])
+state = RobotState([0., 0.], [0., 0.])
+difference = VelocityConstraint([[1., -1.]], .2, .2)
+total = VelocityConstraint([[1., 1.]], -np.inf, .6)
+controller = ConstrainedWBC(limits, constraints=[difference])
+primary = LinearTask([[1., 0.]], [1.])
+secondary = LinearTask([[0., 1.]], [-1.])
+result = controller.step_levels(state, [[primary], [secondary]], .02, constraints=[total])
+if result.command is None:
+    raise RuntimeError(result.solver.detail)
+print(result.command.velocity)  # [0.4, 0.2]
+```
+
+构造时可以用 `constraints(state, dt)` 回调按当前状态计算硬约束，也可以传入固定序列。
+每次调用时的 `constraints=` 只在当前周期追加。用 `ReorderedController` 包装时，
+本次追加的雅可比按模型关节顺序填写，构造控制器时的固定约束和回调使用后端关节顺序。
+没有额外约束时，控制器仍保留关节位置、速度和离散制动边界。
+
+求解器以 2 的整数次幂缩放各行，从最接近零的关节可行速度出发。
+如有违反硬约束的行，先给各行引入同一非负松弛量，将其最小化并检查可行性。
+若无法满足约束，返回 `infeasible` 并且不生成命令。软任务优化阶段不再有松弛变量。
+每轮在当前生效的边界上做最小二乘拟合，必要时加入或释放边界。
+恢复到关节速度区间后，再检查所有原始约束。归一化残差超过 `1e-8` 或原始残差超过
+`1e-6` 时拒绝命令。遇到数值失败也不会沿用旧速度。
+
+```bash
+uv run python examples/python/relative_velocity.py
+```
+
+[双臂协作示例](../examples/python/relative_velocity.py) 同时跟踪双手中点、
+右手在左手坐标系中的位置和一个会使双手分开的关节姿态偏好。
+把相对位置误差乘以每秒 6 得到修正速度。三组使用相同软任务，控制周期为 20 ms，运行 4 秒。
+
+| 相对速度要求 | 最大相对位置误差，mm | 最大中点误差，mm |
+| --- | ---: | ---: |
+| 仅软任务 | 13.892 | 3.835 |
+| 每轴与修正速度相差不超过 3 mm/s | 0.717 | 4.074 |
+| 每轴等于修正速度 | 0.012 | 4.084 |
+
+速度约束作用于当前雅可比。即使速度满足等式，关节积分一步后的非线性相对位置仍可能有偏差。
+此例没有建模刚性抓取、接触力或碰撞。
 
 ## 可复现实验
 
