@@ -1,0 +1,197 @@
+"""Alternative preview parameterizations against independently lifted QPs."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from wholebodyx import JointLimits, JointMPC, OSQPSolver, QPResult, QuadraticProgram, RobotState
+from wholebodyx.preview_mpc import MoveBlockingMPC, SmoothJointMPC, StoppingJointMPC
+
+
+PLANNERS = (SmoothJointMPC, MoveBlockingMPC, StoppingJointMPC)
+LIMITS = JointLimits([-1., -2.], [1., 2.], [1., .7], [3., 2.])
+STATE = RobotState([.92, -.4], [.12, -.2], 5.)
+
+
+def reference_qp(planner, state, targets):
+    """One velocity per interval, with explicit equality rows for holds."""
+    n, dof = targets.shape
+    eye = np.eye(n*dof)
+    dynamics = np.kron(np.tri(n) * planner.dt, np.eye(dof))
+    changes = eye.copy()
+    changes[dof:] -= eye[:-dof]
+    prior = np.zeros(n*dof)
+    prior[:dof] = state.v
+    q0 = np.tile(state.q, n)
+    w = np.repeat([planner.tracking_weight]*(n-1) + [planner.terminal_weight], dof)
+    h = dynamics.T @ np.diag(w) @ dynamics + planner.control_weight * eye
+    g = dynamics.T @ (w * (q0 - targets.ravel()))
+    if isinstance(planner, SmoothJointMPC):
+        h += planner.slew_weight * (changes.T @ changes)
+        g -= planner.slew_weight * changes.T @ prior
+    limits = planner.limits
+    rows = [eye, dynamics]
+    bound = np.tile(limits.velocity, n)
+    lo = [-bound, np.tile(limits.lower, n) - q0]
+    hi = [bound, np.tile(limits.upper, n) - q0]
+    if limits.acceleration is not None:
+        delta = planner.dt * np.tile(limits.acceleration, n)
+        rows.append(changes)
+        lo.append(prior - delta)
+        hi.append(prior + delta)
+    if isinstance(planner, StoppingJointMPC):
+        rows.append(eye[-dof:])
+        lo.append(np.zeros(dof))
+        hi.append(np.zeros(dof))
+    for i in set(range(1, n)) - set(np.cumsum(planner.block_lengths)):
+        rows.append(changes[i*dof:(i+1)*dof])
+        lo.append(np.zeros(dof))
+        hi.append(np.zeros(dof))
+    qp = QuadraticProgram(h, g, np.vstack(rows), np.concatenate(lo), np.concatenate(hi))
+    result = OSQPSolver(eps_abs=1e-10, eps_rel=1e-10).solve(qp)
+    assert result.success
+    return result.x.reshape(n, dof)
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+@pytest.mark.parametrize("acceleration", [None, [3., 2.]])
+def test_trajectory_matches_full_velocity_model(kind, acceleration):
+    limits = JointLimits(LIMITS.lower, LIMITS.upper, LIMITS.velocity, acceleration)
+    options = {"block_lengths": (2, 1, 4, 2)} if kind is MoveBlockingMPC else {}
+    planner = kind(limits, horizon=9, dt=.09, **options)
+    targets = np.column_stack((np.linspace(1.2, .8, 9), np.linspace(.3, -.9, 9)))
+    answer = planner.solve_trajectory(STATE, targets)
+    expected = reference_qp(planner, STATE, targets)
+    assert answer.solver.success and answer.plan.stamp == STATE.stamp
+    assert answer.solver.x.size == len(planner.block_lengths) * 2
+    np.testing.assert_allclose(answer.plan.velocities, expected, atol=2e-6)
+    np.testing.assert_allclose(answer.plan.positions[1:],
+                               STATE.q + planner.dt * np.cumsum(expected, axis=0), atol=2e-6)
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+def test_constant_and_repeated_goal_agree(kind):
+    planner = kind(LIMITS)
+    point = planner.solve(STATE, [.3, -.6])
+    trajectory = planner.solve_trajectory(STATE, np.tile([.3, -.6], (planner.horizon, 1)))
+    np.testing.assert_allclose(point.plan.velocities, trajectory.plan.velocities, atol=1e-6)
+    assert planner.fixed_matrix_bytes > 0
+    planner.reset()
+    assert planner._last_plan is None
+    with pytest.raises(ValueError):
+        planner.solve(STATE, np.zeros((15, 2)))
+    for invalid in (np.zeros((14, 2)), np.zeros((15, 1)), np.full((15, 2), np.nan)):
+        with pytest.raises(ValueError):
+            planner.solve_trajectory(STATE, invalid)
+
+
+def test_smoothing_penalizes_change_from_measurement_even_at_one_step():
+    state = RobotState([0.], [.3])
+    planner = SmoothJointMPC(JointLimits([-2.], [2.], [1.]), horizon=1, slew_weight=1.)
+    result = planner.solve(state, [0.])
+    expected = .3 / (1. + .1 + 30.*.1**2)
+    assert result.plan.velocities[0, 0] == pytest.approx(expected)
+    with pytest.raises(ValueError):
+        SmoothJointMPC(LIMITS, slew_weight=0.)
+
+
+def test_stopping_plan_can_be_extended_at_rest():
+    limits = JointLimits([-1.], [1.], [1.], [1.])
+    state = RobotState([.95], [.2])
+    moving = JointMPC(limits, horizon=2).solve(state, [1.5]).plan
+    assert moving.velocities[-1, 0] > .1
+    stop = StoppingJointMPC(limits, horizon=2).solve(state, [1.5]).plan
+    np.testing.assert_allclose(stop.velocities[:, 0], [.1, 0.], atol=1e-7)
+    assert stop.positions[-1, 0] <= 1.
+    assert StoppingJointMPC(limits, horizon=1).solve(state, [0.]).plan is None
+
+
+@pytest.mark.parametrize("blocks", [(), (3,), (1, 0, 3), (2., 2), (True, 3), (-2, 6)])
+def test_reject_invalid_blocks(blocks):
+    with pytest.raises(ValueError, match="block lengths"):
+        MoveBlockingMPC(LIMITS, horizon=4, block_lengths=blocks)
+
+
+def test_blocked_warm_start_uses_shifted_interval_velocities_at_block_starts():
+    planner = MoveBlockingMPC(LIMITS, horizon=6, block_lengths=(1, 2, 3))
+    first = planner.solve(STATE, [.4, -.8])
+    assert first.plan is not None
+    assert not first.solver.x.flags.writeable
+    expected = first.plan.velocities[[1, 2, 4]].ravel()
+    captured = []
+
+    def solve(problem, warm_start):
+        captured.append(warm_start)
+        return QPResult("iteration_limit")
+
+    planner.solver = SimpleNamespace(solve=solve)
+    state = RobotState(first.plan.positions[1], first.plan.velocities[0], STATE.stamp + .1)
+    result = planner.solve(state, [.4, -.8])
+    assert result.plan is None and planner._last_plan is first.plan
+    np.testing.assert_array_equal(captured[0], expected)
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+@pytest.mark.parametrize("failure", ["nan", "complex", "short", "box", "slew"])
+def test_bad_solver_decisions_never_replace_last_plan(kind, failure):
+    planner = kind(LIMITS)
+    first = planner.solve(STATE, [.9, -.55])
+    x = np.zeros(len(planner.block_lengths) * 2)
+    if failure == "complex":
+        x = x.astype(complex)
+    elif failure == "short":
+        x = x[:-1]
+    else:
+        x[0] = {"box": 5., "nan": np.nan, "slew": -.5}[failure]
+    planner.solver = SimpleNamespace(solve=lambda *a, **kw: QPResult("solved", x, 7, 0.))
+    bad = planner.solve(STATE, [.9, -.55])
+    assert bad.plan is None and bad.solver.status == "error"
+    assert bad.solver.iterations == 7 and planner._last_plan is first.plan
+
+
+def test_nonzero_final_command_rejected_independently_of_solver():
+    planner = StoppingJointMPC(LIMITS)
+    x = np.zeros(2*planner.horizon)
+    x[-1] = .02
+    planner.solver = SimpleNamespace(solve=lambda *a, **kw: QPResult("solved", x, 7, 0.))
+    result = planner.solve(RobotState([0., 0.], [0., 0.]), [0., 0.])
+    assert result.plan is None and "terminal" in result.solver.detail
+
+
+def test_first_knot_is_checked_even_for_an_out_of_box_measured_position():
+    planner = MoveBlockingMPC(JointLimits([-1.], [1.], [1.]), horizon=4, block_lengths=[4])
+    # The final knot could be in the box, but knot 1 cannot get there.
+    assert planner.solve(RobotState([1.2], [0.]), [0.]).plan is None
+
+
+def test_default_blocks_keep_a_fine_prefix_and_cover_odd_horizons():
+    for horizon, expected in ((1, (1,)), (4, (1, 1, 1, 1)), (8, (1, 1, 1, 3, 2))):
+        planner = MoveBlockingMPC(LIMITS, horizon=horizon)
+        assert planner.block_lengths == expected
+        assert planner.formulate(STATE, STATE.q).gradient.size == len(expected) * 2
+    with pytest.raises(ValueError, match="block lengths"):
+        MoveBlockingMPC(LIMITS, block_lengths=3)
+
+
+def test_stopping_residual_is_zeroed_before_checking_physical_slew():
+    limits = JointLimits([-1.], [1.], [1.], [1.])
+    state = RobotState([0.], [0.])
+    planner = StoppingJointMPC(limits, horizon=3)
+    x = np.array([.1, .1, 8e-7])
+    planner.solver = SimpleNamespace(solve=lambda *a, **kw: QPResult("solved", x, 7, 0.))
+    result = planner.solve(state, [0.])
+    assert result.solver.x[-1] == result.plan.velocities[-1, 0] == 0.
+    assert x[-1] == 8e-7
+    x[1] += 1.5e-6
+    assert planner.solve(state, [0.]).plan is None
+    assert planner._last_plan is result.plan
+
+
+@pytest.mark.parametrize("kind", PLANNERS)
+def test_complex_goals_are_rejected_before_lossy_conversion(kind):
+    planner = kind(LIMITS)
+    with pytest.raises(ValueError, match="real"):
+        planner.solve(STATE, np.zeros(2, dtype=complex))
+    with pytest.raises(ValueError, match="real"):
+        planner.solve_trajectory(STATE, np.zeros((15, 2), dtype=complex))
