@@ -56,6 +56,28 @@ def _braking_acceleration(distance, speed, dt):
     return (u-speed)/dt
 
 
+def _rate(value, name):
+    if np.ndim(value) or np.asarray(value).dtype.kind not in "iuf":
+        raise ValueError(f"{name} must be a real scalar")
+    return positive(value, name)
+
+
+def _contraction_gains(rate, dt, name):
+    """Acceleration gains for a trapezoidal position and filtered error band."""
+    if rate*dt > 2.:
+        raise ValueError(f"{name} * dt must not exceed 2")
+    # For z = e + e_dot/rate and rho = (2-b)/b the bound on relative
+    # acceleration -kp*e - kd*e_dot + kp*w gives the convex updates
+    # z_next = rho*z + (1-rho)*w and
+    # e_next = rho*e + (1-rho)*(z + z_next)/2.
+    b = 1. + .5*rate*dt
+    kp = (rate/b)*(rate/b)
+    kd = (rate/b)*(1. + 1./b)
+    if not np.isfinite(kp) or kp == 0. or b == 1.:
+        raise ValueError(f"{name} cannot be represented at the control interval")
+    return kp, kd
+
+
 def _affine_space(matrix, rhs):
     """Particular solution and orthonormal free directions, including dependent rows."""
     u, singular, vt = np.linalg.svd(matrix, full_matrices=True)
@@ -162,21 +184,25 @@ class RobustContactWBC(ContactWBC):
     can act in addition to the nominal model. The same actuator torque must
     respect acceleration and wrench limits throughout this box. The default
     None only tightens the braking bounds. The optional posture_radius
-    limits excursions around the initial joint positions. Contacts must
-    remain fixed.
+    limits excursions around the initial joint positions. Set posture_rate
+    in 1/s to damp motion as joints approach these or the physical limits.
+    Contacts must remain fixed.
     """
 
-    def __init__(self, dynamics, initial, friction=.6, *, force_basis=None, posture_radius=None):
+    def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
+                 posture_radius=None, posture_rate=None):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
         self._force_basis = force_basis
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
+        self._posture_rate = None if posture_rate is None else _rate(posture_rate, "posture_rate")
         self._last_gradient = None
 
     force_basis = property(lambda self: self._force_basis)
     posture_radius = property(lambda self: self._posture_radius)
+    posture_rate = property(lambda self: self._posture_rate)
 
     def reset(self):
         super().reset()
@@ -193,6 +219,10 @@ class RobustContactWBC(ContactWBC):
         joints = slice(self._bounds_start+6, self._bounds_start+nv)
         lower[joints] = np.maximum(lower[joints], -_braking_acceleration(q-low, -v, dt))
         upper[joints] = np.minimum(upper[joints], _braking_acceleration(high-q, v, dt))
+        if self.posture_rate is not None:
+            kp, kd = _contraction_gains(self.posture_rate, dt, "posture_rate")
+            lower[joints] = np.maximum(lower[joints], kp*(low-q)-kd*v)
+            upper[joints] = np.minimum(upper[joints], kp*(high-q)-kd*v)
         basis = self.force_basis
         if callable(basis):
             basis = _force_basis(basis(state), nv)
@@ -312,31 +342,18 @@ class TubeContactWBC(RobustContactWBC):
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
-                 force_basis=None, posture_radius=None):
+                 force_basis=None, posture_radius=None, posture_rate=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
-                         posture_radius=posture_radius)
+                         posture_radius=posture_radius, posture_rate=posture_rate)
         self._com_radius = _radius(com_radius, 3, "com_radius")
-        if np.ndim(com_rate) or np.asarray(com_rate).dtype.kind not in "iuf":
-            raise ValueError("com_rate must be a real scalar")
-        self._com_rate = positive(com_rate, "com_rate")
+        self._com_rate = _rate(com_rate, "com_rate")
 
     com_radius = property(lambda self: self._com_radius)
     com_rate = property(lambda self: self._com_rate)
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         position, velocity, acceleration = reference
-        rate = self.com_rate
-        if rate*dt > 2.:
-            raise ValueError("com_rate * dt must not exceed 2")
-        # With b = 1 + dt*rate/2 and rho = (2-b)/b, the acceleration band
-        # below gives z_next = rho*z + (1-rho)*w, |w| <= com_radius.
-        # Trapezoidal integration then gives
-        # e_next = rho*e + (1-rho)*(z + z_next)/2.
-        b = 1. + .5*rate*dt
-        kp = (rate/b)*(rate/b)
-        kd = (rate/b)*(1. + 1./b)
-        if not np.isfinite(kp) or kp == 0. or b == 1.:
-            raise ValueError("com_rate cannot be represented at the control interval")
+        kp, kd = _contraction_gains(self.com_rate, dt, "com_rate")
         with np.errstate(over="raise", invalid="raise"):
             try:
                 target = (acceleration - terms.com_drift + kp*(position-terms.com)

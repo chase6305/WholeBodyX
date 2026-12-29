@@ -28,7 +28,7 @@ def _force_map(state):
     return matrix
 
 
-def _frame(demo, plant, terms, torque=None, motion=0., joints=None):
+def _frame(demo, plant, terms, torque=None, motion=0., joints=None, change=None):
     """Copy world-frame landmarks from the last evaluation at the plant state."""
     robot = demo.robot
     state = plant.read()
@@ -59,6 +59,7 @@ def _frame(demo, plant, terms, torque=None, motion=0., joints=None):
                 motion=round(float(motion), 6),
                 joints=joints,
                 torque=None if torque is None else round(float(torque), 4),
+                change=None if change is None else round(float(change), 5),
                 normal=None if torque is None else plant.wrench[2::6].round(2).tolist())
 
 
@@ -73,7 +74,7 @@ def write_replay(path, runs):
 
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), budget=(0., 5., 0.), posture_radius=None,
-          com_radius=.004, com_rate=8., frames=None):
+          posture_rate=None, com_radius=.004, com_rate=8., frames=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -104,12 +105,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         controller = demo.controller
         # Match the original demonstration when a push is configured.
         controller.contact_reserve = .5 if push.any() else 0.
-    elif backend == "tube":
-        controller = TubeContactWBC(robot, demo.state, com_radius=com_radius, com_rate=com_rate,
-                                    force_basis=basis, posture_radius=posture_radius)
     else:
-        kind = RobustContactWBC if backend == "robust" else PriorityContactWBC
-        controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius)
+        kind = {"robust": RobustContactWBC, "priority": PriorityContactWBC,
+                "tube": TubeContactWBC}[backend]
+        extras = dict(com_radius=com_radius, com_rate=com_rate) if backend == "tube" else {}
+        controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius,
+                          posture_rate=posture_rate, **extras)
     loop = TorqueControlLoop(plant, robot, controller, dt)
     loop.reset()
     requested = None
@@ -133,10 +134,13 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     results = dict(backend=backend, reference=reference, amplitude_m=amplitude,
                    push_N=push.tolist(), budget_N=budget.tolist() if backend != "weighted" else None,
                    posture_radius_rad=posture_radius if backend != "weighted" else None,
+                   posture_rate_per_s=posture_rate if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
     if backend == "tube":
         results.update(com_radius_m=com_radius, com_rate_per_s=com_rate)
     peak_error = squared = torque = contact = violation = motion = shift = 0.
+    last_torque = None
+    max_change = change_squared = 0.
     peak_reference = np.zeros(3)
     projected = 0
     stride = (steps+3199)//3200
@@ -166,6 +170,15 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 ("torque", effort, torque), ("motion", excursion, motion),
                 ("error", error, peak_error), ("shift", lateral, shift)
             ) if value > high or plant.steps == 1]
+            change = None
+            if last_torque is not None:
+                differences = abs(result.command.torque-last_torque)
+                change = float(differences.max())
+                if change > max_change or plant.steps == 2:
+                    peaks.append("change")
+                    max_change = change
+                change_squared += change**2
+            last_torque = result.command.torque
             peak_steps.update(dict.fromkeys(peaks, plant.steps))
             peak_error = max(peak_error, error)
             shift = max(shift, lateral)
@@ -176,11 +189,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                             result.control.contact_residual)
             projected += result.control.solver.detail.startswith("projected")
             if frames is not None:
-                joints = [int(efforts.argmax()), int(excursions.argmax())]
+                joints = [int(efforts.argmax()), int(excursions.argmax()),
+                          None if change is None else int(differences.argmax())]
                 if plant.steps % stride == 0:
-                    frames.append(_frame(demo, plant, terms, effort, excursion, joints))
+                    frames.append(_frame(demo, plant, terms, effort, excursion, joints, change))
                 elif peaks:
-                    frame = _frame(demo, plant, terms, effort, excursion, joints)
+                    frame = _frame(demo, plant, terms, effort, excursion, joints, change)
                     peak_frames.update(dict.fromkeys(peaks, frame))
     except RuntimeError as exc:
         results.update(status="stopped", detail=str(exc))
@@ -190,11 +204,15 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     results.update(completed_steps=plant.steps,
                    replans=demo.planner.replans if demo.planner is not None else 0,
                    projected_steps=projected)
+    if plant.steps >= 2:
+        results.update(max_torque_change_Nm=max_change,
+                       rms_torque_change_Nm=np.sqrt(change_squared/(plant.steps-1)))
     if plant.steps:
         if frames is not None:
             results.update(joint_names=joint_names)
             if frames[-1]["step"] != plant.steps:
-                frames.append(_frame(demo, plant, robot.terms(plant.read()), effort, excursion, joints))
+                frames.append(_frame(demo, plant, robot.terms(plant.read()),
+                                     effort, excursion, joints, change))
             if peak_frames:
                 keep = set(peak_steps.values()) - {f["step"] for f in frames}
                 samples = {f["step"]: f for f in peak_frames.values()}
@@ -221,6 +239,8 @@ if __name__ == "__main__":
                         help="absolute world-axis force bounds in N for all except weighted")
     parser.add_argument("--posture-radius", type=float,
                         help="maximum joint change in rad for all except weighted")
+    parser.add_argument("--posture-rate", type=float,
+                        help="optional joint limit approach rate in 1/s for all except weighted")
     parser.add_argument("--com-radius", type=float, default=.004,
                         help="CoM position radius per axis in m for tube")
     parser.add_argument("--com-rate", type=float, default=8.,

@@ -84,20 +84,22 @@ def test_warm_projection_releases_redundant_faces_and_handles_new_equalities():
 
 
 @pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC])
-def test_force_box_tightening_matches_all_independent_forward_corners(stance, kind):
+@pytest.mark.parametrize("rate", [None, 8.])
+def test_force_box_tightening_matches_all_independent_forward_corners(stance, kind, rate):
     robot, state = stance
     basis = np.zeros((robot.nv, 3))
     basis[:3] = np.diag([1., 5., 2.])
     basis[4, 0] = .03
     force = basis.copy()
-    controller = kind(robot, state, force_basis=basis)
+    options = {} if rate is None else dict(posture_radius=.02, posture_rate=rate)
+    controller = kind(robot, state, force_basis=basis, **options)
     basis.fill(0.)
     with pytest.raises(ValueError):
         controller.force_basis.setflags(write=True)
     target = robot.terms(state).com + [0., .005, 0.]
     problem, terms, rhs = controller.formulate(state, target)
     assert controller.previous is None
-    base = kind(robot, state).formulate(state, target).problem
+    base = kind(robot, state, **options).formulate(state, target).problem
     control = controller.solve(state, target)
     assert control.solver.success and control.violation < 1.e-8
     np.testing.assert_array_equal(problem.constraint, base.constraint)
@@ -231,6 +233,34 @@ def test_posture_radius_intersects_physical_limits_and_survives_reset(stance):
             PriorityContactWBC(robot, state, posture_radius=bad)
 
 
+def test_posture_rate_bounds_trapezoidal_motion_toward_each_limit(stance):
+    robot, initial = stance
+    dt, rate, radius = .005, 8., .2
+    q, v = initial.q.copy(), initial.v.copy()
+    q[7:9] += [.16, -.16]
+    v[6:8] = [.2, -.2]
+    state = DynamicsState(q, v)
+    target = robot.terms(state).com
+    controller = PriorityContactWBC(robot, initial, posture_radius=radius, posture_rate=rate)
+    problem, terms, _ = controller.formulate(state, target, dt)
+    start = robot.nv + len(terms.contact_jacobian) + 6
+    acc = np.array([problem.upper[start], problem.lower[start+1]])
+    assert acc[0] < 0. and acc[1] > 0.
+    # Saturation must give equality in the filtered position bound, even
+    # when the current speed would fit the discrete stopping constraint.
+    e = q[7:9]-initial.q[7:9]
+    z = e+v[6:8]/rate
+    next_v = v[6:8]+dt*acc
+    next_z = e+.5*dt*(v[6:8]+next_v)+next_v/rate
+    rho = (1.-.5*rate*dt)/(1.+.5*rate*dt)
+    np.testing.assert_allclose(next_z, rho*z+(1.-rho)*np.array([radius, -radius]), atol=1.e-14)
+    controller.reset()
+    assert controller.posture_rate == rate
+    for bad in (0., -1., True, np.nan, [3.], 1.j, 401.):
+        with pytest.raises(ValueError, match="posture_rate"):
+            RobustContactWBC(robot, initial, posture_rate=bad).formulate(state, target, dt)
+
+
 def test_force_basis_validation_and_nonunique_reactions(floating_robot, monkeypatch):
     robot, state = floating_robot
     for bad in (np.ones(robot.nv), np.ones((robot.nv-1, 1)), np.ones((robot.nv, 0)),
@@ -343,13 +373,19 @@ def test_contact_replay_preserves_measured_frames_and_failure_prefix(tmp_path):
     from compare_contact_wbc import trial, write_replay
 
     frames = []
-    result = trial("priority", steps=25, frames=frames)
+    result = trial("priority", steps=25, posture_rate=16., frames=frames)
     assert result["status"] == "completed"
     assert [f["step"] for f in frames] == list(range(26))
     assert frames[0]["normal"] is frames[0]["torque"] is None
     assert np.asarray(frames[-1]["pose"]).shape == (18, 3)
     assert min(frames[-1]["normal"]) > 0.
+    assert frames[0]["change"] is frames[1]["change"] is None
+    changes = [f["change"] for f in frames[2:]]
+    assert np.sqrt(np.mean(np.square(changes))) == pytest.approx(
+        result["rms_torque_change_Nm"], abs=.000006
+    )
     for field, summary in (("torque", "peak_torque_Nm"), ("motion", "peak_joint_change_rad"),
+                           ("change", "max_torque_change_Nm"),
                            ("error", "com_peak_mm")):
         peak = frames[result["peak_steps"][field]]
         assert peak[field] == pytest.approx(result[summary], abs=.000051)

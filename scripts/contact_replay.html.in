@@ -28,6 +28,7 @@ button:disabled,input:disabled {cursor:default; opacity:.6}
         background:radial-gradient(ellipse at 45% 34%,#245056,#142e3c 58%,#0e222e)}
 .stage .head {padding:15px 19px 0}
 .options {gap:1px; border-radius:9px; padding:3px; background:#eff4f4; font-size:13px}
+#signals {flex-wrap:wrap}
 .options button {padding:4px 9px; color:var(--muted)}
 .options button[aria-pressed=true] {background:white; color:var(--ink); box-shadow:0 1px 4px #19313d18; font-weight:600}
 .stage .options {background:#0b2631; font-size:12px}
@@ -156,7 +157,8 @@ footer {margin:10px 3px 0}
       <section class="panel plot">
         <div class="head"><h2>时间曲线</h2><div class="options" id="signals" aria-label="曲线指标">
           <button data-key="error">质心误差</button><button data-key="shift">侧移</button>
-          <button data-key="torque">力矩</button><button data-key="motion">关节偏移</button>
+          <button data-key="torque">力矩</button><button data-key="change">力矩变化</button>
+          <button data-key="motion">关节偏移</button>
         </div></div>
         <div class="chart"><canvas id="chart" aria-label="所有控制器的时间序列，点击定位到指定时刻"></canvas></div>
         <div class="metrics">
@@ -193,7 +195,7 @@ const magnitude = Math.hypot(...push), pushStep = Math.round(2/dt), pushEnd = Ma
 const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
-const unit = {error:"mm", shift:"mm", torque:"N·m", motion:"rad"};
+const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
 let selected = runs.find(r=>r.report.backend==="priority") || longest;
 let step = end>=pushStep && magnitude ? Math.min(end,Math.round(2.1/dt)) : Math.floor(end/4);
 let angle = -17, key = "error", playing = false, last, cursor;
@@ -444,6 +446,7 @@ function draw() {
   for (const b of $("signals").children) pressed(b,key===b.dataset.key);
   const extra=[];
   if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
+  if (r.posture_rate_per_s!=null) extra.push(r.posture_rate_per_s+" s⁻¹");
   if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
   $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :
       (extra.join(" · ") || "拖动旋转视角");
@@ -454,13 +457,13 @@ function draw() {
   $("reading").textContent=stale ? "已停止" : f[key]==null ? "—" :
       f[key].toFixed(key==="torque"?2:3)+" "+unit[key];
   $("reading").style.color=selected.color;
-  const joint=!stale && f.joints && (key==="torque" || key==="motion") ?
-    r.joint_names[f.joints[key==="torque" ? 0 : 1]] : "";
+  const index={torque:0,motion:1,change:2}[key];
+  const joint=!stale && f.joints && f.joints[index]!=null ? r.joint_names[f.joints[index]] : "";
   $("hint").textContent=joint ? jointName(joint) : key==="shift" ? "虚线为原始参考" :
     (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
   $("hint").title=joint;
-  $("peak").disabled=!r.peak_steps;
-  $("peak").title=r.peak_steps ? "绝对值峰值位于 "+seconds(r.peak_steps[key])+" s" : "";
+  $("peak").disabled=!r.peak_steps || r.peak_steps[key]==null;
+  $("peak").title=$("peak").disabled ? "" : "绝对值峰值位于 "+seconds(r.peak_steps[key])+" s";
   robot(f,pushing); chart(f,stale);
 }
 function pause() {
