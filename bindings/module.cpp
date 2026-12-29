@@ -1,4 +1,5 @@
 #include "wholebodyx/control.hpp"
+#include "wholebodyx/minimax_mpc.hpp"
 #include "wholebodyx/sparse_mpc.hpp"
 #include <pybind11/eigen.h>
 #include <pybind11/pybind11.h>
@@ -90,4 +91,21 @@ PYBIND11_MODULE(wholebodyx_native, module) {
       .def("formulate", &SparseJointMPC::formulate)
       .def_property_readonly("fixed_matrix_bytes", &SparseJointMPC::fixed_matrix_bytes)
       .def("solve", &SparseJointMPC::solve, py::call_guard<py::gil_scoped_release>());
+  py::class_<JointCorridor>(module, "JointCorridor")
+      .def(py::init<JointLimits, Matrix, Matrix, double, double, Vector>())
+      .def_property_readonly("lower", &JointCorridor::lower)
+      .def_property_readonly("upper", &JointCorridor::upper)
+      .def_property_readonly("dt", &JointCorridor::dt)
+      .def_property_readonly("stamp", &JointCorridor::stamp)
+      .def_property_readonly("disturbance", &JointCorridor::disturbance)
+      .def("velocity_bounds", &JointCorridor::velocity_bounds);
+  py::class_<MinimaxJointMPC>(module, "MinimaxJointMPC")
+      .def(py::init<JointLimits, int, double, Vector, Matrix>())
+      .def("reset", &MinimaxJointMPC::reset)
+      .def("solve", &MinimaxJointMPC::solve, py::call_guard<py::gil_scoped_release>())
+      .def("solve_trajectory", &MinimaxJointMPC::solve_trajectory,
+           py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("error_bounds", &MinimaxJointMPC::error_bounds, py::return_value_policy::copy)
+      .def_property_readonly("corridor", &MinimaxJointMPC::corridor)
+      .def("command", &MinimaxJointMPC::command);
 }

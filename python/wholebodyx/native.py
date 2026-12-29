@@ -2,8 +2,10 @@
 
 import numpy as np
 
-from .mpc import JointPlan, PlanResult, _MPCSettings
-from .qp import QPResult, QuadraticProgram
+from .corridor import JointCorridor, _Viability
+from .minimax_mpc import MinimaxJointMPC
+from .mpc import JointPlan, PlanResult, _JointGrid, _MPCSettings
+from .qp import QPResult, QuadraticProgram, _immutable, _real_qp_array
 from .types import VelocityCommand, array
 from .wbc import ControlResult, _validate_cost_weights
 from ._solver_execution import OSQP_EXECUTION_LOCK
@@ -36,6 +38,13 @@ def _sparse_extension():
         raise ImportError(
             "Incompatible wholebodyx-native: missing SparseJointMPC; rebuild the native wheel"
         )
+    return module
+
+
+def _minimax_extension():
+    module = _extension()
+    if not all(hasattr(module, name) for name in ("JointCorridor", "MinimaxJointMPC")):
+        raise ImportError("Incompatible wholebodyx-native: missing minimax support; rebuild the native wheel")
     return module
 
 
@@ -109,6 +118,13 @@ class NativeWBC:
         return ControlResult(_result(native_result.solver, command), command)
 
 
+def _plan_result(native_result):
+    plan = native_result.plan
+    if plan is not None:
+        plan = JointPlan(plan.positions, plan.velocities, plan.stamp, plan.dt)
+    return PlanResult(_result(native_result.solver), plan)
+
+
 class _NativeMPC:
     """Share reset, result conversion and storage diagnostics."""
 
@@ -124,15 +140,7 @@ class _NativeMPC:
         native_state = _state(self._module, state)
         with OSQP_EXECUTION_LOCK:
             native_result = self._impl.solve(native_state, goal)
-        native_plan = native_result.plan
-        plan = (
-            JointPlan(
-                native_plan.positions, native_plan.velocities, native_plan.stamp, native_plan.dt
-            )
-            if native_plan is not None
-            else None
-        )
-        return PlanResult(_result(native_result.solver), plan)
+        return _plan_result(native_result)
 
 
 class NativeMPC(_NativeMPC):
@@ -207,3 +215,61 @@ class NativeSparseMPC(_NativeMPC):
             native_problem.lower,
             native_problem.upper,
         )
+
+
+class NativeJointCorridor(JointCorridor):
+    """Read-only native feedback windows with the same CorridorWBC contract."""
+
+    def __init__(self, limits, lower, upper, dt, *, stamp=0., disturbance=0.):
+        lower = _real_qp_array(lower, 2, "corridor lower")
+        upper = _real_qp_array(upper, 2, "corridor upper")
+        grid = _Viability(_JointGrid(limits, len(lower), dt), disturbance)
+        module = _minimax_extension()
+        impl = module.JointCorridor(_limits(module, grid.settings.limits), lower, upper,
+                                    grid.settings.dt, stamp, grid.disturbance)
+        self._attach(grid, module, impl)
+
+    @classmethod
+    def _from_impl(cls, grid, module, impl):
+        result = cls.__new__(cls)
+        result._attach(grid, module, impl)
+        return result
+
+    def _attach(self, grid, module, impl):
+        self._grid, self._module, self._impl = grid, module, impl
+        self._stamp = impl.stamp
+        self._lower, self._upper = _immutable(impl.lower), _immutable(impl.upper)
+
+    def velocity_bounds(self, state):
+        return self._impl.velocity_bounds(_state(self._module, state))
+
+
+class NativeMinimaxJointMPC(MinimaxJointMPC):
+    """C++ minimax projection with a snapshot of the solved feedback corridor."""
+
+    def __init__(self, limits, horizon=15, dt=.1, *, disturbance=0., error_profile=None):
+        self._impl = None
+        super().__init__(limits, horizon, dt, disturbance=disturbance, error_profile=error_profile)
+        self._module = _minimax_extension()
+        self._impl = self._module.MinimaxJointMPC(
+            _limits(self._module, self.limits), self.horizon, self.dt,
+            self.disturbance, self.error_profile
+        )
+
+    def reset(self):
+        super().reset()
+        if self._impl is not None:
+            self._impl.reset()
+
+    def _solve(self, state, targets):
+        result = _plan_result(self._impl.solve_trajectory(_state(self._module, state), targets))
+        if result.plan is not None:
+            self._radii = _immutable(self._impl.error_bounds)
+            self._corridor = NativeJointCorridor._from_impl(
+                self._grid, self._module, self._impl.corridor
+            )
+        return result
+
+    def command(self, state):
+        out = self._impl.command(_state(self._module, state))
+        return VelocityCommand(out.velocity, out.stamp, out.valid_until)

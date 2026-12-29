@@ -129,9 +129,12 @@ class _TaskController:
     def reset(self):
         """Working sets belong to a single call."""
 
+    def _velocity_bounds(self, state, dt):
+        return self.limits.velocity_bounds(state, dt)
+
     def _step(self, state, tasks, dt):
         dt = positive(dt, "dt")
-        lo, hi = self.limits.velocity_bounds(state, dt)
+        lo, hi = self._velocity_bounds(state, dt)
         if np.any(lo > hi):
             return ControlResult(QPResult("infeasible", detail="inconsistent WBC velocity bounds"))
         try:

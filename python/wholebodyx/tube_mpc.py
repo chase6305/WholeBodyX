@@ -1,26 +1,14 @@
 """Disturbance tubes for a velocity integrator with bounded control changes."""
 
-from math import ulp
 from numbers import Real
 
 import numpy as np
 
+from ._feedback import _allowance, _feedback_index
 from .mpc import PlanResult, _velocity_changes
 from .preview_mpc import FeedforwardJointMPC
 from .qp import QPResult, _immutable
 from .types import VelocityCommand
-
-
-def _allowance(value, limits, name):
-    value = np.asarray(value)
-    if value.dtype.kind not in "iuf":
-        raise ValueError(f"{name} must be real")
-    if value.ndim == 0:
-        value = np.full(limits.lower.shape, value.item())
-    result = _immutable(value)
-    if result.shape != limits.lower.shape or not np.isfinite(result).all() or (result < 0.).any():
-        raise ValueError(f"{name} must be nonnegative and finite for each joint")
-    return result
 
 
 class TubeJointMPC(FeedforwardJointMPC):
@@ -136,13 +124,8 @@ class TubeJointMPC(FeedforwardJointMPC):
         if self._policy is None:
             raise ValueError("tube requires a successful plan")
         start, positions, velocities = self._policy
-        dt, now = self.dt, state.stamp
-        if not start <= now < start + len(velocities)*dt:
-            raise ValueError("tube plan is future-dated or expired")
-        k = round((now - start)/dt)
-        tol = min(dt/16., (k + 2)*max(ulp(now), ulp(start), ulp(dt)))
-        if k >= len(velocities) or abs(now - (start + k*dt)) > tol:
-            raise ValueError("tube feedback requires one sample per plan interval")
+        dt = self.dt
+        k = _feedback_index(state.stamp, start, dt, len(velocities), "tube")
         error = state.q - positions[k]
         if (np.abs(error) > self.radii[k] + 1e-8).any():
             raise ValueError("measured position is outside the tube")
