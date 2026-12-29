@@ -94,13 +94,10 @@ class _PreviewCoordinates:
     def __init__(self, planner):
         n = planner.horizon
         self.dual = None
-        # Below this crossover dense BLAS is already inexpensive.
-        self.band = None
-        if n >= 32:
-            try:
-                self.band = _BandedNewton(planner)
-            except FloatingPointError:
-                pass  # The original dense coordinates may still be usable.
+        try:
+            self.band = _BandedNewton(planner)
+        except FloatingPointError:
+            self.band = None  # The original dense coordinates may still be usable.
         factor = planner._unconstrained_factor[::2, ::2]
         self.transform = solve_triangular(factor, np.eye(n))
         capture = np.array([1., np.sqrt(planner.height / planner.gravity), 0.])

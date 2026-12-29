@@ -47,6 +47,7 @@ def test_constrained_fallback_preserves_original_solver(monkeypatch, kind):
     elif kind == "factorization":
         def fail(*args, **kwargs):
             raise np.linalg.LinAlgError("injected")
+        monkeypatch.setattr(_preview_qp, "cholesky_banded", fail)
         monkeypatch.setattr(_preview_qp, "cho_factor", fail)
     elif kind == "physical":
         monkeypatch.setattr(planner, "validate_plan", lambda plan: np.inf)
@@ -158,16 +159,17 @@ def test_retry_starts_with_fresh_jerks_and_keeps_qp_fallback(monkeypatch):
     planner = CoMPreviewMPC(SUPPORT, .8)
     starts = []
 
-    def fail(model, problem, bounds, start, barrier):
+    def fail(model, problem, bounds, start, barrier, **options):
         starts.append(start.copy())
         start.fill(np.nan)
         raise np.linalg.LinAlgError("injected")
 
     monkeypatch.setattr(_preview_qp, "_predict_correct", fail)
     plan = planner.plan([0., 0.], [.02, -.01], [.05, .03], np.tile([.08, .04], (20, 1)))
-    assert len(starts) == 2
-    np.testing.assert_array_equal(starts[0], starts[1])
-    assert np.isfinite(starts[1]).all()
+    assert len(starts) == 3  # one banded and both original dense attempts
+    for seed in starts[1:]:
+        np.testing.assert_array_equal(starts[0], seed)
+        assert np.isfinite(seed).all()
     assert planner._qp_solves == 1 and planner.validate_plan(plan) <= 1e-6
 
 
@@ -202,7 +204,7 @@ def test_original_units_refinement_recovers_scaled_stationarity():
     np.testing.assert_array_equal(dual, [1.000001, 0., 0., 0.])
 
 
-@pytest.mark.parametrize("n, dt, edges", [(32, .02, 3), (60, .1, 5), (100, .15, 8)])
+@pytest.mark.parametrize("n, dt, edges", [(20, .1, 4), (32, .02, 3), (60, .1, 5), (100, .15, 8)])
 def test_banded_newton_matches_full_normal_equation(n, dt, edges):
     from wholebodyx._preview_qp import _PreviewCoordinates
 

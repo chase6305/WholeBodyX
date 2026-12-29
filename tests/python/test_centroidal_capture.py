@@ -133,3 +133,18 @@ def test_rotated_support_recovery_keeps_original_certificate(monkeypatch):
     assert attempts[:2] == [False, True]
     assert planner._interior_solves == 1 and planner._qp_solves == 0
     assert planner.validate_plan(plan) <= 1e-10
+
+
+def test_short_triangular_support_near_acceleration_limit():
+    # A short preview from a switching trajectory. The initial lateral
+    # acceleration is almost at its lower bound.
+    support = [[-.12647898736736765, -.06451327059525166],
+               [.13307715770456832, -.055370577586431304],
+               [-.0065981703372006775, .11988384818168302]]
+    planner = CoMPreviewMPC(support, .55, horizon=20, dt=.05, capture_reserve=.001)
+    plan = planner.plan([-.027793344561120308, -.007680108299815206],
+                        [-.1944755896025127, .009848978530534337],
+                        [-.06831029545095002, -.5999999999966704],
+                        np.tile([-.00888622181758994, .07664661700170242], (20, 1)))
+    assert planner._interior_solves == 1
+    assert planner.validate_plan(plan) <= 1e-10
