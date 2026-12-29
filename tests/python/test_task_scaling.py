@@ -56,6 +56,23 @@ def test_progress_measured_from_required_braking_command():
         assert controller.last_scale == pytest.approx(fraction)
 
 
+@pytest.mark.parametrize("sign", [-1., 1.])
+def test_roundoff_at_braking_speed_does_not_stop_other_identity_tasks(sign):
+    limits = JointLimits([-1.]*2, [1.]*2, [1.]*2, [1., 5.])
+    state = RobotState([0., 0.], [sign*.4, 0.])
+    controller = TaskScalingWBC(limits)
+    lo, hi = limits.velocity_bounds(state, .1)
+    brake = lo[0] if sign > 0 else hi[0]
+    # The planner and the WBC can reach the same braking speed through
+    # different arithmetic. A one-ULP discrepancy must not stall joint 2.
+    for request, fraction in [(np.nextafter(brake, 0.), 1.), (brake - sign*1e-10, 0.)]:
+        task = LinearTask(np.eye(2), [request, .35])
+        result = controller.step(state, [task], .1)
+        assert controller.last_scale == pytest.approx(fraction)
+        assert (lo <= result.command.velocity).all() and (result.command.velocity <= hi).all()
+        np.testing.assert_allclose(result.command.velocity, [brake, .35*fraction], atol=1e-15)
+
+
 @pytest.mark.parametrize("q", [np.nextafter(.97, 0.), .97, np.nextafter(.97, 1.)])
 def test_collapsed_braking_interval_does_not_throttle_an_unrelated_joint(q):
     limits = JointLimits([-1.]*2, [1.]*2, [1.]*2, [1., 5.])

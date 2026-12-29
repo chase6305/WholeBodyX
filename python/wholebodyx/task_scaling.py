@@ -120,7 +120,11 @@ class TaskScalingWBC(_TaskController):
         origin = velocity[free]
         if np.array_equal(jacobian, np.eye(len(lo))) and scale.min() > self.rcond * scale.max():
             move = target[free] - origin
-            null, noise = np.empty((len(origin), 0)), 0.
+            null = np.empty((len(origin), 0))
+            # Even a direct joint target can differ from an active braking
+            # bound by a few ULPs. Use each joint's own resolution when
+            # selecting the common scale, then clip to the exact box below.
+            noise = np.minimum(1e-9, width_tol[free])
         else:
             weighted = _scaled(jacobian[:, free], target - jacobian @ velocity, scale)
             if weighted is None:
