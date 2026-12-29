@@ -311,7 +311,7 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 带状分解的工作量随预瞄长度线性增长，坐标变换和原问题验收仍使用稠密矩阵。
 
 在共享 Ryzen 9 9950X 的同一逻辑核、单线程数值库下，使用 NumPy 2.3.5、
-SciPy 1.17.1 和 OSQP 1.1.3，对照 `aabab05` 与 `bf86f5f`。
+SciPy 1.17.1 和 OSQP 1.1.3，对照 `aabab05` 与 `e8da682`。
 运行以下命令，每组预热 10 次，交替运行两版。测试固定初始状态，逐次改变目标相位，
 因此连续触限时可以复用上一次的内点解。下表为完整触限规划调用的各轮分位数中位数，
 最后一列为按需创建的额外数组缓存 `band_bytes`，与 `coordinate_bytes` 和 `dual_bytes` 分开统计。
@@ -319,23 +319,23 @@ SciPy 1.17.1 和 OSQP 1.1.3，对照 `aabab05` 与 `bf86f5f`。
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=python python scripts/compare_com_preview.py \
   --baseline-python /path/to/base/python --horizons 8 12 16 20 32 60 100 \
-  --rounds 4 --iterations 300 --output /tmp/com-preview.json
+  --rounds 6 --iterations 1000 --output /tmp/com-preview.json
 ```
 
 | 步数 | P50 主线 → 新版 (ms) | P95 主线 → 新版 (ms) | 额外字节 |
 | ---: | ---: | ---: | ---: |
-| 8 | 0.473 → 0.321 | 0.508 → 0.366 | 16,896 |
-| 12 | 1.443 → 0.390 | 1.819 → 0.472 | 18,048 |
-| 16 | 2.177 → 0.329 | 2.941 → 0.338 | 19,456 |
-| 20 | 1.118 → 0.349 | 1.269 → 0.579 | 21,120 |
-| 32 | 1.613 → 0.395 | 2.031 → 0.732 | 27,648 |
-| 60 | 4.705 → 0.773 | 5.754 → 1.226 | 51,840 |
-| 100 | 13.102 → 1.774 | 16.263 → 2.606 | 108,160 |
+| 8 | 0.447 → 0.301 | 0.457 → 0.306 | 16,896 |
+| 12 | 1.318 → 0.299 | 1.643 → 0.303 | 18,048 |
+| 16 | 1.981 → 0.312 | 2.656 → 0.316 | 19,456 |
+| 20 | 1.062 → 0.326 | 1.156 → 0.528 | 21,120 |
+| 32 | 1.618 → 0.364 | 2.019 → 0.681 | 27,648 |
+| 60 | 4.404 → 0.707 | 5.260 → 1.140 | 51,840 |
+| 100 | 12.118 → 1.559 | 15.655 → 2.238 | 108,160 |
 
-两版各完成 25,200 次计时调用，覆盖自由、触限和混合输入，均无拒绝。
-最大物理违反量分别为 `3.995e-7` 以内和零。100 步触限首次调用中位数从 13.647 ms
-降至 4.210 ms。部分场景耗时上升，例如 8 步混合输入的 P95 从 0.550 ms
-增至 0.784 ms，100 步自由输入的 P50 从 0.183 ms 增至 0.209 ms。
+两版各完成 126,000 次计时调用，覆盖自由、触限和混合输入，均无拒绝。
+主线的最大物理违反量小于 `4e-7`，新版为零。100 步触限首次调用中位数从 13.288 ms
+降至 3.501 ms。部分场景耗时上升，例如 8 步混合输入的 P95 从 0.499 ms
+增至 0.687 ms，100 步自由输入的 P50 从 0.175 ms 增至 0.176 ms。
 共享机器的计时不能保证实时截止时间。
 
 ### 连续预瞄的初值与捕获点预留
@@ -360,28 +360,55 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=python python scripts/compar
 
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=python python scripts/check_com_replans.py \
-  --horizons 20 32 60 100 --modes outside circle switch --replans 2400 \
+  --horizons 8 12 16 20 32 60 100 --modes outside circle switch --replans 7200 \
   --capture-reserve 0.005 --output /tmp/com-capture.json
 ```
 
-在共享 Ryzen 9 9950X 上，`9a448b2` 的 24 组共 57,600 次重规划均成功，无 OSQP 调用，
+在共享 Ryzen 9 9950X 上，`696416e` 的 42 组共 302,400 次重规划均成功，无 OSQP 调用，
 未测得物理越界或加速度跳变。所有预测采样点到已内缩支撑边界的最小距离
 至少为 5 mm。对照中，`aabab05` 及 `d138023` 的默认终端约束在 32、60、
 100 步的越界输入下，都在第 21 次重规划时达到 OSQP 迭代上限。
 新增预留选项改变了可行域，应与默认问题分开比较。
 
 另用下列命令逐个预瞄间隔推进，改变支撑多边形、质心高度、时间步长和预留量。
-脚本逐行记录结果，任一轨迹失败会以非零状态退出。此短窗口测试有意包含无解样本。
+脚本逐行记录结果，任一轨迹失败会以非零状态退出。第二条命令有意包含无解样本。
 
 ```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=python python scripts/check_com_capture.py \
+  --seed 777 --seeds 10 --replans 400 --output /tmp/com-capture.jsonl
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=python python scripts/check_com_capture.py \
   --seed 1700 --seeds 3 --horizons 8 10 12 16 19 --replans 400 --output /tmp/com-short.jsonl
 ```
 
-`bf86f5f` 的 2,700 组轨迹中，8 步有 18 组、10 步有 1 组在后续重规划中失败，
+在 `696416e` 上，20、32、60、100 步的 7,200 组轨迹共 2,880,000 次规划全部通过，
+其中 2,871,102 次使用内点法，8,898 次使用自由解，最大物理违反量小于 `1.7e-14`。
+
+2,700 组短窗口轨迹中，8 步有 18 组、10 步有 1 组在后续重规划中失败，
 均为 50 ms 步长。对这 19 个初值，用 HiGHS 线性规划最大化约束的最小松弛量，
 最优值均为负。其余 2,681 组全程通过。捕获点预留不能保证下一步仍有可行解。
 使用短步长时应结合预瞄总时长回放实际目标和状态。
+
+### H1 触限预瞄回放
+
+用 `--constrained-preview` 在 H1 耐久测试中启用速度上限 0.04 m/s、jerk 上限
+1 m/s³ 和 5 mm 捕获点预留。示例默认参数不变。需要本地 H1 模型和 Pinocchio。
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=python python scripts/soak_h1_dynamics.py \
+  --controller mpc --constrained-preview --push-force 5 --amplitude .05 \
+  --seconds 21600 --output /tmp/h1-constrained.json
+```
+
+`e8da682` 在 5 N 周期扰动下完成 6 小时仿真，实际用时约 1,905 秒。
+4,320,000 个控制步中共重规划 216,000 次，191,700 次进入内点法，其余使用自由解，
+无 OSQP 回退、参考加速度连续性回退或 WBC 求解器恢复。最大接触位置漂移约 0.60 μm，
+最大质心跟踪误差约 26.85 mm。未测得接触力越界。
+
+`preview_timing` 分别统计整步和重规划的墙钟耗时，以及整步的线程 CPU 耗时。
+整步覆盖 `demo.step()`，包括 WBC 和仿真积分。上述回放中整步和重规划的最大墙钟
+耗时分别为 4.001 ms 以内和 2.149 ms 以内，均未超过 5 ms 控制周期。
+另一轮使用同样规划参数、3 N 周期扰动的 6 小时仿真中，单次重规划最高达到 6.31 ms。
+两轮共享机器负载不同，不能据此比较扰动力对性能的影响，也不能保证实时截止时间。
 
 ## 原生速度级 WBC
 
