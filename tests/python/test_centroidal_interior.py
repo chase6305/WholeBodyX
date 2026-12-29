@@ -266,3 +266,80 @@ def test_long_active_preview_uses_banded_factor(monkeypatch):
     plan = planner.plan(*np.zeros((3, 2)), np.tile([.08, .04], (100, 1)))
     assert planner._interior_solves == 1
     assert planner.validate_plan(plan) == 0
+
+
+@pytest.mark.parametrize("reserve", [0., .005])
+def test_shift_dual_preserves_row_order_and_drops_terminal_multiplier(reserve):
+    from wholebodyx._preview_qp import _shift_dual
+
+    n = 32
+    planner = CoMPreviewMPC(SUPPORT[:3], .8, horizon=n, capture_reserve=reserve)
+    dual = np.arange(len(planner.problem._constraint) + 10*n, dtype=float) + 1
+    shifted = _shift_dual(planner, dual)
+    widths = [2, 6, 2, 12, 3, 2, 6, 2]
+    start = 0
+    for i, width in enumerate(widths):
+        stages = 1 if i == 4 and not reserve else n
+        end = start + stages*width
+        before = dual[start:end].reshape(stages, width)
+        after = shifted[start:end].reshape(stages, width)
+        np.testing.assert_array_equal(after[:-1], before[1:])
+        np.testing.assert_array_equal(after[-1], np.zeros(width))
+        start = end
+    assert start == len(dual)
+    np.testing.assert_array_equal(dual, np.arange(len(dual)) + 1)
+
+
+def test_primal_dual_seed_only_reused_for_matching_state_and_cleared_on_reset():
+    from wholebodyx._preview_qp import _trials, _shift_dual
+
+    planner = CoMPreviewMPC(SUPPORT, .8, horizon=60)
+    zero = np.zeros((3, 2))
+    targets = np.tile([.08, .06], (60, 1))
+    first = planner.plan(*zero, targets)
+    model = planner._coordinates
+    dual = model.dual.copy()
+    _, _, options = next(_trials(planner, first.states[1], .1, model))
+    np.testing.assert_array_equal(options["guess"], _shift_dual(planner, dual))
+    model.dual = dual
+    _, _, options = next(_trials(planner, first.states[1], .05, model))
+    assert "guess" not in options
+    model.dual = dual
+    _, _, options = next(_trials(planner, zero, .01, model))
+    np.testing.assert_array_equal(options["guess"], dual)
+    planner.plan(*zero, targets)
+    assert model.dual is not None
+    planner.plan(*zero, np.zeros_like(targets))
+    assert model.dual is None
+    planner.plan(*zero, targets)
+    assert model.dual is not None
+    planner.reset()
+    assert model.dual is None
+
+
+def test_failed_warm_trial_keeps_fresh_primal_and_backend_paths(monkeypatch):
+    from wholebodyx import _preview_qp
+
+    planner = CoMPreviewMPC(SUPPORT, .8, horizon=32)
+    zero = np.zeros((3, 2))
+    targets = np.tile([.08, .06], (32, 1))
+    first = planner.plan(*zero, targets)
+    original = _preview_qp._predict_correct
+    guesses = []
+
+    def trial(model, problem, bounds, start, barrier, **options):
+        guesses.append(options.get("guess") is not None)
+        if guesses[-1]:
+            start.fill(np.nan)
+            raise FloatingPointError
+        assert np.isfinite(start).all()
+        return original(model, problem, bounds, start, barrier, **options)
+
+    monkeypatch.setattr(_preview_qp, "_predict_correct", trial)
+    second = planner.plan(*zero, targets, stamp=.01)
+    assert guesses[:2] == [True, False]
+    np.testing.assert_allclose(first.jerks, second.jerks)
+    assert planner._interior_solves == 2
+    planner.solver = OSQPSolver(eps_abs=1e-7, eps_rel=1e-7, max_iter=50000)
+    planner.plan(*zero, np.zeros_like(targets))
+    assert planner._coordinates.dual is None and planner._qp_solves == 1

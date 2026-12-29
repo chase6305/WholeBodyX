@@ -295,6 +295,8 @@ class CoMPreviewMPC:
 
     def reset(self):
         self.solver.reset()
+        if self._coordinates is not None:
+            self._coordinates.dual = None
         self.last_plan = None
         self.replans = 0
         self._direct_solves = self._interior_solves = self._qp_solves = 0
@@ -395,6 +397,8 @@ class CoMPreviewMPC:
             return None
         if free:
             self._direct_solves += 1
+            if self._coordinates is not None:
+                self._coordinates.dual = None
         else:
             self._interior_solves += 1
         return plan
@@ -444,6 +448,8 @@ class CoMPreviewMPC:
         problem = self.problem.problem(gradient / 1000.0, lower, upper)
         plan = self._fast_plan(problem, initial, nominal, stamp)
         if plan is None:
+            if self._coordinates is not None:
+                self._coordinates.dual = None
             self._qp_solves += 1
             result = self.solver.solve(problem)
             if not result.success:

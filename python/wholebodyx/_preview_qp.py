@@ -93,6 +93,7 @@ class _PreviewCoordinates:
 
     def __init__(self, planner):
         n = planner.horizon
+        self.dual = None
         # Below this crossover dense BLAS is already inexpensive.
         self.band = None
         if n >= 32:
@@ -229,16 +230,24 @@ def _initial_jerks(initial, dt, horizon):
     return jerks
 
 
-def _starts(planner, initial, stamp):
-    """Prefer an on-time shift. Always have a history-independent seed."""
+def _can_shift(planner, initial, stamp):
     previous = planner.last_plan
-    if (previous is not None
+    return (previous is not None
             and len(previous.jerks) == planner.horizon
             and abs(float(stamp) - previous.stamp - planner.dt) <= 1e-6 * planner.dt
-            and np.abs(previous.states[1] - initial).max() <= 1e-6):
-        shifted = np.zeros_like(previous.jerks)
-        shifted[:-1] = previous.jerks[1:]
-        yield planner._unconstrained_factor @ shifted.ravel(), .001
+            and np.abs(previous.states[1] - initial).max() <= 1e-6)
+
+
+def _shift_jerks(planner):
+    shifted = np.zeros_like(planner.last_plan.jerks)
+    shifted[:-1] = planner.last_plan.jerks[1:]
+    return planner._unconstrained_factor @ shifted.ravel()
+
+
+def _starts(planner, initial, stamp):
+    """Prefer an on-time shift. Always have a history-independent seed."""
+    if _can_shift(planner, initial, stamp):
+        yield _shift_jerks(planner), .001
 
     # Without a matching plan, a zero-jerk rollout can drift far outside
     # support. Start from a stopping sequence and retry with smaller initial
@@ -247,6 +256,51 @@ def _starts(planner, initial, stamp):
     start = planner._unconstrained_factor @ jerks.ravel()
     yield start.copy(), .001
     yield start, .0001
+
+
+def _shift_dual(planner, dual):
+    """Advance each row family one interval and zero the new last stage."""
+    n, edges = planner.horizon, len(planner.normals)
+    shifted = np.zeros_like(dual)
+    # Upper jerk, velocity and acceleration, followed by ZMP and capture.
+    # A terminal-only multiplier has no matching row at the next replan.
+    paired = (2, 6, 2)
+    upper = paired + (4*edges,)
+    if planner.capture_reserve:
+        upper += (edges,)
+    for start, widths in ((0, upper), (len(dual) - 10*n, paired)):
+        for width in widths:
+            end = start + n*width
+            shifted[start:end-width] = dual[start+width:end]
+            start = end
+    return shifted
+
+
+def _trials(planner, initial, stamp, model):
+    """Generate fresh primal buffers since each attempt modifies its seed."""
+    dual, model.dual = model.dual, None
+    previous = planner.last_plan
+    if dual is not None and previous is not None and len(previous.jerks) == planner.horizon:
+        if _can_shift(planner, initial, stamp):
+            yield _shift_jerks(planner), .001, dict(band=model.band, guess=_shift_dual(planner, dual))
+        elif np.array_equal(previous.states[0], initial):
+            # The measurement is unchanged but the requested preview may differ.
+            start = planner._unconstrained_factor @ previous.jerks.ravel()
+            yield start, .001, dict(band=model.band, guess=dual)
+    dense = _starts(planner, initial, stamp)
+    if model.band is None:
+        start, barrier = next(dense)
+        yield start, barrier, {}
+    else:
+        start, barrier = next(_starts(planner, initial, stamp))
+        yield start, barrier, dict(band=model.band)
+    if planner.capture_reserve:
+        # Large capture multipliers can amplify the interior padding past
+        # the allowed complementarity gap. Never change the certificate.
+        start, _ = next(_starts(planner, initial, stamp))
+        yield start, .01, dict(band=model.band, recovery=True)
+    for start, barrier in dense:
+        yield start, barrier, {}
 
 
 def _interior_decision(planner, problem, initial, stamp):
@@ -269,20 +323,9 @@ def _interior_decision(planner, problem, initial, stamp):
             if planner._coordinates is None:
                 planner._coordinates = _PreviewCoordinates(planner)
             model = planner._coordinates
-            if model.band is not None:
-                # Try the preferred seed once. Regenerate all dense seeds on
-                # failure, since the iteration updates its start in place.
-                start, barrier = next(_starts(planner, initial, stamp))
+            for start, barrier, options in _trials(planner, initial, stamp, model):
                 try:
-                    decision = _predict_correct(model, problem, bounds, start, barrier,
-                                                band=model.band)
-                except (FloatingPointError, np.linalg.LinAlgError):
-                    decision = None
-                if decision is not None:
-                    return decision
-            for start, barrier in _starts(planner, initial, stamp):
-                try:
-                    decision = _predict_correct(model, problem, bounds, start, barrier)
+                    decision = _predict_correct(model, problem, bounds, start, barrier, **options)
                 except (FloatingPointError, np.linalg.LinAlgError):
                     continue
                 if decision is not None:
@@ -292,7 +335,8 @@ def _interior_decision(planner, problem, initial, stamp):
         return None
 
 
-def _predict_correct(model, problem, bounds, start, barrier, *, band=None):
+def _predict_correct(model, problem, bounds, start, barrier, *,
+                     band=None, guess=None, recovery=False):
     newton = model if band is None else band
     rows = len(problem.upper)
     paired = 2 * model.pairs
@@ -310,21 +354,38 @@ def _predict_correct(model, problem, bounds, start, barrier, *, band=None):
     gradient = (model.transform.T @ problem.gradient.reshape(-1, 2)).ravel()
     x = start
     # Leave roundoff room at active faces. Acceptance uses unshifted bounds.
-    target = bounds - 1e-12
+    target = bounds - (5e-14 if recovery else 1e-12)
     # A tiny time offset at the next sample changes v + dt*a/2 even
     # with perfect tracking. Keep extra room on both velocity faces.
     velocity = slice(len(x), 4 * len(x))
-    target[velocity] -= 1e-10
-    target[rows + velocity.start:rows + velocity.stop] -= 1e-10
+    padding = 1e-12 if recovery else 1e-10
+    target[velocity] -= padding
+    target[rows + velocity.start:rows + velocity.stop] -= padding
     # These already checked constant rows have zero response. A measured
     # state on its bound need not be strictly interior for the Newton solve.
     n = model.pairs // 5
     target[2*n:2*n+4] = 1.
     target[rows+2*n:rows+2*n+4] = 1.
     target[paired:paired + len(model.normals)] = 1.
-    slack = np.maximum(.01, target - apply(x))
-    dual = barrier / slack
-    for _ in range(40):
+    if guess is None:
+        slack = np.maximum(.01, target - apply(x))
+        dual = barrier / slack
+    else:
+        # Stationarity in identity-cost coordinates measures how well the
+        # previous multipliers fit the new objective. Discard large jumps.
+        # The thresholds select starting points only, never acceptance.
+        residual = np.max(np.abs(x + gradient + transpose(guess)))
+        if residual > .25:
+            return None
+        if residual < .002:
+            barrier, floor = 1e-12, 1e-8
+        elif residual < .04:
+            barrier, floor = 1e-7, 1e-5
+        else:
+            barrier, floor = 1e-5, 1e-3
+        slack = np.maximum(floor, target - apply(x))
+        dual = np.maximum(guess, barrier / slack)
+    for _ in range(40 if guess is None else 16):
         primal = apply(x) - target + slack
         stationarity = x + gradient + transpose(dual)
         gap = slack @ dual
@@ -333,10 +394,17 @@ def _predict_correct(model, problem, bounds, start, barrier, *, band=None):
         if gap <= 1e-9:
             decision = (model.transform @ x.reshape(-1, 2)).ravel()
             if _certified(problem, decision, dual):
+                model.dual = dual
                 return decision
-            refined = _refine(problem, model.transform, x, dual, stationarity)
-            if refined is not None:
-                return refined
+            # Another banded step is often cheaper than two dense least
+            # squares fits. Dense retries keep the original refinement rule.
+            if band is None or recovery or gap <= 1e-12:
+                refined = _refine(problem, model.transform, x, dual, stationarity)
+                if refined is not None:
+                    # Keep the positive interior iterate as a hint. The
+                    # refitted multipliers can contain exact zeros.
+                    model.dual = dual
+                    return refined
 
         # Eliminate the slack and multiplier steps. Both Newton directions
         # share the same factor of I + G.T diag(dual/slack) G.

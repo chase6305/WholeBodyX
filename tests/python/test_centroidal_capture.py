@@ -106,3 +106,30 @@ def test_reserved_preview_uses_the_same_rows_in_osqp():
     assert backend._qp_solves == fast._interior_solves == 1
     assert fast.validate_plan(b) <= 1e-6
     np.testing.assert_allclose(a.states, b.states, atol=2e-5)
+
+
+def test_rotated_support_recovery_keeps_original_certificate(monkeypatch):
+    from wholebodyx import _preview_qp
+
+    # Snapshot from a direction change at a rotated rectangular support.
+    u, v = [.1303504510187004, .07422102073685988], [-.03475405362214936, .14591831878427317]
+    support = np.array([u, v, np.negative(u), np.negative(v)])
+    initial = [[.06263190920423121, .08882256476941318],
+               [-.19028574449260321, .09911729245451191],
+               [-.22952340550473652, .028319758021465836]]
+    target = [-.09834767770668018, .13248673250443974]
+    planner = CoMPreviewMPC(support, .55, dt=.05, horizon=32, capture_reserve=.005)
+    attempts = []
+    original = _preview_qp._predict_correct
+
+    def solve(*args, **kwargs):
+        attempts.append(kwargs.get("recovery", False))
+        if len(attempts) == 1:
+            return None  # Exercise the retry even on a different BLAS.
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_preview_qp, "_predict_correct", solve)
+    plan = planner.plan(*initial, np.tile(target, (32, 1)))
+    assert attempts[:2] == [False, True]
+    assert planner._interior_solves == 1 and planner._qp_solves == 0
+    assert planner.validate_plan(plan) <= 1e-10
