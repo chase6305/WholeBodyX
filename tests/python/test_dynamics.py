@@ -404,3 +404,22 @@ def test_h1_preview_preserves_overridden_callbacks(demo_module, monkeypatch):
         np.testing.assert_array_equal(demo._preview_com(stamps)[0], np.column_stack((stamps, -stamps)))
     monkeypatch.setattr(demo, "target_derivatives", lambda t: (np.array([t, t, 0.]), np.zeros(3)))
     np.testing.assert_array_equal(demo._preview_com(stamps)[1], np.column_stack((stamps, stamps)))
+
+
+def test_constrained_preview_soak_reports_solver_and_step_timing(demo_module, tmp_path):
+    from soak_h1_dynamics import run
+
+    output = tmp_path / "soak.json"
+    with pytest.raises(ValueError, match="mpc controller"):
+        run(.5, .05, output, constrained_preview=True)
+    report = run(.5, .05, output, controller="mpc", constrained_preview=True)
+    assert report["status"] == "passed"
+    assert report["mpc_interior"] > 0
+    assert report["mpc_free"] + report["mpc_interior"] == report["mpc_replans"] == 5
+    assert report["mpc_backend"] == 0
+    timing = report["preview_timing"]
+    assert timing["period_ms"] == 5.
+    assert timing["max_step_ms"] >= timing["max_replan_ms"] > 0.
+    assert 0 <= timing["replans_over_period"] <= timing["steps_over_period"] <= report["steps"]
+    assert timing["max_step_thread_ms"] > 0.
+    assert 0 <= timing["thread_steps_over_period"] <= report["steps"]

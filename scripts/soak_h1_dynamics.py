@@ -16,13 +16,22 @@ from _measurement import rss_kib as current_rss_kib, source_hashes, sources_unch
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(seconds, amplitude, output, controller="wbc", push_force=0., *, cpu_timing=False):
+def run(seconds, amplitude, output, controller="wbc", push_force=0., *, cpu_timing=False,
+        constrained_preview=False):
     if not np.isfinite(seconds) or seconds <= 0:
         raise ValueError("seconds must be positive")
+    if constrained_preview and controller != "mpc":
+        raise ValueError("constrained preview requires the mpc controller")
     spec = importlib.util.spec_from_file_location("h1_soak_demo", ROOT / "examples/python/h1_dynamics_wbc.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     demo = module.DynamicsDemo(amplitude=amplitude, controller=controller, push_force=push_force)
+    if constrained_preview:
+        # Exercise the interior solver under measured feedback. The built-in
+        # trajectory normally fits entirely inside the free-solution bounds.
+        limits = dict(velocity_limit=.04, jerk_limit=1., capture_reserve=.005)
+        demo.planner = module.CoMPreviewMPC(demo.planner.support_vertices, demo.initial_com[2], **limits)
+        demo.reference_manager = module.CoMReferenceManager(demo.planner)
     steps = int(np.ceil(seconds / demo.dt))
     # Fingerprint the actual loaded library modules and robot model. Optional
     # native/visualization modules that this headless path never imports do not
@@ -39,6 +48,12 @@ def run(seconds, amplitude, output, controller="wbc", push_force=0., *, cpu_timi
                   initial_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     report.update(initial_rss_kib=current_rss_kib(), max_sampled_rss_kib=current_rss_kib(),
                   rss_sample_period_s=30.)
+    if constrained_preview:
+        timing_ms = dict(period_ms=demo.dt * 1000, max_step_ms=0., max_replan_ms=0.,
+                         steps_over_period=0, replans_over_period=0,
+                         max_step_thread_ms=0., thread_steps_over_period=0)
+        report["preview_limits"] = limits
+        report["preview_timing"] = timing_ms
     slowest, slowest_cpu = [], []
     if cpu_timing:
         timing = dict(samples=0, wall_total_ms=0., thread_total_ms=0., process_total_ms=0., max_iterations=0)
@@ -84,7 +99,19 @@ def run(seconds, amplitude, output, controller="wbc", push_force=0., *, cpu_timi
         demo.controller.solve = timed_solve
     try:
         for index in range(steps):
+            if constrained_preview:
+                thread_start = time.thread_time()
+                step_start = time.perf_counter()
             row = demo.step()
+            if constrained_preview:
+                step_ms = (time.perf_counter() - step_start) * 1000
+                thread_ms = (time.thread_time() - thread_start) * 1000
+                timing_ms["max_step_thread_ms"] = max(thread_ms, timing_ms["max_step_thread_ms"])
+                timing_ms["thread_steps_over_period"] += int(thread_ms > timing_ms["period_ms"])
+                timing_ms["max_step_ms"] = max(step_ms, timing_ms["max_step_ms"])
+                timing_ms["max_replan_ms"] = max(row["mpc_ms"], timing_ms["max_replan_ms"])
+                timing_ms["steps_over_period"] += int(step_ms > timing_ms["period_ms"])
+                timing_ms["replans_over_period"] += int(row["mpc_ms"] > timing_ms["period_ms"])
             report["steps"] = index + 1
             report["min_force_n"] = min(report["min_force_n"], row["left_fz_n"], row["right_fz_n"])
             for key, source in (("max_com_error_m", "com_error_m"),
@@ -129,6 +156,9 @@ def run(seconds, amplitude, output, controller="wbc", push_force=0., *, cpu_timi
                       mpc_continuity_fallbacks=demo.mpc_continuity_fallbacks,
                       solver_setups=demo.controller.solver_setups, solver_recoveries=demo.controller.solver_recoveries, mpc_replans=0 if demo.planner is None else demo.planner.replans,
                       peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if constrained_preview:
+            report.update(mpc_free=demo.planner._direct_solves, mpc_interior=demo.planner._interior_solves,
+                          mpc_backend=demo.planner._qp_solves)
         report["source_unchanged"] = sources_unchanged(ROOT, report["source_sha256"])
         report["final_rss_kib"] = current_rss_kib()
         output = Path(output)
@@ -143,8 +173,11 @@ if __name__ == "__main__":
     parser.add_argument("--push-force", type=float, default=0.)
     parser.add_argument("--cpu-timing", action="store_true", help="record WBC wall/thread/process clocks and ten slowest calls")
     parser.add_argument("--controller", choices=("wbc", "mpc"), default="wbc")
+    parser.add_argument("--constrained-preview", action="store_true",
+                        help="exercise MPC with 0.04 m/s speed, 1 m/s^3 jerk and 5 mm capture reserve")
     parser.add_argument("--seconds", type=float, default=3600.)
     parser.add_argument("--amplitude", type=float, default=.05)
     parser.add_argument("--output", type=Path, default=Path("/tmp/h1-dynamics-soak.json"))
     args = parser.parse_args()
-    run(args.seconds, args.amplitude, args.output, args.controller, args.push_force, cpu_timing=args.cpu_timing)
+    run(args.seconds, args.amplitude, args.output, args.controller, args.push_force, cpu_timing=args.cpu_timing,
+        constrained_preview=args.constrained_preview)
