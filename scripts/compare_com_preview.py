@@ -131,6 +131,11 @@ def worker(args):
                     value.nbytes for value in
                     (coordinates.transform, coordinates.mapping, coordinates.products)
                 )
+                dual = getattr(coordinates, 'dual', None)
+                band = getattr(coordinates, 'band', None)
+                band_bytes = 0 if band is None else sum(
+                    value.nbytes for value in vars(band).values() if isinstance(value, np.ndarray)
+                )
                 report['results'].append(dict(horizon=n, mode=mode, initialization_ms=initialization_ms,
                     first_call_us=first_call_us, accepted=accepted, rejected=len(rejections),
                     warmup_rejected=warmup_rejected, rejection_samples=rejections[:10], direct_accepts=direct,
@@ -142,7 +147,8 @@ def worker(args):
                     max_objective=max_objective, fast_path=getattr(planner, 'unconstrained_fast_path', False),
                     fixed_qp_bytes=planner.problem._hessian.nbytes + planner.problem._constraint.nbytes,
                     factor_bytes=0 if factor is None else factor.nbytes,
-                    coordinate_bytes=coordinate_bytes))
+                    coordinate_bytes=coordinate_bytes, band_bytes=band_bytes,
+                    dual_bytes=0 if dual is None else dual.nbytes))
         report['status'] = 'completed'
     except BaseException as exc:
         report.update(status='failed', error=f'{type(exc).__name__}: {exc}')

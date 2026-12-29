@@ -382,3 +382,44 @@ def test_physical_constraint_error_never_relaxes_acceptance(demo_module, monkeyp
     assert demo.controller._solver is None
     assert demo.controller.previous is None
     assert demo.state.stamp == 0.
+
+
+@pytest.mark.parametrize("motion", ["stand", "shift"])
+def test_batched_h1_preview_matches_scalar_targets(demo_module, motion):
+    demo = demo_module.DynamicsDemo(motion=motion, controller="mpc", amplitude=.05)
+    stamps = np.r_[np.arange(20)*.1, 10000. + np.arange(20)*.1]
+    position, velocity = demo._preview_com(stamps)
+    expected = [demo.target(stamp)[:2] for stamp in stamps]
+    expected_v = [demo.target_derivatives(stamp)[0][:2] for stamp in stamps]
+    np.testing.assert_allclose(position, expected, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(velocity, expected_v, rtol=0, atol=1e-14)
+    assert not np.shares_memory(position, demo.initial_com)
+
+
+def test_h1_preview_preserves_overridden_callbacks(demo_module, monkeypatch):
+    demo = demo_module.DynamicsDemo(controller="mpc")
+    stamps = np.array([.2, .3, .4])
+    with monkeypatch.context() as patch:
+        patch.setattr(demo, "target", lambda t: np.array([t, -t, .8]))
+        np.testing.assert_array_equal(demo._preview_com(stamps)[0], np.column_stack((stamps, -stamps)))
+    monkeypatch.setattr(demo, "target_derivatives", lambda t: (np.array([t, t, 0.]), np.zeros(3)))
+    np.testing.assert_array_equal(demo._preview_com(stamps)[1], np.column_stack((stamps, stamps)))
+
+
+def test_constrained_preview_soak_reports_solver_and_step_timing(demo_module, tmp_path):
+    from soak_h1_dynamics import run
+
+    output = tmp_path / "soak.json"
+    with pytest.raises(ValueError, match="mpc controller"):
+        run(.5, .05, output, constrained_preview=True)
+    report = run(.5, .05, output, controller="mpc", constrained_preview=True)
+    assert report["status"] == "passed"
+    assert report["mpc_interior"] > 0
+    assert report["mpc_free"] + report["mpc_interior"] == report["mpc_replans"] == 5
+    assert report["mpc_backend"] == 0
+    timing = report["preview_timing"]
+    assert timing["period_ms"] == 5.
+    assert timing["max_step_ms"] >= timing["max_replan_ms"] > 0.
+    assert 0 <= timing["replans_over_period"] <= timing["steps_over_period"] <= report["steps"]
+    assert timing["max_step_thread_ms"] > 0.
+    assert 0 <= timing["thread_steps_over_period"] <= report["steps"]
