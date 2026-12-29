@@ -22,6 +22,10 @@ assert ("scipy.sparse.linalg" in sys.modules) == linear_algebra_loaded
 assert set(wbx.__all__) <= set(dir(wbx))
 registry = wbx.BackendRegistry()
 assert "sparse" in registry.names("planner")
+assert "smooth" in registry.names("planner")
+assert "hierarchical" in registry.names("controller")
+assert "wholebodyx.preview_mpc" not in sys.modules
+assert "wholebodyx.task_wbc" not in sys.modules
 assert "wholebodyx.sparse_mpc" not in sys.modules
 planner = wbx.JointMPC(wbx.JointLimits([-1.], [1.], [1.]), horizon=3)
 assert ("scipy.sparse.linalg" in sys.modules) == linear_algebra_loaded
@@ -31,6 +35,10 @@ from wholebodyx.sparse_mpc import SparseJointMPC as DirectMPC
 assert ContactSpec is DirectContact is wbx.ContactSpec
 assert SparseJointMPC is DirectMPC is wbx.SparseJointMPC
 assert CoMReferenceManager is wbx.CoMReferenceManager
+from wholebodyx.preview_mpc import SmoothJointMPC
+from wholebodyx.task_wbc import MinimaxWBC
+assert SmoothJointMPC is wbx.SmoothJointMPC
+assert MinimaxWBC is wbx.MinimaxWBC
 assert "pinocchio" not in sys.modules
 assert "wholebodyx_native" not in sys.modules
 try:

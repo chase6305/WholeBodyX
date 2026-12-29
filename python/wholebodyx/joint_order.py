@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .mpc import JointPlan, PlanResult
-from .qp import QPResult
+from .qp import QPResult, _real_qp_array
 from .types import JointLimits, LinearTask, RobotState, VelocityCommand, array
 from .wbc import ControlResult
 
@@ -128,6 +128,17 @@ class ReorderedController:
             [self.order.task_to_backend(task) for task in tasks],
             dt,
         )
+        return self._control_result(result)
+
+    def step_levels(self, state, levels, dt):
+        """Preserve task priority groups when the controller supports them."""
+        method = getattr(self.controller, "step_levels", None)
+        if not callable(method):
+            raise TypeError("wrapped controller does not support step_levels")
+        tasks = [[self.order.task_to_backend(task) for task in level] for level in levels]
+        return self._control_result(method(self.order.state_to_backend(state), tasks, dt))
+
+    def _control_result(self, result):
         if not isinstance(result, ControlResult):
             raise ValueError("wrapped controller must return ControlResult")
         solver = _solver_snapshot(result.solver)
@@ -156,6 +167,18 @@ class ReorderedPlanner:
     def solve(self, state, goal):
         goal = array(goal, 1, "goal")
         result = self.planner.solve(self.order.state_to_backend(state), self.order.to_backend(goal))
+        return self._plan_result(result)
+
+    def solve_trajectory(self, state, targets):
+        """Map joint columns at every knot of a supported preview planner."""
+        method = getattr(self.planner, "solve_trajectory", None)
+        if not callable(method):
+            raise TypeError("wrapped planner does not support solve_trajectory")
+        targets = _real_qp_array(targets, 2, "targets")
+        result = method(self.order.state_to_backend(state), self.order.to_backend(targets))
+        return self._plan_result(result)
+
+    def _plan_result(self, result):
         if not isinstance(result, PlanResult):
             raise ValueError("wrapped planner must return PlanResult")
         solver = _solver_snapshot(result.solver)

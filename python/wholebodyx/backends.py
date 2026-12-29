@@ -13,19 +13,44 @@ def _native_controller(limits):
     return NativeWBC(limits)
 
 
-def _native_planner(limits):
+def _native_planner(limits, **settings):
     from .native import NativeMPC
-    return NativeMPC(limits)
+    return NativeMPC(limits, **settings)
 
 
-def _sparse_planner(limits):
+def _sparse_planner(limits, **settings):
     from .sparse_mpc import SparseJointMPC
-    return SparseJointMPC(limits)
+    return SparseJointMPC(limits, **settings)
 
 
-def _native_sparse_planner(limits):
+def _native_sparse_planner(limits, **settings):
     from .native import NativeSparseMPC
-    return NativeSparseMPC(limits)
+    return NativeSparseMPC(limits, **settings)
+
+
+def _smooth_planner(limits, **settings):
+    from .preview_mpc import SmoothJointMPC
+    return SmoothJointMPC(limits, **settings)
+
+
+def _blocked_planner(limits, **settings):
+    from .preview_mpc import MoveBlockingMPC
+    return MoveBlockingMPC(limits, **settings)
+
+
+def _stopping_planner(limits, **settings):
+    from .preview_mpc import StoppingJointMPC
+    return StoppingJointMPC(limits, **settings)
+
+
+def _hierarchical_controller(limits):
+    from .task_wbc import HierarchicalWBC
+    return HierarchicalWBC(limits)
+
+
+def _minimax_controller(limits):
+    from .task_wbc import MinimaxWBC
+    return MinimaxWBC(limits)
 
 
 def _check_native():
@@ -54,6 +79,28 @@ class _Backend:
     check: Callable[[], None] | None
 
 
+# Only built-in factories can be reconstructed in a spawned MPC process.
+# Each application receives a private copy and may register more factories.
+_BUILTINS = {
+    "python": _Backend(KinematicWBC, JointMPC, None),
+    "native": _Backend(_native_controller, _native_planner, _check_native),
+    "sparse": _Backend(None, _sparse_planner, None),
+    "native-sparse": _Backend(None, _native_sparse_planner, _check_native_sparse),
+    "smooth": _Backend(None, _smooth_planner, None),
+    "blocked": _Backend(None, _blocked_planner, None),
+    "stopping": _Backend(None, _stopping_planner, None),
+    "hierarchical": _Backend(_hierarchical_controller, None, None),
+    "minimax": _Backend(_minimax_controller, None, None),
+}
+
+
+def _builtin_planner(name):
+    backend = _BUILTINS.get(name) if isinstance(name, str) else None
+    if backend is None or backend.planner is None:
+        raise ValueError("process planner requires a built-in joint MPC backend")
+    return backend.planner
+
+
 class BackendRegistry:
     """Factories must create a fresh, single-owner instance on each call.
 
@@ -62,11 +109,11 @@ class BackendRegistry:
     """
 
     def __init__(self):
-        self._backends = {}
-        self.register("python", controller=KinematicWBC, planner=JointMPC)
-        self.register("native", controller=_native_controller, planner=_native_planner, check=_check_native)
-        self.register("sparse", planner=_sparse_planner)
-        self.register("native-sparse", planner=_native_sparse_planner, check=_check_native_sparse)
+        self._backends = _BUILTINS.copy()
+
+    def default_planner(self, controller):
+        """Pair a controller-only backend with the Python joint planner."""
+        return controller if controller in self.names("planner") else "python"
 
     def register(self, name, *, controller=None, planner=None, check=None):
         if not isinstance(name, str) or not name or name.strip() != name:

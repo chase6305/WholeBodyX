@@ -17,8 +17,8 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .backends import _builtin_planner
 from .mpc import (
-    JointMPC,
     JointPlan,
     PlanResult,
     _check_plan_acceptance,
@@ -108,16 +108,7 @@ def _snapshot_solution(value):
 
 def _child_main(connection, backend, settings):
     try:
-        if backend == "python":
-            factory = JointMPC
-        elif backend == "sparse":
-            from .sparse_mpc import SparseJointMPC
-
-            factory = SparseJointMPC
-        else:
-            from .native import NativeMPC, NativeSparseMPC
-
-            factory = NativeMPC if backend == "native" else NativeSparseMPC
+        factory = _builtin_planner(backend)
         planner = factory(
             settings.limits,
             horizon=settings.horizon,
@@ -202,8 +193,7 @@ class ProcessMPCWorker:
         control_weight=0.1,
         terminal_weight=30.0,
     ):
-        if backend not in ("python", "native", "sparse", "native-sparse"):
-            raise ValueError("process planner requires a built-in joint MPC backend")
+        _builtin_planner(backend)
         self._settings = _MPCSettings(
             limits, horizon, dt, tracking_weight, control_weight, terminal_weight
         )
@@ -380,7 +370,12 @@ class ProcessMPCWorker:
             )
         shape = (self.horizon, state.q.size)
         velocity_count = shape[0] * shape[1]
-        size = velocity_count * (2 if "sparse" in self.backend else 1)
+        if self.backend == "blocked":
+            from .preview_mpc import _default_blocks
+            blocks = _default_blocks(self.horizon)
+            size = len(blocks) * state.q.size
+        else:
+            size = velocity_count * (2 if "sparse" in self.backend else 1)
         x = _snapshot_solution(result.x)
         if x.shape != (size,):
             raise ValueError("worker returned an invalid solution shape or missing plan")
@@ -396,6 +391,12 @@ class ProcessMPCWorker:
             plan = _validated_joint_plan(outcome.plan, state, self._settings.limits, self.dt)
         if plan.velocities.shape != shape or plan.dt != self.dt:
             raise ValueError("worker returned a different planning model")
+        if self.backend == "blocked":
+            expanded = np.repeat(x.reshape(-1, state.q.size), blocks, axis=0)
+            if not np.array_equal(plan.velocities, expanded):
+                raise ValueError("worker returned inconsistent block velocities")
+        if self.backend == "stopping" and np.any(plan.velocities[-1] != 0.):
+            raise ValueError("worker returned a nonzero terminal velocity")
         return PlanResult(
             QPResult("solved", x, result.iterations, result.violation, result.detail), plan
         )

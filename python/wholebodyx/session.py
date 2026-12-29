@@ -36,7 +36,7 @@ class TrackingSession:
 
     def configure(self, backend, mode, mpc_backend=None):
         if mpc_backend is None:
-            mpc_backend = backend if backend in self.registry.names("planner") else "python"
+            mpc_backend = self.registry.default_planner(backend)
         if mode not in ("WBC", "MPC + WBC"):
             raise ValueError("unknown control mode")
         required_mode = SCENARIOS[self.scenario].mode

@@ -174,3 +174,44 @@ def test_adapter_rejects_invalid_wrapped_results(kind, failure):
         call = lambda: wrapped.solve(state, np.ones(3))
     with pytest.raises(ValueError):
         call()
+
+
+def test_joint_order_preserves_level_grouping_and_solver_coordinates():
+    from wholebodyx import HierarchicalWBC
+
+    names = order()
+    state = RobotState([.2, .1, -.4], [.08, .1, -.2])
+    levels = [
+        [LinearTask([[1., 1., 0.]], [.3], 3.), LinearTask([[1., 1., 0.]], [.1])],
+        [LinearTask([[0., 1., 1.]], [.25])],
+    ]
+    direct = HierarchicalWBC(limits()).step_levels(state, levels, .1)
+    mapped = ReorderedController(HierarchicalWBC(names.limits_to_backend(limits())), names)
+    result = mapped.step_levels(state, iter(levels), .1)
+    np.testing.assert_allclose(result.command.velocity, direct.command.velocity, atol=1e-12)
+    np.testing.assert_allclose(result.solver.x, names.to_backend(direct.command.velocity), atol=1e-12)
+
+
+def test_preview_trajectory_maps_columns_and_leaves_block_decisions_in_solver_order():
+    from wholebodyx import MoveBlockingMPC
+
+    names = order()
+    state = RobotState([.2, .1, -.4], [.08, .1, -.2])
+    positions = np.linspace([.11, .3, -.8], [.75, .9, -.3], 8)
+    direct = MoveBlockingMPC(limits(), horizon=8).solve_trajectory(state, positions)
+    planner = MoveBlockingMPC(names.limits_to_backend(limits()), horizon=8)
+    mapped = ReorderedPlanner(planner, names).solve_trajectory(state, positions)
+    np.testing.assert_allclose(mapped.plan.velocities, direct.plan.velocities, atol=1e-6)
+    np.testing.assert_allclose(mapped.plan.positions, direct.plan.positions, atol=1e-6)
+    expected = names.to_backend(direct.solver.x.reshape(-1, 3))
+    np.testing.assert_allclose(mapped.solver.x.reshape(-1, 3), expected, atol=1e-6)
+
+
+def test_optional_operations_reject_incompatible_wrapped_types():
+    from wholebodyx import JointMPC, KinematicWBC
+
+    state = RobotState([0.]*3, [0.]*3)
+    with pytest.raises(TypeError, match="step_levels"):
+        ReorderedController(KinematicWBC(limits()), order()).step_levels(state, [], .1)
+    with pytest.raises(TypeError, match="solve_trajectory"):
+        ReorderedPlanner(JointMPC(limits()), order()).solve_trajectory(state, np.zeros((15, 3)))

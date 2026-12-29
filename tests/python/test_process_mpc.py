@@ -31,7 +31,9 @@ def receive(worker, timeout=10.):
     raise TimeoutError("test did not receive a planning reply")
 
 
-@pytest.mark.parametrize("backend", ["python", "sparse", "native", "native-sparse"])
+@pytest.mark.parametrize("backend", [
+    "python", "sparse", "native", "native-sparse", "smooth", "blocked", "stopping",
+])
 def test_spawned_backend_returns_validated_current_request_and_closes(backend):
     if backend.startswith("native"):
         pytest.importorskip("wholebodyx_native")
@@ -52,10 +54,18 @@ def test_spawned_backend_returns_validated_current_request_and_closes(backend):
         assert reply.outcome.solver.success and reply.outcome.plan.stamp == 4.
         assert reply.solve_ms >= 0 and worker.poll() is None
         velocities = reply.outcome.plan.velocities
-        np.testing.assert_array_equal(
-            velocities.view(np.uint64),
-            reply.outcome.solver.x[-velocities.size:].reshape(velocities.shape).view(np.uint64),
-        )
+        decision = reply.outcome.solver.x
+        if backend == "blocked":
+            assert decision.size == 6 * 3
+            expected = np.repeat(decision.reshape(-1, 3), (1, 1, 1, 3, 3, 1), axis=0)
+            bad = replace(reply.outcome, solver=replace(reply.outcome.solver, x=-decision))
+            with pytest.raises(ValueError, match="inconsistent block"):
+                worker._snapshot(bad, reply.state)
+        else:
+            expected = decision[-velocities.size:].reshape(velocities.shape)
+        if backend == "stopping":
+            np.testing.assert_array_equal(velocities[-1], np.zeros(3))
+        np.testing.assert_array_equal(velocities.view(np.uint64), expected.view(np.uint64))
         for value in (reply.state.q, reply.state.v, reply.goal, reply.outcome.solver.x):
             with pytest.raises(ValueError):
                 value.setflags(write=True)
@@ -331,3 +341,8 @@ def test_close_during_real_pending_solve_reaps_child_and_relay():
     finally:
         worker.close()
     assert not worker._relay.is_alive() and not Path(f"/proc/{worker.pid}").exists()
+
+@pytest.mark.parametrize("name", ["hierarchical", "minimax", "other"])
+def test_spawned_planner_rejects_unknown_or_controller_only_backend(name):
+    with pytest.raises(ValueError, match="built-in joint MPC"):
+        ProcessMPCWorker(limits(), backend=name)

@@ -46,7 +46,8 @@ class H1Session:
         self.limits = JointLimits(bounds.lower, bounds.upper, np.minimum(bounds.velocity, velocity_cap), np.full(19, acceleration_cap))
         registry = BackendRegistry()
         self.controller = registry.create_controller(backend, self.limits)
-        self.manager = (MPCReferenceManager(registry.create_planner(mpc_backend or backend, self.limits), self.limits)
+        self.mpc_backend = mpc_backend or registry.default_planner(backend)
+        self.manager = (MPCReferenceManager(registry.create_planner(self.mpc_backend, self.limits), self.limits)
                         if mode == "mpc" else None)
         self.reset()
 
@@ -294,7 +295,7 @@ def run(urdf=DEFAULT_URDF, mode="mpc", backend="python", mpc_backend=None, steps
                 object_lift_m=row["object_lift_m"],
                 duration_s=row["time"], final_joint_error_rad=row["joint_error_rad"],
                 max_foot_error_m=session.max_foot_error, max_constraint_violation=session.max_violation,
-                replans=session.replans, backend=backend, mpc_backend=mpc_backend or backend)
+                replans=session.replans, backend=backend, mpc_backend=session.mpc_backend)
 
 
 def view(urdf, mode, backend, mpc_backend, host, port, motion="arms", autoplay=True, loop=True, amplitude=1.25):
@@ -418,8 +419,9 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("mpc", "wbc"), default="mpc")
     parser.add_argument("--motion", choices=("arms", "bow", "pickup", "march"), default="arms")
     parser.add_argument("--amplitude", type=float, default=1.25, help="Bow/pickup/march scale, 0.5–1.4 (default: 1.25)")
-    parser.add_argument("--backend", choices=("python", "native"), default="python")
-    parser.add_argument("--mpc-backend", choices=("python", "native", "sparse", "native-sparse"))
+    registry = BackendRegistry()
+    parser.add_argument("--backend", choices=registry.names("controller"), default="python")
+    parser.add_argument("--mpc-backend", choices=registry.names("planner"))
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--viewer", action="store_true")

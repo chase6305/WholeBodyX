@@ -23,7 +23,7 @@ def _version(name):
 def _solve_check(registry, name):
     limits = JointLimits([-2], [2], [1], [4])
     state = RobotState([0], [0])
-    planner_name = name if name in registry.names("planner") else "python"
+    planner_name = registry.default_planner(name)
     controller_name = name if name in registry.names("controller") else "python"
     planner = registry.create_planner(planner_name, limits)
     reference = MPCReferenceManager(planner, limits).update(state, [.3], .02)

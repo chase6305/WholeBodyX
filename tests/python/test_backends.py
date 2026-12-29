@@ -66,7 +66,7 @@ def test_missing_native_api_is_reported_without_python_fallback(monkeypatch):
     statuses = {s.name: s for s in registry.status()}
     assert statuses["python"].available and not statuses["native"].available
     assert "missing JointLimits" in statuses["native"].detail
-    assert registry.names("controller", available_only=True) == ("python",)
+    assert registry.names("controller", available_only=True) == ("python", "hierarchical", "minimax")
     with pytest.raises(ImportError, match="Incompatible"):
         TrackingSession("native")
     TrackingSession().step()
@@ -221,3 +221,18 @@ def test_scenario_switch_rolls_back_when_new_component_reset_fails(component, ex
     assert session.scenario == "mpc_retargeting" and session.steps == 0
     session.step()
     assert session.steps == 1
+
+@pytest.mark.parametrize("controller", ["hierarchical", "minimax"])
+@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping"])
+def test_task_and_preview_backends_compose_without_changing_defaults(controller, planner):
+    registry = BackendRegistry()
+    assert controller not in registry.names("planner")
+    assert planner not in registry.names("controller")
+    session = TrackingSession(controller, mpc_backend=planner, registry=registry)
+    session.step()
+    assert session.plan is not None and session.plant.read().stamp == .02
+    session.configure(controller, "MPC + WBC")
+    assert session.mpc_backend == "python" and isinstance(session.planner, JointMPC)
+    session.reset()
+    session.step()
+    assert session.plan is not None

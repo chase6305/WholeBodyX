@@ -34,7 +34,8 @@ def run(backend="python", urdf=DEFAULT_URDF, frame="tool", q0=None, goal=None, s
     registry = BackendRegistry()
     limits = order.limits_to_backend(model.limits)
     controller = ReorderedController(registry.create_controller(backend, limits), order)
-    planner = ReorderedPlanner(registry.create_planner(mpc_backend or backend, limits), order) if mpc else None
+    planner_name = mpc_backend or registry.default_planner(backend)
+    planner = ReorderedPlanner(registry.create_planner(planner_name, limits), order) if mpc else None
 
     def tasks(model, state):
         result = [FramePoseTask(frame, target).linearize(model, state)]
@@ -63,13 +64,14 @@ def run(backend="python", urdf=DEFAULT_URDF, frame="tool", q0=None, goal=None, s
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("python", "native"), default="python")
+    registry = BackendRegistry()
+    parser.add_argument("--backend", choices=registry.names("controller"), default="python")
     parser.add_argument("--urdf", type=Path, default=DEFAULT_URDF)
     parser.add_argument("--frame", default="tool")
     parser.add_argument("--q0", nargs="+", type=float)
     parser.add_argument("--goal", nargs="+", type=float)
     parser.add_argument("--steps", type=int, default=250)
     parser.add_argument("--mpc", action="store_true", help="Combine MPC posture references and Cartesian WBC tasks")
-    parser.add_argument("--mpc-backend", choices=("python", "native", "sparse", "native-sparse"))
+    parser.add_argument("--mpc-backend", choices=registry.names("planner"))
     parser.add_argument("--backend-joints", nargs="+", help="Backend joint names in its own order; q0/goal stay in model order")
     print(json.dumps(run(**vars(parser.parse_args())), indent=2))
