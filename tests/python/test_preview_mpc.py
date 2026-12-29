@@ -33,7 +33,7 @@ def reference_qp(planner, state, targets):
         g -= planner.slew_weight * changes.T @ prior
     if isinstance(planner, FeedforwardJointMPC):
         velocities = np.diff(targets, axis=0) / planner.dt
-        g -= planner.control_weight * np.vstack((velocities[0], velocities)).ravel()
+        g -= planner.control_weight * planner.feedforward_gain * np.vstack((velocities[0], velocities)).ravel()
     limits = planner.limits
     rows = [eye, dynamics]
     bound = np.tile(limits.velocity, n)
@@ -461,3 +461,43 @@ def test_current_plus_future_array_matches_timed_samples_without_guessing_first_
         assert not np.array_equal(numeric.gradient[:2], future_only.gradient[:2])
     else:
         np.testing.assert_array_equal(numeric.gradient, future_only.gradient)
+
+
+@pytest.mark.parametrize("gain", [0., .25, .5, 1.])
+def test_feedforward_gain_blends_velocity_costs_without_changing_constraints(gain):
+    kwargs = dict(horizon=8, dt=.08)
+    planner = FeedforwardJointMPC(LIMITS, **kwargs, feedforward_gain=gain)
+    assert planner.feedforward_gain == gain
+    with pytest.raises(AttributeError):
+        planner.feedforward_gain = 2.
+    st = RobotState([.1, -.2], [0., .2])
+    knots = np.linspace(st.q, [.2, -.45], 9)**2
+    full = FeedforwardJointMPC(LIMITS, **kwargs)
+    no_velocity = MoveBlockingMPC(LIMITS, **kwargs, block_lengths=(1,)*8)
+    for targets in (knots, knots[1:]):
+        bare = no_velocity.formulate_trajectory(st, targets)
+        ref = full.formulate_trajectory(st, targets)
+        qp = planner.formulate_trajectory(st, targets)
+        np.testing.assert_allclose(qp.gradient, (1. - gain)*bare.gradient + gain*ref.gradient)
+        np.testing.assert_array_equal(qp.hessian.toarray(), bare.hessian.toarray())
+        np.testing.assert_array_equal(qp.constraint.toarray(), bare.constraint.toarray())
+        np.testing.assert_array_equal(qp.lower, bare.lower)
+        np.testing.assert_array_equal(qp.upper, bare.upper)
+    result = planner.solve_trajectory(st, knots[1:])
+    np.testing.assert_allclose(result.plan.velocities, reference_qp(planner, st, knots[1:]), atol=2e-6)
+    np.testing.assert_array_equal(planner.formulate(st, knots[0]).gradient,
+                                  no_velocity.formulate(st, knots[0]).gradient)
+
+
+def test_zero_feedforward_gain_skips_sampling_the_current_target():
+    planner = FeedforwardJointMPC(LIMITS, horizon=2, dt=.05, feedforward_gain=0.)
+    visits = []
+    path = JointTrajectory(lambda t: visits.append(t) or [.3, -.2])
+    assert planner.solve_trajectory(STATE, path).solver.success
+    assert visits == [STATE.stamp + .05, STATE.stamp + .1]
+
+
+@pytest.mark.parametrize("gain", [-.01, 1.01, np.nan, np.inf, True, np.bool_(False), "0.2", 1j, [.2], None])
+def test_feedforward_gain_rejects_invalid_values(gain):
+    with pytest.raises(ValueError, match="feedforward_gain"):
+        FeedforwardJointMPC(LIMITS, feedforward_gain=gain)

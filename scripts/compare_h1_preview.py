@@ -4,50 +4,57 @@ import argparse
 from collections import Counter
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 import sys
 
 import numpy as np
 
 from wholebodyx import (BackendRegistry, FeedforwardJointMPC, JointTrajectory,
-                        MoveBlockingMPC, MPCReferenceManager)
+                        MPCReferenceManager)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/python"))
 from h1_mpc_wbc import DEFAULT_URDF, H1Session
 
 
-def trial(urdf, backend, amplitude, dt, horizon, forecast, feedforward):
+def trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std=0., seed=0):
     session = H1Session(urdf, motion="march", backend=backend, amplitude=amplitude, preview=True)
-    if feedforward:
-        planner = FeedforwardJointMPC(session.limits, dt=dt, horizon=horizon)
-    else:
-        # Identical position cost and a free velocity on every interval.
-        planner = MoveBlockingMPC(session.limits, dt=dt, horizon=horizon,
-                                  block_lengths=(1,) * horizon)
+    planner = FeedforwardJointMPC(session.limits, dt=dt, horizon=horizon, feedforward_gain=gain)
     session.manager = MPCReferenceManager(planner, session.limits)
+
+    # Use one realization on the control clock, including the extra knots
+    # after the last tick. Overlapping previews see the same noisy sample.
+    if not isfinite(noise_std) or noise_std < 0:
+        raise ValueError("noise standard deviation must be finite and nonnegative")
+    count = 400 + round(horizon * dt / session.dt) + 1
+    noise = np.random.default_rng(seed).normal(0., noise_std, (count, session.limits.lower.size))
+
+    def reference(stamp):
+        return session.goal(stamp) + noise[round(stamp / session.dt)]
 
     def predict(stamp):
         if forecast == "hold":
             return current
         if forecast == "linear":
             return current + rate * (stamp - now)
-        return session.goal(stamp)
+        return reference(stamp)
 
     # Keep one path identity for all methods. Reference sampling happens
     # only on replans. The forecast is anchored at the current control tick.
     session.trajectory = JointTrajectory(predict)
     session.reset()
-    errors = []
+    errors, changes = [], []
     counts = Counter()
     for _ in range(400):
         state = session.plant.read()
         now = state.stamp
-        current = session.goal(now)
+        current = reference(now)
         rate = session.goal_velocity(now)
         row = session.step()
         errors.append(row["foot_error_m"] * 1000.)
         counts[row["replan_reason"]] += 1
         next_state = session.plant.read()
+        changes.append(next_state.v - state.v)
         limits = session.limits
         if (np.any(next_state.q < limits.lower - 1e-6)
                 or np.any(next_state.q > limits.upper + 1e-6)
@@ -57,24 +64,25 @@ def trial(urdf, backend, amplitude, dt, horizon, forecast, feedforward):
             raise RuntimeError(f"invalid integration step at {now} s")
     return {
         "prediction_dt_s": dt, "horizon": horizon,
-        "forecast": forecast, "feedforward": feedforward,
+        "forecast": forecast, "feedforward_gain": gain,
         "foot_peak_mm": max(errors), "foot_rms_mm": float(np.sqrt(np.mean(np.square(errors)))),
+        "delta_v_rms_rad_s": float(np.sqrt(np.mean(np.square(changes)))),
         "replans": session.replans, "tracking_replans": counts["tracking_error"],
     }
 
 
-def compare(urdf, backend="python", amplitude=1.25):
+def compare(urdf, backend="python", amplitude=1.25, noise_std=0., seed=0):
     rows = []
     digest = sha256(urdf.read_bytes()).hexdigest()
     for dt, horizon in ((.02, 15), (.1, 3)):
         for forecast in ("hold", "linear", "preview"):
             # A held forecast has zero feedforward on every interval.
-            for use_velocity in ((False,) if forecast == "hold" else (False, True)):
-                rows.append(trial(urdf, backend, amplitude, dt, horizon, forecast, use_velocity))
+            for gain in ((0.,) if forecast == "hold" else (0., .5, 1.)):
+                rows.append(trial(urdf, backend, amplitude, dt, horizon, forecast, gain, noise_std, seed))
     if digest != sha256(urdf.read_bytes()).hexdigest():
         raise RuntimeError("URDF changed during comparison")
     return {"urdf_sha256": digest, "wbc": backend, "amplitude": amplitude, "steps": 400,
-            "control_dt_s": H1Session.dt, "results": rows}
+            "control_dt_s": H1Session.dt, "noise_std_rad": noise_std, "seed": seed, "results": rows}
 
 
 if __name__ == "__main__":
@@ -82,5 +90,9 @@ if __name__ == "__main__":
     parser.add_argument("--urdf", type=Path, default=DEFAULT_URDF)
     parser.add_argument("--amplitude", type=float, default=1.25)
     parser.add_argument("--backend", choices=BackendRegistry().names("controller"), default="python")
+    parser.add_argument("--noise-std", type=float, default=0.,
+                        help="Standard deviation of independent joint position reference noise, rad")
+    parser.add_argument("--seed", type=int, default=0, help="Seed for paired reference noise")
     args = parser.parse_args()
-    print(json.dumps(compare(args.urdf, args.backend, args.amplitude), indent=2, allow_nan=False))
+    print(json.dumps(compare(args.urdf, args.backend, args.amplitude, args.noise_std, args.seed),
+                     indent=2, allow_nan=False))

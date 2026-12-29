@@ -1,6 +1,7 @@
 """Joint-space preview objectives and velocity parameterizations."""
 
 from dataclasses import replace
+from numbers import Real
 
 import numpy as np
 from scipy import sparse
@@ -19,6 +20,12 @@ def _default_blocks(horizon):
     return (1,) * head + (3,) * count + ((tail,) if tail else ())
 
 
+def _feedforward_gain(value):
+    if isinstance(value, bool) or not isinstance(value, Real) or not 0. <= value <= 1.:
+        raise ValueError("feedforward_gain must be a real scalar in [0, 1]")
+    return float(value)
+
+
 class _PreviewJointMPC(_JointMPC):
     """Condense q_1..q_N into a sequence of constant velocity blocks.
 
@@ -27,7 +34,7 @@ class _PreviewJointMPC(_JointMPC):
     """
 
     def __init__(self, settings, solver, *, blocks=None, slew_weight=0., stop=False,
-                 feedforward=False):
+                 feedforward_gain=0.):
         self._settings = settings
         # Long holds can amplify a relative stationarity error into
         # substantial velocity error even in a small condensed problem.
@@ -42,7 +49,7 @@ class _PreviewJointMPC(_JointMPC):
         self._last_plan = None
         self._slew_weight = slew_weight
         self._stop = stop
-        self._feedforward = feedforward
+        self._feedforward_gain = feedforward_gain
         try:
             blocks = (1,) * self.horizon if blocks is None else tuple(blocks)
         except TypeError as exc:
@@ -116,7 +123,7 @@ class _PreviewJointMPC(_JointMPC):
         """Track N future positions, optionally prefixed by the current target."""
         self.limits.check_state(state)
         knots = _preview_positions(
-            state, targets, self.dt, self.horizon, include_current=self._feedforward
+            state, targets, self.dt, self.horizon, include_current=bool(self._feedforward_gain)
         )
         if len(knots) == self.horizon + 1:
             return self._problem(state, knots[1:], knots[0])
@@ -134,10 +141,10 @@ class _PreviewJointMPC(_JointMPC):
                     gradient = self._goal_weights * error
                 else:
                     gradient = self._reference_map @ error
-                    if self._feedforward:
+                    if self._feedforward_gain:
                         # The Hessian for ||v - v_ref||² is unchanged.
                         delta = np.diff(targets, axis=0)
-                        scale = self.control_weight / self.dt
+                        scale = self._feedforward_gain * self.control_weight / self.dt
                         gradient[1:] -= scale * delta
                         if initial is not None:
                             gradient[0] -= scale * (targets[0] - initial)
@@ -297,9 +304,15 @@ class FeedforwardJointMPC(_PreviewJointMPC):
     JointTrajectory supplies the current position and all future knots.
     For a future-only array, use the first available secant for interval 0,
     or zero if there is only one knot. Constant goals have zero feedforward.
+    The gain in [0, 1] blends the velocity tracking cost with the original
+    speed penalty. At zero the current target need not be sampled.
     """
 
     def __init__(self, limits, horizon=15, dt=.1, tracking_weight=10., control_weight=.1,
-                 terminal_weight=30., solver=None):
+                 terminal_weight=30., solver=None, *, feedforward_gain=1.):
         settings = _MPCSettings(limits, horizon, dt, tracking_weight, control_weight, terminal_weight)
-        super().__init__(settings, solver, feedforward=True)
+        super().__init__(settings, solver, feedforward_gain=_feedforward_gain(feedforward_gain))
+
+    @property
+    def feedforward_gain(self):
+        return self._feedforward_gain

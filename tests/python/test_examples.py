@@ -459,11 +459,15 @@ def test_h1_preview_comparison_holds_prediction_duration_constant():
     )
     data = json.loads(output.stdout)
     rows = data["results"]
-    assert len(rows) == 10 and data["steps"] == 400 and data["control_dt_s"] == .02
+    assert len(rows) == 14 and data["steps"] == 400 and data["control_dt_s"] == .02
     for row in rows:
         assert row["prediction_dt_s"] * row["horizon"] == pytest.approx(.3)
         assert row["foot_peak_mm"] >= row["foot_rms_mm"] > 0.
-    fine = {(r["forecast"], r["feedforward"]): r for r in rows if r["horizon"] == 15}
-    assert len(fine) == 5 and all(r["replans"] == 80 for r in fine.values())
-    assert fine["preview", True]["foot_peak_mm"] < fine["preview", False]["foot_peak_mm"]
-    assert fine["linear", False]["foot_peak_mm"] < fine["hold", False]["foot_peak_mm"]
+    fine = {(r["forecast"], r["feedforward_gain"]): r for r in rows if r["horizon"] == 15}
+    assert len(fine) == 7 and all(r["replans"] == 80 for r in fine.values())
+    assert fine["preview", 1.]["foot_peak_mm"] < fine["preview", 0.]["foot_peak_mm"]
+    assert fine["linear", 0.]["foot_peak_mm"] < fine["hold", 0.]["foot_peak_mm"]
+    coarse = {r["feedforward_gain"]: r for r in rows
+              if r["horizon"] == 3 and r["forecast"] == "preview"}
+    for metric in ("foot_peak_mm", "foot_rms_mm"):
+        assert coarse[.5][metric] < min(coarse[0.][metric], coarse[1.][metric])
