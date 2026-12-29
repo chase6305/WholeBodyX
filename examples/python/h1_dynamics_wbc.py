@@ -104,8 +104,24 @@ class DynamicsDemo:
         return self.reference_manager.plan
 
     def _preview_com(self, stamps):
-        return (np.array([self.target(stamp)[:2] for stamp in stamps]),
-                np.array([self.target_derivatives(stamp)[0][:2] for stamp in stamps]))
+        # Preserve application-defined trajectories and derivative callbacks.
+        if (getattr(self.target, "__func__", None) is not _DEFAULT_TARGET or
+                getattr(self.target_derivatives, "__func__", None) is not _DEFAULT_DERIVATIVES):
+            return (np.array([self.target(stamp)[:2] for stamp in stamps]),
+                    np.array([self.target_derivatives(stamp)[0][:2] for stamp in stamps]))
+        stamps = np.asarray(stamps, dtype=float)
+        position = np.empty((len(stamps), 2))
+        position[:] = self.initial_com[:2]
+        velocity = np.zeros(position.shape)
+        if self.motion == "shift":
+            # The preview only uses horizontal position and velocity. Keep
+            # the phase arithmetic of each scalar callback for long runs.
+            position[:, 1] += self.amplitude * np.float_power(
+                np.sin(2 * np.pi * stamps / self.duration), 3)
+            omega = 2 * np.pi / self.duration
+            phase = omega * stamps
+            velocity[:, 1] = 3 * self.amplitude * omega * np.sin(phase)**2 * np.cos(phase)
+        return position, velocity
 
     def step(self):
         try:
@@ -183,6 +199,10 @@ class DynamicsDemo:
         for i, value in enumerate(command["torque"]):
             row[f"tau_{i}_nm"] = float(value)
         return row
+
+
+_DEFAULT_TARGET = DynamicsDemo.target
+_DEFAULT_DERIVATIVES = DynamicsDemo.target_derivatives
 
 
 def run(urdf=DEFAULT_URDF, motion="shift", amplitude=.035, steps=1600, csv_path=None, controller="wbc", push_force=0.):
