@@ -2,12 +2,27 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import warnings
 
 import pytest
 
 from wholebodyx import JointMPC, KinematicWBC
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+
+
+@pytest.fixture
+def serial_linprog():
+    """HiGHS shares a scheduler across tests, so all LPs need the same thread count."""
+    from scipy.optimize import OptimizeWarning, linprog
+
+    def solve(*args, **kwargs):
+        with warnings.catch_warnings():
+            # SciPy forwards this HiGHS option even on versions that warn.
+            warnings.filterwarnings("ignore", "Unrecognized options detected.*threads", OptimizeWarning)
+            return linprog(*args, method="highs", options={"threads": 1}, **kwargs)
+
+    return solve
 
 
 @pytest.fixture

@@ -2,7 +2,6 @@
 
 import numpy as np
 import pytest
-from scipy.optimize import linprog
 
 from wholebodyx import (CorridorWBC, JointCorridor, JointLimits, JointTrajectory, LinearTask,
                         MinimaxJointMPC, RobotState, VelocityConstraint)
@@ -13,7 +12,7 @@ LIMITS = JointLimits([-1.], [1.], [1.], [4.])
 START = RobotState([0.], [0.], stamp=3.)
 
 
-def _tree(limits, state, target, scale, d, dt, cap=None):
+def _tree(linprog, limits, state, target, scale, d, dt, cap=None):
     """Lift all extreme disturbance histories, sharing each prefix's actions."""
     n = len(target)
     # One velocity per node, one shared normalized error radius.
@@ -54,17 +53,16 @@ def _tree(limits, state, target, scale, d, dt, cap=None):
     bounds.append((0., None))
     cost = np.zeros(size)
     cost[-1] = 1.
-    return linprog(cost, rows, rhs, bounds=bounds, method="highs", options={"threads": 1})
+    return linprog(cost, rows, rhs, bounds=bounds)
 
 
-@pytest.mark.filterwarnings("ignore:Unrecognized options detected.*:scipy.optimize.OptimizeWarning")
 @pytest.mark.parametrize("slew,d", [(None, .02), (4., 0.), (4., .001), (4., .02), (4., .05), (4., .096)])
 @pytest.mark.parametrize("profile", [np.ones(6), np.array([2., 1., .1, 1., .75, .5])])
-def test_minimum_error_matches_independent_causal_linear_program(slew, d, profile):
+def test_minimum_error_matches_independent_causal_linear_program(serial_linprog, slew, d, profile):
     lim = JointLimits([-.15], [.25], [1.], None if slew is None else [slew])
     state = RobotState([.04], [-.12], stamp=3.)
     goal = np.array([.04, .04, .19, .19, .12, .13])
-    expected = _tree(lim, state, goal, profile, d, .1)
+    expected = _tree(serial_linprog, lim, state, goal, profile, d, .1)
     mpc = MinimaxJointMPC(lim, 6, dt=.1, disturbance=d, error_profile=profile)
     result = mpc.solve_trajectory(state, goal[:, None])
     if expected.status == 2:
@@ -78,10 +76,9 @@ def test_minimum_error_matches_independent_causal_linear_program(slew, d, profil
     np.testing.assert_array_equal(mpc.command(state).velocity, result.plan.velocities[0])
 
 
-@pytest.mark.filterwarnings("ignore:Unrecognized options detected.*:scipy.optimize.OptimizeWarning")
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("cap", [0., .01, .025, .1, np.inf])
-def test_absolute_deadline_is_independent_of_relative_weights(native, cap):
+def test_absolute_deadline_is_independent_of_relative_weights(serial_linprog, native, cap):
     planner = MinimaxJointMPC
     if native:
         pytest.importorskip("wholebodyx_native")
@@ -91,7 +88,7 @@ def test_absolute_deadline_is_independent_of_relative_weights(native, cap):
     profile = np.array([1., 1., 2., 1., .5, 1.])
     limit = np.full(6, np.inf)
     limit[2] = cap
-    expected = _tree(LIMITS, START, target, profile, .001, .1, limit)
+    expected = _tree(serial_linprog, LIMITS, START, target, profile, .001, .1, limit)
     mpc = planner(LIMITS, 6, .1, disturbance=.001, error_limit=limit, error_profile=profile)
     limit[:] = -1.
     result = mpc.solve_trajectory(START, target[:, None])
