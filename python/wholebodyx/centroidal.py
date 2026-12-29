@@ -381,7 +381,7 @@ class CoMPreviewMPC:
             free = (np.isfinite(values).all() and (values >= problem.lower).all()
                     and (values <= problem.upper).all())
         if not free:
-            if self.horizon < 20:
+            if self.horizon < 8:
                 return None
             decision = _interior_decision(self, problem, initial, stamp)
             if decision is None:

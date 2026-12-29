@@ -83,7 +83,7 @@ def test_banded_capture_rows_match_dense_solve():
     np.testing.assert_allclose(model.band.factor(weights)(rhs), expected, atol=1e-8)
 
 
-@pytest.mark.parametrize("n", [20, 60])
+@pytest.mark.parametrize("n", [8, 20, 60])
 def test_reserved_capture_points_allow_reversal_after_saturation(n):
     from check_com_replans import replay
 

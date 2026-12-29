@@ -9,7 +9,7 @@ from wholebodyx.centroidal import CoMPreviewMPC
 SUPPORT = np.array([[-.12, -.09], [.12, -.09], [.12, .09], [-.12, .09]])
 
 
-@pytest.mark.parametrize("n", [20, 60, 100])
+@pytest.mark.parametrize("n", [8, 20, 60, 100])
 def test_active_pulses_balance_known_jerk_multipliers(n):
     planner = CoMPreviewMPC(SUPPORT, .8, horizon=n)
     # These opposing pulses return velocity and acceleration to zero.
@@ -204,7 +204,7 @@ def test_original_units_refinement_recovers_scaled_stationarity():
     np.testing.assert_array_equal(dual, [1.000001, 0., 0., 0.])
 
 
-@pytest.mark.parametrize("n, dt, edges", [(20, .1, 4), (32, .02, 3), (60, .1, 5), (100, .15, 8)])
+@pytest.mark.parametrize("n, dt, edges", [(8, .1, 4), (20, .1, 4), (32, .02, 3), (60, .1, 5), (100, .15, 8)])
 def test_banded_newton_matches_full_normal_equation(n, dt, edges):
     from wholebodyx._preview_qp import _PreviewCoordinates
 

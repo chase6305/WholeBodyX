@@ -79,6 +79,7 @@ def replay(horizon, edges, dt, height, reserve, seed, count):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--horizons", type=int, nargs="+", default=[20, 32, 60, 100])
     parser.add_argument("--seed", type=int, default=777)
     parser.add_argument("--seeds", type=int, default=1)
     parser.add_argument("--replans", type=int, default=400)
@@ -86,9 +87,11 @@ def main():
     args = parser.parse_args()
     if args.seed < 0 or min(args.seeds, args.replans) < 1:
         parser.error("seed must be nonnegative and counts must be positive")
+    if not all(2 <= n <= 100 for n in args.horizons):
+        parser.error("horizons must be in [2, 100]")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     cases = product(range(args.seed, args.seed+args.seeds), (4, 3, 5, 8, 11),
-                    (.1, .05, .15, .075), (.8, .55, 1.1), (20, 32, 60, 100), (.005, .001, .01))
+                    (.1, .05, .15, .075), (.8, .55, 1.1), args.horizons, (.005, .001, .01))
     completed = failures = backend = 0
     with args.output.open("w") as stream:
         for seed, edges, dt, height, horizon, reserve in cases:
