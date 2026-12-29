@@ -48,9 +48,10 @@ from wholebodyx import ContactSpec, SparseJointMPC, CoMReferenceManager
 from wholebodyx.contact import ContactSpec as DirectContact
 from wholebodyx.sparse_mpc import SparseJointMPC as DirectMPC
 assert ContactSpec is DirectContact is wbx.ContactSpec
-from wholebodyx.contact_wbc import RobustContactWBC, PriorityContactWBC
+from wholebodyx.contact_wbc import RobustContactWBC, PriorityContactWBC, TubeContactWBC
 assert RobustContactWBC is wbx.RobustContactWBC
 assert PriorityContactWBC is wbx.PriorityContactWBC
+assert TubeContactWBC is wbx.TubeContactWBC
 assert SparseJointMPC is DirectMPC is wbx.SparseJointMPC
 assert CoMReferenceManager is wbx.CoMReferenceManager
 from wholebodyx.preview_mpc import SmoothJointMPC

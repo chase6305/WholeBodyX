@@ -441,14 +441,18 @@ class ContactWBC:
         upper[self._bounds_start : self._bounds_start + nv] = acceleration_upper
         lower[self._bounds_start + nv : self._cone_start] = -robot.model.effortLimit[6:]
         upper[self._bounds_start + nv : self._cone_start] = robot.model.effortLimit[6:]
-        self._tighten_bounds(state, dt, terms, constraint, lower, upper)
+        constraint, lower, upper = self._contact_constraints(
+            state, dt, terms, constraint, lower, upper,
+            (target_com, target_velocity, target_acceleration),
+        )
         problem = QuadraticProgram(hessian, gradient, constraint, lower, upper)
         if np.any(problem.lower > problem.upper):
             raise RuntimeError("dynamics WBC has inconsistent state/limit bounds")
         return ContactFormulation(problem, terms, contact_rhs), desired_com_acceleration
 
-    def _tighten_bounds(self, state, dt, terms, constraint, lower, upper):
-        """Optional controller-specific tightening of the new QP's physical bounds."""
+    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
+        """Let specialized controllers add tasks or tighten physical bounds."""
+        return constraint, lower, upper
 
     def _prepare_osqp(self, problem, scaled, tolerance):
         if self._solver is not None:

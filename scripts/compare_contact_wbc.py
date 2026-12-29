@@ -8,8 +8,8 @@ import sys
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from wholebodyx import (CoMReference, CoMState, FixedContactSimulator,
-                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop)
+from wholebodyx import (CoMReference, CoMState, FixedContactSimulator, PriorityContactWBC,
+                        RobustContactWBC, TorqueControlLoop, TubeContactWBC)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples/python"))
@@ -17,7 +17,7 @@ from h1_dynamics_wbc import DynamicsDemo
 
 
 URDF = ROOT / "tests/data/h1/robot.urdf"
-CONTROLLERS = ("weighted", "robust", "priority")
+CONTROLLERS = ("weighted", "robust", "priority", "tube")
 
 
 def _force_map(state):
@@ -29,13 +29,16 @@ def _force_map(state):
 
 
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
-          push=(0., 3., 0.), budget=(0., 5., 0.), posture_radius=None):
+          push=(0., 3., 0.), budget=(0., 5., 0.), posture_radius=None,
+          com_radius=.004, com_rate=8.):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ValueError("steps must be positive")
     if posture_radius is not None and (not np.isfinite(posture_radius) or posture_radius < 0.):
         raise ValueError("posture radius must be finite and nonnegative")
+    if not np.isfinite(com_radius) or com_radius < 0.:
+        raise ValueError("CoM radius must be finite and nonnegative")
     push, budget = np.asarray(push, dtype=float), np.asarray(budget, dtype=float)
     if push.shape != (3,) or budget.shape != (3,) or not np.isfinite([push, budget]).all():
         raise ValueError("push and budget must be finite three-vectors")
@@ -58,37 +61,49 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         controller = demo.controller
         # Match the original demonstration when a push is configured.
         controller.contact_reserve = .5 if push.any() else 0.
+    elif backend == "tube":
+        controller = TubeContactWBC(robot, demo.state, com_radius=com_radius, com_rate=com_rate,
+                                    force_basis=basis, posture_radius=posture_radius)
     else:
         kind = RobustContactWBC if backend == "robust" else PriorityContactWBC
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius)
     loop = TorqueControlLoop(plant, robot, controller, dt)
     loop.reset()
+    requested = None
 
     def desired(state):
+        nonlocal requested
         v, a = demo.target_derivatives(state.stamp)
-        target = CoMReference(demo.target(state.stamp), state.stamp, state.stamp+dt, v, a)
+        requested = CoMReference(demo.target(state.stamp), state.stamp, state.stamp+dt, v, a)
         if demo.reference_manager is None:
-            return target
+            return requested
         terms = robot.terms(state)
         acc = (np.zeros(3) if plant.acceleration is None else
                terms.com_jacobian @ plant.acceleration + terms.com_drift)
         measured = CoMState(terms.com, terms.com_velocity, acc, state.stamp)
-        update = demo.reference_manager.update(measured, target, dt, preview=demo._preview_com)
+        update = demo.reference_manager.update(measured, requested, dt, preview=demo._preview_com)
         if not update.success:
             raise RuntimeError(update.detail)
-        return update.reference
+        requested = update.reference
+        return requested
 
     results = dict(backend=backend, reference=reference, amplitude_m=amplitude,
                    push_N=push.tolist(), budget_N=budget.tolist() if backend != "weighted" else None,
                    posture_radius_rad=posture_radius if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if backend == "tube":
+        results.update(com_radius_m=com_radius, com_rate_per_s=com_rate)
     peak_error = squared = torque = contact = violation = motion = 0.
+    peak_reference = np.zeros(3)
     projected = 0
     try:
         for _ in range(steps):
             result = loop.step(desired)
             state = plant.read()
-            error = float(np.linalg.norm(robot.terms(state).com-demo.target(state.stamp)))
+            com = robot.terms(state).com
+            error = float(np.linalg.norm(com-demo.target(state.stamp)))
+            local = requested.position + dt*(requested.velocity + .5*dt*requested.acceleration)
+            peak_reference = np.maximum(peak_reference, np.abs(com-local))
             peak_error = max(peak_error, error)
             squared += error**2
             torque = max(torque, float(np.max(abs(result.command.torque))))
@@ -107,6 +122,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    projected_steps=projected)
     if plant.steps:
         results.update(com_rms_mm=1000.*np.sqrt(squared/plant.steps), com_peak_mm=1000.*peak_error,
+                       reference_axis_peak_mm=(1000.*peak_reference).tolist(),
                        peak_torque_Nm=torque, peak_joint_change_rad=motion,
                        max_forward_cone_violation=contact, max_wbc_residual=violation)
     return results
@@ -122,9 +138,13 @@ if __name__ == "__main__":
     parser.add_argument("--push", nargs=3, type=float, default=(0., 3., 0.),
                         help="world force in N at the pelvis from 2.0 to 2.2 s")
     parser.add_argument("--budget", nargs=3, type=float, default=(0., 5., 0.),
-                        help="absolute world-axis force bounds in N for robust and priority")
+                        help="absolute world-axis force bounds in N for all except weighted")
     parser.add_argument("--posture-radius", type=float,
-                        help="maximum joint change in rad for robust and priority")
+                        help="maximum joint change in rad for all except weighted")
+    parser.add_argument("--com-radius", type=float, default=.004,
+                        help="CoM position radius per axis in m for tube")
+    parser.add_argument("--com-rate", type=float, default=8.,
+                        help="CoM tracking response rate in 1/s for tube")
     options = vars(parser.parse_args())
     selected = options.pop("backend")
     for name in (CONTROLLERS if selected == "all" else (selected,)):

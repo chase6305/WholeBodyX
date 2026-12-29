@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from wholebodyx import (CoMReference, DynamicsState, FixedContactSimulator,
-                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop)
+from wholebodyx import (CoMReference, DynamicsState, FixedContactSimulator, PriorityContactWBC,
+                        RobustContactWBC, TorqueControlLoop, TubeContactWBC)
 from wholebodyx._contact_qp import ScaledContactQP
 from wholebodyx.contact_wbc import _braking_acceleration, _project_contact
 from wholebodyx.dynamics import FloatingBaseDynamics
@@ -200,7 +200,77 @@ def test_force_basis_validation_and_nonunique_reactions(floating_robot, monkeypa
         controller.solve(state, terms.com)
 
 
-@pytest.mark.parametrize("backend,reference", [("robust", "analytic"), ("priority", "mpc")])
+@pytest.mark.parametrize("dt,rate", [(.001, 8.), (.005, 14.), (.02, 100.)])
+def test_tube_invariance_for_every_forward_force_corner(stance, dt, rate):
+    robot, state = stance
+    terms = robot.terms(state)
+    B = np.zeros((robot.nv, 3))
+    B[:3] = np.diag([.75, 5., 1.])
+    visits = []
+
+    def basis(measured):
+        visits.append(measured.stamp)
+        return B
+
+    radius = np.array([.001, .0015, .002])
+    e = radius * [.3, -.8, 1.]
+    # At rate*dt = 2 an immediate reversal would require more acceleration
+    # than the stance permits. Start that case already moving inward.
+    z = 2.*e/3. if rate*dt == 2. else radius * [-.5, 1., .9]
+    v = rate*(z-e)
+    feedforward = np.array([.01, -.02, .003])
+    controller = TubeContactWBC(robot, state, com_radius=radius, com_rate=rate,
+                                force_basis=basis)
+    ref = CoMReference(terms.com-e, 0., dt, terms.com_velocity-v, feedforward)
+    control = controller.step(state, ref, dt)
+    assert visits == [state.stamp]
+    rho = (1.-.5*rate*dt)/(1.+.5*rate*dt)
+    for signs in product((-1., 1.), repeat=3):
+        a, _ = robot.forward(state, control.command.torque, control.contact_rhs,
+                             terms, external_force=B @ signs)
+        dv = dt*(terms.com_jacobian @ a + terms.com_drift - feedforward)
+        e_next = e + dt*(v+.5*dv)
+        z_next = e_next + (v+dv)/rate
+        assert (np.abs(z_next-rho*z) <= (1.-rho)*radius+1.e-10).all()
+        assert (np.abs(z_next) <= radius+1.e-10).all()
+        assert (np.abs(e_next) <= radius+1.e-10).all()
+
+
+def test_tube_limits_contraction_and_infeasibility(stance):
+    robot, state = stance
+    terms = robot.terms(state)
+    r = np.array([np.inf, .001, .001])
+    controller = TubeContactWBC(robot, state, com_radius=r)
+    r.fill(0.)
+    assert controller.com_radius[0] == np.inf
+    with pytest.raises(ValueError):
+        controller.com_radius.setflags(write=True)
+    e = np.array([0., .003, 0.])
+    result = controller.solve(state, terms.com-e)
+    a = terms.com_jacobian @ result.acceleration + terms.com_drift
+    assert a[1] < 0.
+    # When already outside, the filtered error still moves toward the band.
+    dt = .005
+    z_next = e + dt*(.5*dt+1./controller.com_rate)*a
+    assert z_next[1] < e[1]
+    B = np.zeros((robot.nv, 1))
+    B[1] = 5.
+    controller = TubeContactWBC(robot, state, com_radius=.0001, force_basis=B)
+    with pytest.raises(RuntimeError, match="too narrow"):
+        controller.solve(state, terms.com)
+    assert controller.previous is None
+    for bad in (None, np.nan, -.1, [.01], False, .001j):
+        with pytest.raises(ValueError, match="com_radius"):
+            TubeContactWBC(robot, state, com_radius=bad)
+    with pytest.raises(ValueError, match="com_radius"):
+        TubeContactWBC(robot, state, com_radius=1.e308).solve(state, terms.com)
+    for bad in (np.inf, 0., -1., [8.], True, 1j, 1.e-20, 401.):
+        with pytest.raises(ValueError, match="com_rate"):
+            TubeContactWBC(robot, state, com_radius=.01, com_rate=bad).solve(state, terms.com)
+
+
+@pytest.mark.parametrize("backend,reference", [("robust", "analytic"), ("priority", "mpc"),
+                                               ("tube", "mpc")])
 def test_h1_plant_completes_the_whole_push(backend, reference):
     pytest.importorskip("pinocchio")
     from compare_contact_wbc import trial
@@ -215,3 +285,5 @@ def test_h1_plant_completes_the_whole_push(backend, reference):
     assert result["com_peak_mm"] < (1. if backend == "priority" else 15.)
     if backend == "priority":
         assert result["projected_steps"] > 0
+    if backend == "tube":
+        assert max(result["reference_axis_peak_mm"]) <= 4.

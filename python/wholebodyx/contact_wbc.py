@@ -9,7 +9,7 @@ from .constrained_wbc import _find_feasible, _Infeasible
 from .dynamics import ContactWBC, _forward_system, _FORWARD_RANK_CUTOFF
 from .qp import QPResult, _immutable, _real_qp_array
 from .task_wbc import _fit
-from .types import _braking_speed
+from .types import _braking_speed, positive
 
 
 def _force_basis(value, nv):
@@ -19,15 +19,13 @@ def _force_basis(value, nv):
     return _immutable(matrix)
 
 
-def _posture_radius(value, joints):
-    if value is None:
-        return None
+def _radius(value, count, name):
     radius = np.asarray(value)
-    if radius.dtype.kind not in "iuf" or radius.shape not in ((), (joints,)):
-        raise ValueError("posture_radius must be a scalar or one value per actuated joint")
-    radius = _immutable(np.broadcast_to(radius, (joints,)))
+    if radius.dtype.kind not in "iuf" or radius.shape not in ((), (count,)):
+        raise ValueError(f"{name} must be a scalar or a vector of length {count}")
+    radius = _immutable(np.broadcast_to(radius, (count,)))
     if not (radius >= 0.).all():
-        raise ValueError("posture_radius must be nonnegative")
+        raise ValueError(f"{name} must be nonnegative")
     return radius
 
 
@@ -132,12 +130,13 @@ class RobustContactWBC(ContactWBC):
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
         self._force_basis = force_basis
-        self._posture_radius = _posture_radius(posture_radius, dynamics.na)
+        self._posture_radius = (None if posture_radius is None else
+                                _radius(posture_radius, dynamics.na, "posture_radius"))
 
     force_basis = property(lambda self: self._force_basis)
     posture_radius = property(lambda self: self._posture_radius)
 
-    def _tighten_bounds(self, state, dt, terms, constraint, lower, upper):
+    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         robot = self.robot
         model, nv = robot.model, robot.nv
         q, v = state.q[7:], state.v[6:]
@@ -152,7 +151,7 @@ class RobustContactWBC(ContactWBC):
         if callable(basis):
             basis = _force_basis(basis(state), nv)
         if basis is None or not basis.any():
-            return
+            return constraint, lower, upper
         response = _response(terms, basis)
         change = np.zeros((constraint.shape[1], basis.shape[1]))
         change[:nv] = response[:nv]
@@ -165,6 +164,7 @@ class RobustContactWBC(ContactWBC):
             raise RuntimeError("nonfinite fixed-contact force margin")
         lower[rows] += radius
         upper[rows] -= radius
+        return constraint, lower, upper
 
     def solve(self, state, target_com, dt=.005, *, target_velocity=None, target_acceleration=None):
         formulation = self.formulate(
@@ -231,3 +231,59 @@ class PriorityContactWBC(RobustContactWBC):
             target_acceleration=target_acceleration
         )
         return self._solve_formulation(state, dt, formulation, target)
+
+
+class TubeContactWBC(RobustContactWBC):
+    """Keep CoM tracking errors in a per-axis tube under bounded forces.
+
+    com_radius is a scalar or three world-axis radii in metres. com_rate
+    is the common response rate in 1/s. Under constant relative acceleration,
+    if both e and z = e + e_dot/com_rate are inside, the next e and z remain
+    inside. For initial errors outside, the constraints drive them back.
+    This is a one-step local model, re-evaluated at each measurement.
+    """
+
+    def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
+                 force_basis=None, posture_radius=None):
+        super().__init__(dynamics, initial, friction, force_basis=force_basis,
+                         posture_radius=posture_radius)
+        self._com_radius = _radius(com_radius, 3, "com_radius")
+        if np.ndim(com_rate) or np.asarray(com_rate).dtype.kind not in "iuf":
+            raise ValueError("com_rate must be a real scalar")
+        self._com_rate = positive(com_rate, "com_rate")
+
+    com_radius = property(lambda self: self._com_radius)
+    com_rate = property(lambda self: self._com_rate)
+
+    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
+        position, velocity, acceleration = reference
+        rate = self.com_rate
+        if rate*dt > 2.:
+            raise ValueError("com_rate * dt must not exceed 2")
+        # With b = 1 + dt*rate/2 and rho = (2-b)/b, the acceleration band
+        # below gives z_next = rho*z + (1-rho)*w, |w| <= com_radius.
+        # Trapezoidal integration then gives
+        # e_next = rho*e + (1-rho)*(z + z_next)/2.
+        b = 1. + .5*rate*dt
+        kp = (rate/b)*(rate/b)
+        kd = (rate/b)*(1. + 1./b)
+        if not np.isfinite(kp) or kp == 0. or b == 1.:
+            raise ValueError("com_rate cannot be represented at the control interval")
+        with np.errstate(over="raise", invalid="raise"):
+            try:
+                target = (acceleration - terms.com_drift + kp*(position-terms.com)
+                          + kd*(velocity-terms.com_velocity))
+                width = kp*self.com_radius
+                low, high = target-width, target+width
+            except FloatingPointError as exc:
+                raise ValueError("unrepresentable com_radius or tracking target") from exc
+        rows = np.zeros((3, constraint.shape[1]))
+        rows[:, :self.robot.nv] = terms.com_jacobian
+        # Include these rows before applying the support of the force box.
+        matrix, lo, hi = super()._contact_constraints(
+            state, dt, terms, np.vstack((constraint, rows)), np.r_[lower, low],
+            np.r_[upper, high], reference
+        )
+        if (lo[-3:] > hi[-3:]).any():
+            raise RuntimeError("CoM tube is too narrow for the force bounds")
+        return matrix, lo, hi

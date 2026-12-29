@@ -246,7 +246,8 @@ def test_self_contained_torque_example_rejects_disturbance_and_recovers(tmp_path
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     output = tmp_path / "torque.csv"
-    result = module.run(csv_path=output, **({} if backend == "weighted" else {"backend": backend}))
+    options = {} if backend == "weighted" else {"backend": backend}
+    result = module.run(csv_path=output, **options)
     assert result["backend"] == backend
     assert result["actuated_joints"] == 1
     assert result["max_posture_error_rad"] > .001

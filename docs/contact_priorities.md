@@ -1,6 +1,6 @@
 # 固定接触下的外力裕量与质心优先级
 
-三个控制器均接收 `DynamicsState` 和 `CoMReference`，交给同一个
+四个控制器均接收 `DynamicsState` 和 `CoMReference`，交给同一个
 [`TorqueControlLoop`](execution.md#动力学数据与力矩执行) 检查和下发力矩。
 先选择任务需要的取舍，再指定外力范围和允许的关节偏移。
 
@@ -9,6 +9,7 @@
 | `weighted` | `ContactWBC` | 同时权衡质心、姿态、力矩和双脚载荷，沿用原有默认值 |
 | `robust` | `RobustContactWBC` | 继续使用加权目标，根据已知的广义外力范围逐行计算约束裕量 |
 | `priority` | `PriorityContactWBC` | 先最小化名义质心加速度误差，再优化姿态、力矩和载荷。精度优先时关节可能移动更多 |
+| `tube` | `TubeContactWBC` | 给定质心各轴容差，在局部模型的误差带内优化加权目标。容差太小或与其他硬约束冲突时会无解 |
 
 ## 运行 H1 对照
 
@@ -20,6 +21,7 @@ uv run --extra urdf python scripts/compare_contact_wbc.py
 uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc
 uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push 0 5 0
 uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push 0 5 0 --backend priority --posture-radius .5
+uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push 0 5 0 --backend tube --com-radius .004 --posture-radius .35
 uv run --extra urdf python scripts/compare_contact_wbc.py --push .5 -4 2 --budget 1 5 3
 ```
 
@@ -27,9 +29,11 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --push .5 -4 2 --budge
 `--amplitude` 为单侧峰值，单位 m。骨盆从 2.0 s 至 2.2 s 承受
 `--push` 指定的世界坐标系力，单位 N。`--budget` 是三个方向的绝对值上限，
 默认取 `0 5 0`，控制器在整个试验中只知道范围。加权基线有推力时沿用原示例的
-`contact_reserve=0.5`，其余两个控制器用外力范围计算裕量。
+`contact_reserve=0.5`，其余三个控制器用外力范围计算裕量。
 解析参考提供目标位置、速度和加速度。`--reference mpc` 使用现有质心预览 MPC。
-误差均对照积分后对应时刻的原始解析位置，统计三维差的范数。
+`com_rms_mm` 和 `com_peak_mm` 对照积分后相同时刻的原始解析位置，统计三维差的范数。
+`reference_axis_peak_mm` 则按本周期的 WBC 参考位置、速度和加速度外推一步，
+分别统计各轴的最大绝对误差。启用 MPC 后两条参考会有差别。
 
 下表为本地解析参考下的结果，峰值关节偏移指任一驱动关节相对初始角度的最大绝对变化。
 
@@ -39,14 +43,16 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --push .5 -4 2 --budge
 | 同上 | 外力鲁棒 | 4.186 | 30.00 | 0.218 |
 | 同上 | 质心优先 | 0.025 | 28.48 | 0.587 |
 | 同上 | 质心优先，偏移上限 0.35 rad | 0.026 | 30.42 | 0.350 |
+| 同上 | 质心误差带 4 mm，偏移上限 0.35 rad | 3.060 | 30.40 | 0.276 |
 | 50 mm / +5 N | 加权 | 第 400 步后停止 | — | — |
 | 同上 | 外力鲁棒 | 6.819 | 34.27 | 0.355 |
 | 同上 | 质心优先 | 0.041 | 32.86 | 1.002 |
 | 同上 | 质心优先，偏移上限 0.5 rad | 0.043 | 36.61 | 0.500 |
+| 同上 | 质心误差带 4 mm，偏移上限 0.35 rad | 3.454 | 37.71 | 0.350 |
 
 50 mm / +5 N 的加权基线在外力首次施加时，正向动力学算出的足底反力超出物理接触边界。
 脚本保留 `status="stopped"`、原因和已完成的步数。此时统计量只覆盖成功的前缀。
-切换为质心 MPC 后，同一工况下三个控制器都完成了 1600 步，
+切换为质心 MPC 后，同一工况下原加权、外力鲁棒和质心优先均完成了 1600 步，
 未额外限制姿态时的质心 RMS 依次为 9.959、9.960、0.075 mm。
 这些结果取决于参考、模型和推力方向。
 
@@ -74,6 +80,39 @@ controller = PriorityContactWBC(robot, initial, force_basis=force_basis, posture
 相互关联的分量应放入同一列。默认 `None` 只收紧制动界限。
 `posture_radius` 取非负标量或按模型顺序排列的驱动关节向量，与模型位置限制取交集。
 向量中可用正无穷保留某个关节的原有范围。调用 `reset()` 会清空求解历史并保留初始姿态和接触锚点。
+
+## 如何设置质心误差带
+
+`TubeContactWBC` 的 `com_radius` 单位为 m，可以是标量，也可以是三个世界坐标轴的独立半径。
+下例只限制水平跟踪。误差带按轴设置，三维误差的范数可以大于单轴半径。
+
+```python
+from wholebodyx import TubeContactWBC
+
+controller = TubeContactWBC(robot, initial, force_basis=force_basis,
+                            com_radius=[.004, .004, np.inf], com_rate=8.,
+                            posture_radius=.35)
+```
+
+令位置差为 $e$，滤波误差为 $z=e+\dot e/\omega$，其中 $\omega$ 是
+`com_rate`，单位为每秒。控制周期为 $h$，要求 $0<h\omega\le 2$。
+设 $b=1+h\omega/2$ 和 $\rho=(2-b)/b$。控制器限制相对加速度，使得本周期内
+相对加速度恒定时，各轴满足
+
+$$
+z_{k+1}=\rho z_k+(1-\rho)w_k,\quad |w_k|\le r,
+\qquad
+e_{k+1}=\rho e_k+(1-\rho)\frac{z_k+z_{k+1}}2 .
+$$
+
+因此当 $e$ 和 $z$ 都在半径 $r$ 内时，下一步的局部预测也在范围内。
+若初始值在范围外，这两式限制了误差的收敛过程。所有外力组合都计入约束。
+实际质心加速度会随姿态改变，MPC 也可能更改参考，每次使用新测量重算。
+
+50 mm 侧移和 5 N 推力下取解析参考，关节偏移限制在 0.35 rad。
+每轴允许 4 mm 时，测得最大单轴误差 3.872 mm。收紧为 2 mm 时只完成 334 步，
+原因是该时刻的运动状态无法同时满足所有约束。此时控制器会报告失败，
+不会放宽接触、关节或跟踪限制。
 
 ## 约束与求解
 
