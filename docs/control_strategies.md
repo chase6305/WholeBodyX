@@ -2,7 +2,8 @@
 
 现有的 `python`、`native`、`sparse`、`native-sparse` 保留原有行为。以下策略使用 Python 核心依赖，
 可以在同一个控制循环里分别选择规划器和控制器。`native-peak` 是 `peak` 的可选 C++ 实现。
-先用双臂积分模型对照各自的目标。
+下面先用双臂积分模型对照各自的目标。浮动基座的力矩控制另见
+[固定接触 WBC 对照](contact_priorities.md)，可分别试验加权、外力鲁棒和质心优先控制。
 
 ```bash
 uv run python examples/python/control_strategies.py

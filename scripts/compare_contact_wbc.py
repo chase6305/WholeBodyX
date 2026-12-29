@@ -1,0 +1,131 @@
+"""Compare H1 fixed-contact controllers with an independent torque-driven plant."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from wholebodyx import (CoMReference, CoMState, FixedContactSimulator,
+                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop)
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "examples/python"))
+from h1_dynamics_wbc import DynamicsDemo
+
+
+URDF = ROOT / "tests/data/h1/robot.urdf"
+CONTROLLERS = ("weighted", "robust", "priority")
+
+
+def _force_map(state):
+    # The free-flyer uses body-frame linear coordinates. Express the world
+    # axes at the measured pose, without observing the realized disturbance.
+    matrix = np.zeros((state.v.size, 3))
+    matrix[:3] = Rotation.from_quat(state.q[3:7]).as_matrix().T
+    return matrix
+
+
+def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
+          push=(0., 3., 0.), budget=(0., 5., 0.), posture_radius=None):
+    if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
+        raise ValueError("invalid controller or reference")
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
+        raise ValueError("steps must be positive")
+    if posture_radius is not None and (not np.isfinite(posture_radius) or posture_radius < 0.):
+        raise ValueError("posture radius must be finite and nonnegative")
+    push, budget = np.asarray(push, dtype=float), np.asarray(budget, dtype=float)
+    if push.shape != (3,) or budget.shape != (3,) or not np.isfinite([push, budget]).all():
+        raise ValueError("push and budget must be finite three-vectors")
+    if (budget < 0.).any():
+        raise ValueError("force budget must be nonnegative")
+
+    demo = DynamicsDemo(urdf, amplitude=amplitude, controller="mpc" if reference == "mpc" else "wbc")
+    robot, dt = demo.robot, demo.dt
+
+    def external_force(state):
+        if 2. <= round(state.stamp, 9) % demo.duration < 2.2:
+            return _force_map(state) @ push
+        return np.zeros(robot.nv)
+
+    def basis(state):
+        return _force_map(state)*budget
+
+    plant = FixedContactSimulator(robot, demo.state, dt, external_force=external_force)
+    if backend == "weighted":
+        controller = demo.controller
+        # Match the original demonstration when a push is configured.
+        controller.contact_reserve = .5 if push.any() else 0.
+    else:
+        kind = RobustContactWBC if backend == "robust" else PriorityContactWBC
+        controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius)
+    loop = TorqueControlLoop(plant, robot, controller, dt)
+    loop.reset()
+
+    def desired(state):
+        v, a = demo.target_derivatives(state.stamp)
+        target = CoMReference(demo.target(state.stamp), state.stamp, state.stamp+dt, v, a)
+        if demo.reference_manager is None:
+            return target
+        terms = robot.terms(state)
+        acc = (np.zeros(3) if plant.acceleration is None else
+               terms.com_jacobian @ plant.acceleration + terms.com_drift)
+        measured = CoMState(terms.com, terms.com_velocity, acc, state.stamp)
+        update = demo.reference_manager.update(measured, target, dt, preview=demo._preview_com)
+        if not update.success:
+            raise RuntimeError(update.detail)
+        return update.reference
+
+    results = dict(backend=backend, reference=reference, amplitude_m=amplitude,
+                   push_N=push.tolist(), budget_N=budget.tolist() if backend != "weighted" else None,
+                   posture_radius_rad=posture_radius if backend != "weighted" else None,
+                   requested_steps=steps, status="completed")
+    peak_error = squared = torque = contact = violation = motion = 0.
+    projected = 0
+    try:
+        for _ in range(steps):
+            result = loop.step(desired)
+            state = plant.read()
+            error = float(np.linalg.norm(robot.terms(state).com-demo.target(state.stamp)))
+            peak_error = max(peak_error, error)
+            squared += error**2
+            torque = max(torque, float(np.max(abs(result.command.torque))))
+            motion = max(motion, float(np.max(abs(state.q[7:]-demo.state.q[7:]))))
+            contact = max(contact, controller.contact_violation(plant.wrench))
+            violation = max(violation, result.control.violation, result.control.dynamics_residual,
+                            result.control.contact_residual)
+            projected += result.control.solver.detail.startswith("projected")
+    except RuntimeError as exc:
+        results.update(status="stopped", detail=str(exc))
+    finally:
+        if not plant.stops:
+            plant.stop()
+    results.update(completed_steps=plant.steps,
+                   replans=demo.planner.replans if demo.planner is not None else 0,
+                   projected_steps=projected)
+    if plant.steps:
+        results.update(com_rms_mm=1000.*np.sqrt(squared/plant.steps), com_peak_mm=1000.*peak_error,
+                       peak_torque_Nm=torque, peak_joint_change_rad=motion,
+                       max_forward_cone_violation=contact, max_wbc_residual=violation)
+    return results
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=(*CONTROLLERS, "all"), default="all")
+    parser.add_argument("--reference", choices=("analytic", "mpc"), default="analytic")
+    parser.add_argument("--urdf", type=Path, default=URDF)
+    parser.add_argument("--steps", type=int, default=1600)
+    parser.add_argument("--amplitude", type=float, default=.035)
+    parser.add_argument("--push", nargs=3, type=float, default=(0., 3., 0.),
+                        help="world force in N at the pelvis from 2.0 to 2.2 s")
+    parser.add_argument("--budget", nargs=3, type=float, default=(0., 5., 0.),
+                        help="absolute world-axis force bounds in N for robust and priority")
+    parser.add_argument("--posture-radius", type=float,
+                        help="maximum joint change in rad for robust and priority")
+    options = vars(parser.parse_args())
+    selected = options.pop("backend")
+    for name in (CONTROLLERS if selected == "all" else (selected,)):
+        print(json.dumps(trial(name, **options), allow_nan=False), flush=True)

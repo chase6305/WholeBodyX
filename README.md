@@ -23,6 +23,7 @@ C++ 与 Python 均可实现控制器和规划器的机器人控制框架。
 - [MPC 性能、缓存和长期运行边界](docs/performance.md)
 - [Unitree H1 运动学 MPC + WBC 案例](docs/h1_example.md)
 - [Unitree H1 浮动基座动力学、质心 MPC 与力矩 WBC](docs/h1_dynamics.md)
+- [固定接触下的外力裕量、质心优先级与关节偏移对照](docs/contact_priorities.md)
 - [参考调度、失败处理与状态偏移恢复](docs/runtime.md)
 - [自有仓库接入、后端注册与统一命令](docs/integration.md)
 - [模型/驱动注入、稀疏 MPC 与力矩执行](docs/execution.md)

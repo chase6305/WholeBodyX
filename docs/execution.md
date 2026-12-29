@@ -305,6 +305,9 @@ Python `JointMPC` 的默认求解同样使用压缩固定模型，公开 `formul
 `DynamicsTerms` 保留独立模型快照与原有元组语义，模型项数组仍可作本地诊断修改。
 
 `ContactWBC.step(state, reference, dt)` 接受有时间契约的参考。
+[`RobustContactWBC` 和 `PriorityContactWBC`](contact_priorities.md) 使用同一接口。
+前者按当前状态下的广义外力范围收紧约束，后者还把质心加速度设为首要任务。
+两者都能直接注入 `TorqueControlLoop`，可选的 `posture_radius` 在控制器内生效。
 原 `solve(state, target_com, ...)` 继续可用，但结果现在是 `DynamicsControlResult`：
 字段读取、`result["torque"]`、`result.get(...)` 和 `dict(result)` 均可使用；
 它不再是可写的原生 `dict`，调用方不应对结果赋键或要求 `isinstance(result, dict)`。

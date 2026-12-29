@@ -234,7 +234,8 @@ def test_plant_uses_torque_and_own_contact_dynamics_and_rolls_back_bad_wrench(fl
     assert plant.read() is before and plant.steps == 1
 
 
-def test_self_contained_torque_example_rejects_disturbance_and_recovers(tmp_path):
+@pytest.mark.parametrize("backend", ["weighted", "robust", "priority"])
+def test_self_contained_torque_example_rejects_disturbance_and_recovers(tmp_path, backend):
     import csv
     import importlib.util
     from pathlib import Path
@@ -245,7 +246,8 @@ def test_self_contained_torque_example_rejects_disturbance_and_recovers(tmp_path
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     output = tmp_path / "torque.csv"
-    result = module.run(csv_path=output)
+    result = module.run(csv_path=output, **({} if backend == "weighted" else {"backend": backend}))
+    assert result["backend"] == backend
     assert result["actuated_joints"] == 1
     assert result["max_posture_error_rad"] > .001
     assert result["final_posture_error_rad"] < 1e-5
