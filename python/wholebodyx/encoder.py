@@ -1,8 +1,8 @@
 """Causal fusion of joint encoders and correlated rate measurements."""
 
-from copy import copy
 from dataclasses import replace
 from math import exp, expm1, isfinite, sqrt
+from typing import NamedTuple
 
 import numpy as np
 
@@ -15,6 +15,28 @@ def _scale(value, name):
     if raw.ndim or raw.dtype.kind not in "iuf":
         raise ValueError(f"{name} must be a real scalar")
     return positive(value, name)
+
+
+class _Posterior(NamedTuple):
+    stamp: float
+    position: np.ndarray
+    velocity: np.ndarray
+    bias: np.ndarray
+    covariance: tuple
+    clipped: int
+
+    def apply(self, measured):
+        q, v = measured.q.copy(), measured.v.copy()
+        q[7:], v[6:] = self.position, self.velocity
+        return replace(measured, q=q, v=v)
+
+
+def _angles(measured, position_available):
+    if not isinstance(position_available, (bool, np.bool_)):
+        raise ValueError("position_available must be a boolean")
+    if not isinstance(measured, DynamicsState) or measured.v.size <= 6:
+        raise ValueError("expected a DynamicsState with actuated joints")
+    return measured.q[7:] if position_available else None
 
 
 class JointEncoderFilter:
@@ -48,14 +70,11 @@ class JointEncoderFilter:
     @property
     def clipped_innovations(self):
         """Number of scalar joint residuals limited since reset."""
-        return self._clipped
+        return self._last.clipped if self._last is not None else 0
 
     def reset(self):
         """Forget both the prior sample and the inferred velocity error."""
-        self._clipped = 0
         self._last = None
-        self._bias = None
-        self._cov = self._r, 0., self._s
 
     def update(self, measured: DynamicsState, *, position_available: bool = True) -> DynamicsState:
         """Commit a sample at a strictly increasing time.
@@ -65,19 +84,23 @@ class JointEncoderFilter:
         rates alone. The first sample must include positions. For late
         packets that will still arrive, use predict_joints instead.
         """
-        if not isinstance(position_available, (bool, np.bool_)):
-            raise ValueError("position_available must be a boolean")
-        if not isinstance(measured, DynamicsState) or measured.v.size <= 6:
-            raise ValueError("expected a DynamicsState with actuated joints")
-        last = self._last
+        angles = _angles(measured, position_available)
+        posterior = self._advance(self._last, measured, angles)
+        result = measured if self._last is None else posterior.apply(measured)
+        self._last = posterior
+        return result
+
+    def _advance(self, last, measured, angles):
+        # Pure transition: intermediate replay ticks do not need to
+        # construct or validate a new floating-base state.
+        velocity = measured.v[6:]
         if last is None:
-            if not position_available:
+            if angles is None:
                 raise ValueError("the first sample must include joint positions")
-            self._bias = np.zeros_like(measured.v[6:])
-            self._last = measured
-            return measured
+            return _Posterior(measured.stamp, angles, velocity, np.zeros_like(velocity),
+                              (self._r, 0., self._s), 0)
         dt = measured.stamp-last.stamp
-        if dt <= 0. or measured.v.shape != last.v.shape:
+        if dt <= 0. or velocity.shape != last.velocity.shape:
             raise ValueError("expected increasing timestamps and unchanged joint count")
 
         # Trapezoidal integration of measured rate minus bias. An innovation
@@ -85,13 +108,12 @@ class JointEncoderFilter:
         # F = [[1, -h*(1+rho)], [0, rho]], G = [-h, 1]^T.
         h = .5*dt
         rho = exp(-dt/self._tau)
-        cov, total, gains = self._covariance(dt, rho, position_available)
-        q, v = measured.q.copy(), measured.v.copy()
-        prior = rho*self._bias
-        predicted = last.q[7:]+h*(last.v[6:]+v[6:]-prior)
-        if position_available:
+        cov, total, gains = self._covariance(last.covariance, dt, rho, angles is not None)
+        prior = rho*last.bias
+        predicted = last.position+h*(last.velocity+velocity-prior)
+        if angles is not None:
             kq, kb = gains
-            innovation = q[7:]-predicted
+            innovation = angles-predicted
             clipped = 0
             if self._limit is not None:
                 if not np.isfinite(innovation).all():
@@ -100,22 +122,18 @@ class JointEncoderFilter:
                 clipped = int(np.count_nonzero(np.abs(innovation) > bound))
                 np.clip(innovation, -bound, bound, out=innovation)
             bias = prior+kb*innovation
-            q[7:] = predicted+kq*innovation
+            position = predicted+kq*innovation
         else:
-            q[7:] = predicted
+            position = predicted
             bias = prior
             clipped = 0
-        v[6:] -= bias
-        result = replace(measured, q=q, v=v)
-        self._last, self._bias, self._cov = result, bias, cov
-        self._clipped += clipped
-        return result
+        return _Posterior(measured.stamp, position, velocity-bias, bias, cov, last.clipped+clipped)
 
-    def _covariance(self, dt, rho, position_available):
+    def _covariance(self, covariance, dt, rho, position_available):
         h = .5*dt
         noise = -expm1(-2.*dt/self._tau)*self._s
         a = h*(1.+rho)
-        p, c, b = self._cov
+        p, c, b = covariance
         pp = p+a*(a*b-2.*c)+h*h*noise
         pc = rho*(c-a*b)-h*noise
         total = pp+self._r
@@ -152,7 +170,7 @@ class JointEncoderFilter:
             raise RuntimeError("an initial synchronized encoder update is required before prediction")
         times, rates = np.asarray(stamps), np.asarray(velocities)
         if (times.ndim != 1 or not times.size or times.dtype.kind not in "iuf"
-                or rates.dtype.kind not in "iuf" or rates.shape != (times.size, last.v.size-6)):
+                or rates.dtype.kind not in "iuf" or rates.shape != (times.size, last.velocity.size)):
             raise ValueError("expected nonempty stamps and a (samples, joints) rate array")
         times, rates = times.astype(float, copy=False), rates.astype(float, copy=False)
         if not np.isfinite(times).all() or not np.isfinite(rates).all():
@@ -164,11 +182,11 @@ class JointEncoderFilter:
             # No new position observations. The conditional mean of the
             # correlated rate error decays from the last posterior.
             decay = np.exp(-(times-last.stamp)/self._tau)
-            corrected = rates-decay[:, None]*self._bias
+            corrected = rates-decay[:, None]*last.bias
             mid = corrected.copy()
-            mid[0] += last.v[6:]
+            mid[0] += last.velocity
             mid[1:] += corrected[:-1]
-            position = last.q[7:]+(.5*dt) @ mid
+            position = last.position+(.5*dt) @ mid
         if not np.isfinite(position).all():
             raise ArithmeticError("unrepresentable joint prediction")
         return position, corrected[-1].copy()
@@ -195,52 +213,54 @@ class BufferedJointEncoderFilter:
         if type(max_delay_steps) is not int or max_delay_steps < 1:
             raise ValueError("max_delay_steps must be a positive integer")
         self._capacity = max_delay_steps
-        self._current = JointEncoderFilter(position_sigma=position_sigma, velocity_sigma=velocity_sigma,
-                                           correlation_time=correlation_time, innovation_limit=innovation_limit)
+        self._model = JointEncoderFilter(position_sigma=position_sigma, velocity_sigma=velocity_sigma,
+                                         correlation_time=correlation_time, innovation_limit=innovation_limit)
         self.reset()
 
     @property
     def clipped_innovations(self):
         """Clips in the current chronological reconstruction, excluding superseded passes."""
-        return self._current.clipped_innovations
+        return self._current.clipped if self._current is not None else 0
 
     def reset(self):
         self._history = []
-        self._current.reset()
+        self._current = None
 
     def update(self, measured, *, position_available=True, delayed_positions=()):
         """Commit all measurements atomically, replaying from the earliest correction."""
+        current_angles = _angles(measured, position_available)
         history = self._history.copy()
         first = len(history)
+        indices = None
         for stamp, angles in delayed_positions:
             raw = np.asarray(stamp)
             if raw.ndim or raw.dtype.kind not in "iuf" or not isfinite(float(stamp)):
                 raise ValueError("expected a finite delayed position timestamp")
-            index = next((i for i, (state, _, _) in enumerate(history) if state.stamp == stamp), None)
+            if indices is None:
+                indices = {state.stamp: i for i, (state, _, _) in enumerate(history)}
+            index = indices.get(float(stamp))
             if index is None:
                 raise ValueError("unknown or expired delayed position timestamp")
             state, present, prior = history[index]
-            if present:
+            if present is not None:
                 raise ValueError("duplicate joint position measurement")
             values = np.asarray(angles)
-            if (values.shape != state.q[7:].shape or values.dtype.kind not in "iuf"
-                    or not np.isfinite(values).all()):
+            if values.shape != state.q[7:].shape or values.dtype.kind not in "iuf":
                 raise ValueError("expected one finite angle per joint")
-            q = state.q.copy()
-            q[7:] = values
-            history[index] = replace(state, q=q), True, prior
+            with np.errstate(over="ignore"):
+                values = values.astype(float, copy=True)
+            if not np.isfinite(values).all():
+                raise ValueError("expected one finite angle per joint")
+            history[index] = state, values, prior
             first = min(first, index)
 
-        history.append((measured, position_available, self._current))
-        model = history[first][2]
+        history.append((measured, current_angles, self._current))
+        posterior = history[first][2]
         for i in range(first, len(history)):
-            state, available, _ = history[i]
-            history[i] = state, available, model
-            # Updates replace the immutable state, bias and covariance
-            # instead of mutating their contents. A shallow copy therefore
-            # preserves the prior even if a later sample is rejected.
-            model = copy(model)
-            result = model.update(state, position_available=available)
+            state, angles, _ = history[i]
+            history[i] = state, angles, posterior
+            posterior = self._model._advance(posterior, state, angles)
+        result = measured if self._current is None else posterior.apply(measured)
         self._history = history[-self._capacity:]
-        self._current = model
+        self._current = posterior
         return result

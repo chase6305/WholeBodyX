@@ -241,3 +241,19 @@ def test_buffer_rejects_invalid_packets_atomically_and_expires_history():
         model.update(states[4], delayed_positions=[valid])
     model.reset()
     assert model.update(states[0]) is states[0]
+
+
+def test_delayed_packet_angles_are_snapshotted_for_later_replay():
+    from wholebodyx import BufferedJointEncoderFilter
+
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1)
+    model = BufferedJointEncoderFilter(max_delay_steps=4, **settings)
+    samples = [sample(.005*i, [.001*i], [.2]) for i in range(5)]
+    model.update(samples[0])
+    model.update(samples[1], position_available=False)
+    model.update(samples[2], position_available=False)
+    angles = np.array([.002])
+    model.update(samples[3], delayed_positions=[(.01, angles)])
+    angles.fill(12.)
+    result = model.update(samples[4], delayed_positions=[(.005, [.001])])
+    np.testing.assert_allclose(result.q, samples[4].q)
