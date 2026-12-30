@@ -105,7 +105,41 @@ SPIKES = {
     "lag20": ADAPTIVE["early500"],
     "lag20clip": replace(ADAPTIVE["early500"], innovation_limit=4.),
 }
+MULTIRATE = {
+    "held20": replace(ADAPTIVE["early500"], fusion=False),
+    "integrate20": replace(ADAPTIVE["early500"], fusion=False),
+    "fuse20": ADAPTIVE["early500"],
+    "fuse50": ADAPTIVE["early500"],
+    "full200": ADAPTIVE["early500"],
+}
+POSITION_STRIDE = {"held20": 10, "integrate20": 10, "fuse20": 10, "fuse50": 4, "full200": 1}
 CASES = 96
+
+
+class _SparsePosition:
+    """Only sample position at ticks divisible by stride, starting at zero."""
+
+    def __init__(self, mode, encoder):
+        self.stride = POSITION_STRIDE[mode]
+        self.integrate = mode == "integrate20"
+        self.encoder = encoder
+        self.previous = None
+        self.step = 0
+
+    def update(self, state):
+        available = self.step % self.stride == 0
+        if self.encoder is not None:
+            state = self.encoder.update(state, position_available=available)
+        elif not available:
+            q = state.q.copy()
+            q[7:] = self.previous.q[7:]
+            if self.integrate:
+                dt = state.stamp-self.previous.stamp
+                q[7:] += .5*dt*(self.previous.v[6:]+state.v[6:])
+            state = replace(state, q=q)
+        self.previous = state
+        self.step += 1
+        return state
 
 
 class _PositionDelay:
@@ -165,11 +199,11 @@ def observed_excesses(row):
 
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
-            delay=None, adaptive=False, delay_validation=False, spikes=False, selected=None):
+            delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
-               transfer, delay is not None, adaptive, delay_validation, spikes)
+               transfer, delay is not None, adaptive, delay_validation, spikes, multirate)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -183,7 +217,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if spikes:
+    if multirate:
+        block, profiles, sensors, study = 9, MULTIRATE, 100, "multirate"
+    elif spikes:
         block, profiles, sensors, study = 8, SPIKES, 100, "encoder_spikes"
     elif delay_validation:
         block, profiles, sensors, study = 7, DELAY_VALIDATION, 100, "delay_validation"
@@ -250,6 +286,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if spikes:
             lag = 4 if name in ("lag20", "lag20clip") else 0
         sensor = _PositionDelay(lag, name, encoder) if lag else encoder
+        if multirate:
+            sensor = _SparsePosition(name, encoder)
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
@@ -269,8 +307,10 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row.update(case=index, study=study, profile=name, cycles=cycles, position_sigma_rad=sigma,
                    validation=validation,
                    peak_velocity_noise_rad_s=0. if clean else float(np.max(abs(velocity))))
-        if fusion is not None or transfer or delay is not None or adaptive or spikes:
+        if fusion is not None or transfer or delay is not None or adaptive or spikes or multirate:
             row["encoder_fusion"] = config.fusion
+        if multirate:
+            row["position_stride"] = POSITION_STRIDE[name]
         if delay_validation:
             row["filter_position_sigma_rad"] = sigma*config.sigma_scale
         if lag is not None:
@@ -296,6 +336,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--multirate", action="store_true",
+                         help="sample angles at 20, 50 or 200 Hz with 200 Hz rates, case IDs 864..959")
     dataset.add_argument("--spikes", action="store_true",
                          help="compare clipped innovations during 3 mrad encoder spikes, case IDs 768..863")
     dataset.add_argument("--delay-validation", action="store_true",
@@ -324,6 +366,7 @@ if __name__ == "__main__":
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
                               transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
-                              delay_validation=args.delay_validation, spikes=args.spikes, selected=args.profile,
+                              delay_validation=args.delay_validation, spikes=args.spikes,
+                              multirate=args.multirate, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

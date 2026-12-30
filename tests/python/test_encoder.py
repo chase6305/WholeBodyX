@@ -11,7 +11,8 @@ def sample(stamp, q, v):
 
 
 @pytest.mark.parametrize("tau", [.001, .1, 10.])
-def test_encoder_filter_matches_batch_conditioning_on_irregular_samples(tau):
+@pytest.mark.parametrize("stride", [1, 4, 10])
+def test_encoder_filter_matches_batch_conditioning_on_irregular_samples(tau, stride):
     rng = np.random.default_rng(84615)
     times = np.cumsum(rng.uniform(.002, .012, size=20))
     v = rng.normal(size=(len(times), 4))
@@ -20,7 +21,7 @@ def test_encoder_filter_matches_batch_conditioning_on_irregular_samples(tau):
     estimator = JointEncoderFilter(position_sigma=sigma_q, velocity_sigma=sigma_v, correlation_time=tau)
     for i, stamp in enumerate(times):
         state = sample(stamp, q[i], v[i])
-        result = estimator.update(state)
+        result = estimator.update(state, position_available=i % stride == 0)
         assert result.stamp == stamp
         np.testing.assert_array_equal(result.q[:7], state.q[:7])
         np.testing.assert_array_equal(result.v[:6], state.v[:6])
@@ -40,8 +41,10 @@ def test_encoder_filter_matches_batch_conditioning_on_irregular_samples(tau):
         weights[:, 1:] += half
         design = np.column_stack((np.ones(i), -weights))
         predicted = q[0]+weights @ v[:i+1]
-        gain = cov @ design.T
-        posterior = gain @ np.linalg.solve(design @ gain+sigma_q**2*np.eye(i), q[1:i+1]-predicted)
+        observed = design[stride-1::stride]
+        gain = cov @ observed.T
+        residual = q[stride:i+1:stride]-predicted[stride-1::stride]
+        posterior = gain @ np.linalg.solve(observed @ gain+sigma_q**2*np.eye(len(observed)), residual)
         np.testing.assert_allclose(result.q[7:], predicted[-1]+design[-1] @ posterior, atol=1.e-13, rtol=0.)
         np.testing.assert_allclose(result.v[6:], v[i]-posterior[-1], atol=1.e-13, rtol=0.)
 
@@ -162,3 +165,23 @@ def test_innovation_limit_clips_each_joint_using_predicted_variance():
     for bad in (0., -1., np.inf, np.nan, [1.], True):
         with pytest.raises(ValueError, match="innovation_limit"):
             JointEncoderFilter(**settings, innovation_limit=bad)
+
+
+def test_missing_angles_ignore_placeholders_and_require_synchronized_start():
+    model = JointEncoderFilter(position_sigma=.0001, velocity_sigma=.003,
+                               correlation_time=.1, innovation_limit=4.)
+    start = sample(0., [0.], [1.])
+    for flag in (False, 0, 1, None, "True"):
+        with pytest.raises(ValueError):
+            model.update(start, position_available=flag)
+    model.update(start)
+    for i in range(1, 6):
+        estimate = model.update(sample(.01*i, [10.], [1.]), position_available=False)
+        assert estimate.q[-1] == pytest.approx(.01*i)
+        assert estimate.v[-1] == 1.
+    assert model.clipped_innovations == 0
+    model.update(sample(.06, [10.], [1.]))
+    assert model.clipped_innovations == 1
+    model.reset()
+    with pytest.raises(ValueError, match="first sample"):
+        model.update(start, position_available=False)

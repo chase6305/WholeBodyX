@@ -214,6 +214,7 @@ Object.assign(names,{
   fused36:"36 · 融合",fused48:"48 · 融合",blend20:"平滑 0.2",blend40:"平滑 0.4",fast10:"固定 10 ms",
   held:"沿用旧角度",integrated:"速度积分",predicted:"延迟预测",synchronized:"同步采样",
   reserve35:"裕量 3.5%",smooth35:"加大滤波方差",adaptive35:"提前重规划",
+  held20:"保持 20 Hz",integrate20:"积分 20 Hz",fuse20:"融合 20 Hz",fuse50:"融合 50 Hz",full200:"同步 200 Hz",
   clip4:"限幅 4σ",lag20:"延迟 20 ms",lag20clip:"延迟 + 限幅",
   early250:"触发 0.25 mm",early500:"触发 0.5 mm",early1000:"触发 1 mm"
 });
@@ -221,6 +222,7 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
+  held20:"#af4139",integrate20:"#b35c18",fuse20:"#2965c8",fuse50:"#963d98",full200:"#06826e",
   clip4:"#2965c8",lag20:"#b35c18",lag20clip:"#963d98",
   early250:"#b35c18",early500:"#008675",early1000:"#963d98"
 });

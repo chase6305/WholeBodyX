@@ -1544,3 +1544,32 @@ def test_encoder_spikes_are_identical_across_clipping_and_sensor_delay(monkeypat
     for q in samples:
         np.testing.assert_array_equal(q, samples[0])
         np.testing.assert_array_equal((np.abs(q) > .002).reshape(16, -1).sum(axis=1), 1)
+
+
+def test_multirate_study_ignores_angles_between_encoder_ticks(monkeypatch):
+    import compare_contact_tube as study
+    outputs = []
+
+    def record(backend, **options):
+        sensor = options["encoder_filter"]
+        trace = []
+        for i in range(11):
+            # Invalid placeholders between position samples must never
+            # influence the prediction or the next correction.
+            angle = i*.005 if i % sensor.stride == 0 else 12.
+            state = DynamicsState(np.r_[i, 0., 0., 0., 0., 0., 1., angle], np.r_[np.zeros(6), 1.], .005*i)
+            result = sensor.update(state)
+            assert result.q[0] == i and result.stamp == state.stamp
+            assert result.v[-1] == pytest.approx(1.)
+            trace.append(result.q[-1])
+        outputs.append(trace)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    rows = list(study.compare(2, multirate=True))
+    assert [r["profile"] for r in rows] == list(study.MULTIRATE)
+    assert [r["position_stride"] for r in rows] == [10, 10, 10, 4, 1]
+    assert all(r["case"] == 866 for r in rows)
+    np.testing.assert_allclose(outputs[0], [0.]*10+[.05])
+    for trace in outputs[1:]:
+        np.testing.assert_allclose(trace, .005*np.arange(11))

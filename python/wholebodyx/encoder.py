@@ -56,12 +56,22 @@ class JointEncoderFilter:
         self._bias = None
         self._cov = self._r, 0., self._s
 
-    def update(self, measured: DynamicsState) -> DynamicsState:
-        """Accept one strictly increasing sample, returning a new state estimate."""
+    def update(self, measured: DynamicsState, *, position_available: bool = True) -> DynamicsState:
+        """Commit a sample at a strictly increasing time.
+
+        For slower encoders or lost positions, set position_available=False
+        to ignore the finite joint angle placeholders and propagate using
+        rates alone. The first sample must include positions. For late
+        packets that will still arrive, use predict_joints instead.
+        """
+        if not isinstance(position_available, (bool, np.bool_)):
+            raise ValueError("position_available must be a boolean")
         if not isinstance(measured, DynamicsState) or measured.v.size <= 6:
             raise ValueError("expected a DynamicsState with actuated joints")
         last = self._last
         if last is None:
+            if not position_available:
+                raise ValueError("the first sample must include joint positions")
             self._bias = np.zeros_like(measured.v[6:])
             self._last = measured
             return measured
@@ -74,6 +84,34 @@ class JointEncoderFilter:
         # F = [[1, -h*(1+rho)], [0, rho]], G = [-h, 1]^T.
         h = .5*dt
         rho = exp(-dt/self._tau)
+        cov, total, gains = self._covariance(dt, rho, position_available)
+        q, v = measured.q.copy(), measured.v.copy()
+        prior = rho*self._bias
+        predicted = last.q[7:]+h*(last.v[6:]+v[6:]-prior)
+        if position_available:
+            kq, kb = gains
+            innovation = q[7:]-predicted
+            clipped = 0
+            if self._limit is not None:
+                if not np.isfinite(innovation).all():
+                    raise ArithmeticError("nonfinite encoder innovation")
+                bound = self._limit*sqrt(total)
+                clipped = int(np.count_nonzero(np.abs(innovation) > bound))
+                np.clip(innovation, -bound, bound, out=innovation)
+            bias = prior+kb*innovation
+            q[7:] = predicted+kq*innovation
+        else:
+            q[7:] = predicted
+            bias = prior
+            clipped = 0
+        v[6:] -= bias
+        result = replace(measured, q=q, v=v)
+        self._last, self._bias, self._cov = result, bias, cov
+        self._clipped += clipped
+        return result
+
+    def _covariance(self, dt, rho, position_available):
+        h = .5*dt
         noise = -expm1(-2.*dt/self._tau)*self._s
         a = h*(1.+rho)
         p, c, b = self._cov
@@ -82,6 +120,12 @@ class JointEncoderFilter:
         total = pp+self._r
         if not (isfinite(total) and total > 0. and isfinite(pc)):
             raise ArithmeticError("unrepresentable encoder covariance")
+        if not position_available:
+            variance = rho*rho*b+noise
+            if not (pp >= 0. and isfinite(variance)):
+                raise ArithmeticError("unreliable encoder covariance")
+            return (pp, pc, variance), total, None
+
         kq, kb = pp/total, pc/total
         # Joseph form for the rate variance avoids subtracting pc²/total
         # from a nearly equal predicted variance when position noise is very small.
@@ -91,37 +135,20 @@ class JointEncoderFilter:
         if not (isfinite(variance) and variance >= 0. and 0. <= kq <= 1.):
             raise ArithmeticError("unreliable encoder covariance")
         cov = self._r*kq, self._r*kb, variance
-        q, v = measured.q.copy(), measured.v.copy()
-        prior = rho*self._bias
-        predicted = last.q[7:]+h*(last.v[6:]+v[6:]-prior)
-        innovation = q[7:]-predicted
-        clipped = 0
-        if self._limit is not None:
-            if not np.isfinite(innovation).all():
-                raise ArithmeticError("nonfinite encoder innovation")
-            bound = self._limit*sqrt(total)
-            clipped = int(np.count_nonzero(np.abs(innovation) > bound))
-            np.clip(innovation, -bound, bound, out=innovation)
-        bias = prior+kb*innovation
-        q[7:] = predicted+kq*innovation
-        v[6:] -= bias
-        result = replace(measured, q=q, v=v)
-        self._last, self._bias, self._cov = result, bias, cov
-        self._clipped += clipped
-        return result
+        return cov, total, (kq, kb)
 
     def predict_joints(self, stamps, velocities):
         """Propagate the last estimate using newer joint rate measurements.
 
         Use when joint position samples arrive late. Supply all unfiltered
-        rate samples after the last synchronized update, in time order, up
+        rate samples after the last committed update, in time order, up
         to and including the query time. Return joint angles and corrected
         rates at that time. This does not commit a sample, so the next
         update can still process a delayed synchronized measurement.
         """
         last = self._last
         if last is None:
-            raise RuntimeError("a synchronized encoder update is required before prediction")
+            raise RuntimeError("an initial synchronized encoder update is required before prediction")
         times, rates = np.asarray(stamps), np.asarray(velocities)
         if (times.ndim != 1 or not times.size or times.dtype.kind not in "iuf"
                 or rates.dtype.kind not in "iuf" or rates.shape != (times.size, last.v.size-6)):
