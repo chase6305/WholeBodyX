@@ -152,12 +152,13 @@ def test_exact_com_and_projected_requests_have_no_feasible_descent(stance, seria
             faces = np.vstack((faces, a, -a))
 
 
-def test_contact_projection_rechecks_the_warm_start_and_retries_cold(stance, monkeypatch):
+@pytest.mark.parametrize("start", ["active", "crossed"])
+def test_contact_projection_rechecks_the_warm_start_and_retries_cold(stance, monkeypatch, start):
     import wholebodyx.contact_wbc as contact
 
     robot, state = stance
     target = robot.terms(state).com
-    controller = PriorityContactWBC(robot, state)
+    controller = PriorityContactWBC(robot, state, projection_start=start)
     attempts = []
 
     def solve(acceleration):
@@ -176,7 +177,8 @@ def test_contact_projection_rechecks_the_warm_start_and_retries_cold(stance, mon
     np.testing.assert_allclose(retry.solver.x, first.solver.x, atol=1.e-8)
     warm = solve(5.)
     assert attempts[-1] is True
-    assert warm.solver.iterations < first.solver.iterations
+    if start == "active":
+        assert warm.solver.iterations < first.solver.iterations
     np.testing.assert_allclose(warm.solver.x, first.solver.x, atol=1.e-8)
     reverse = solve(-5.)
     assert attempts[-1] is False
@@ -1098,3 +1100,24 @@ def test_kalman_observer_validation(stance):
         TubeContactWBC(*stance, com_radius=.02, com_bias_alpha=.4, com_bias_limit=.1, com_kalman_alpha=.34)
     with pytest.raises(ValueError, match="com_bias_limit"):
         RobustContactWBC(*stance, com_kalman_alpha=.34)
+
+
+def test_crossed_projection_repairs_jointly_crossed_bounds_and_rechecks_conflicts(stance):
+    from wholebodyx.contact_wbc import _crossed_start
+
+    rows = np.array([[1., 0.], [0., 1.], [1., 1.]])
+    room = np.array([-.2, -.1, -.3])
+    guess = np.array([.8, .1])
+    result = _crossed_start(rows, room, guess)
+    np.testing.assert_allclose(result, [-.2, -.1], atol=1.e-12)
+    np.testing.assert_array_equal(guess, [.8, .1])
+    # A warm guess and inconsistent rows cannot manufacture feasibility.
+    impossible = ScaledContactQP(np.eye(2), np.zeros(2), np.array([[1., 0.], [-1., 0.]]),
+                                 np.full(2, -np.inf), np.array([-.1, -.1]))
+    from wholebodyx.constrained_wbc import _Infeasible
+    with pytest.raises(_Infeasible):
+        _project_contact(impossible, None, None, (guess, None))
+    for invalid in (None, True, "cold", ["active"]):
+        with pytest.raises(ValueError, match="projection_start"):
+            RobustContactWBC(*stance, projection_start=invalid)
+    assert TubeContactWBC(*stance, com_radius=.01, projection_start="crossed").projection_start == "crossed"

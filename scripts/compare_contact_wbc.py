@@ -108,7 +108,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           com_observer_gain=None, com_kalman_alpha=None, com_tracking_rate=None, jerk_preview=False,
           contact_reserve=None, periodic_feedback=1.,
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
-          joint_velocity_noise=None, joint_position_noise=None):
+          joint_velocity_noise=None, joint_position_noise=None, projection_start="active"):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if jerk_preview and reference != "mpc":
@@ -203,7 +203,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                           torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
                           com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                           com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
-                          **extras)
+                          projection_start=projection_start, **extras)
     if contact_reserve is not None:
         controller.contact_reserve = contact_reserve
     driver = plant
@@ -259,6 +259,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if backend != "weighted" and projection_start != "active":
+        results["projection_start"] = controller.projection_start
     if jerk_preview:
         results["jerk_preview"] = True
     if backend != "weighted" and com_tracking_rate is not None:
@@ -412,6 +414,8 @@ if __name__ == "__main__":
                         help="per-axis cap in m/s² on measured acceleration bias compensation, except weighted")
     parser.add_argument("--com-bias-alpha", type=float, default=1.,
                         help="weight of the latest measured residual, requires --com-bias-limit")
+    parser.add_argument("--projection-start", choices=("active", "crossed"), default="active",
+                        help="initialization for fallback contact projection, except weighted")
     parser.add_argument("--jerk-preview", action="store_true",
                         help="track interval-average reference jerk in the MPC cost")
     parser.add_argument("--com-tracking-rate", type=float,

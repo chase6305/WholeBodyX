@@ -490,6 +490,7 @@ function draw() {
     (r.com_kalman_alpha!=null ? "卡尔曼 α "+r.com_kalman_alpha : r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));
   if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
   if (r.com_tracking_rate_per_s!=null) extra.push("质心响应 "+r.com_tracking_rate_per_s+" s⁻¹");
+  if (r.projection_start==="crossed") extra.push("按越界约束初始化");
   if (r.jerk_preview) extra.push("加加速度前馈");
   if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
   $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :

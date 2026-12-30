@@ -50,7 +50,7 @@ KALMAN_PROFILES = {
 CASES = 96
 
 
-def compare(index, sigma, *, preview=False, kalman=False, html=None):
+def compare(index, sigma, *, preview=False, kalman=False, html=None, projection_start="active"):
     # Use a separate set of force, velocity and position samples for each study.
     if kalman and preview:
         raise ValueError("choose only one study")
@@ -73,7 +73,7 @@ def compare(index, sigma, *, preview=False, kalman=False, html=None):
             periodic_velocity_feedback=config.velocity_feedback, posture_radius=.5,
             posture_rate=8., joint_rates=KNEES, torque_step_limit=.5, torque_step_weight=config.torque_weight,
             com_bias_limit=.2, com_bias_alpha=.1 if difference else 1.,
-            com_kalman_alpha=config.kalman_alpha,
+            com_kalman_alpha=config.kalman_alpha, projection_start=projection_start,
             com_observer_gain=config.gain, com_tracking_rate=config.tracking_rate,
             jerk_preview=config.jerk_preview, budget=[1., 5., 3.], contact_reserve=.25,
             joint_velocity_error=.015, joint_position_noise=noise, frames=frames,
@@ -104,6 +104,7 @@ if __name__ == "__main__":
     parser.add_argument("--position-sigma", type=float, default=1.e-6,
                         help="standard deviation of independent position measurement noise in rad")
     parser.add_argument("--html", type=Path, help="write a single scenario's offline replay")
+    parser.add_argument("--projection-start", choices=("active", "crossed"), default="active")
     args = parser.parse_args()
     if args.all and args.html is not None:
         parser.error("select a single --case for --html")
@@ -111,5 +112,5 @@ if __name__ == "__main__":
         parser.error("position noise must be finite and nonnegative")
     for case in range(CASES) if args.all else (args.case,):
         for result in compare(case, args.position_sigma, preview=args.preview,
-                              kalman=args.kalman, html=args.html):
+                              kalman=args.kalman, html=args.html, projection_start=args.projection_start):
             print(json.dumps(result, allow_nan=False), flush=True)

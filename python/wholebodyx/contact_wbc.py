@@ -121,6 +121,34 @@ def _warm_position(faces, room, guess, active):
     return np.zeros_like(guess)
 
 
+def _crossed_start(faces, room, guess):
+    """Repair the previous decision using only bounds crossed in the current QP."""
+    best = np.zeros_like(guess)
+    score = (-room).max(initial=0.)
+    error = (faces @ guess - room).max(initial=0.)
+    if error < score:
+        score, best = error, guess
+    if score <= 1.e-12:
+        return best
+    proposed = np.zeros(len(room), dtype=bool)
+    x = best
+    # Bound the initializer cost. Conflicting faces may make an exact
+    # correction impossible. The caller still runs phase I when needed.
+    for _ in range(6):
+        proposed |= faces @ x - room > 1.e-12
+        rows = faces[proposed]
+        x = guess + np.linalg.lstsq(rows, room[proposed] - rows @ guess, rcond=1.e-9)[0]
+        residual = faces @ x - room
+        high = residual.max(initial=0.)
+        if high < score:
+            score, best = high, x
+            if high <= 1.e-12:
+                break
+        if residual[proposed].max(initial=0.) > 1.e-10:
+            break
+    return best
+
+
 def _tight_faces(matrix, room):
     """Independent tight inequalities in the current task's free space."""
     tight = np.flatnonzero(np.abs(room) <= 1.e-12)
@@ -151,8 +179,12 @@ def _project_contact(scaled, task, target, warm=None):
         position = np.zeros(basis.shape[1])
     else:
         previous, seed = warm
-        active = np.r_[seed[above] > 0., seed[below] < 0.][free]
-        position = _warm_position(faces, room, basis.T @ (previous-origin), active)
+        guess = basis.T @ (previous-origin)
+        if seed is None:
+            position = _crossed_start(faces, room, guess)
+        else:
+            active = np.r_[seed[above] > 0., seed[below] < 0.][free]
+            position = _warm_position(faces, room, guess, active)
     iterations = 0
     if warm is None or np.max(faces @ position-room, initial=0.) > 1.e-12:
         iterations = _find_feasible(position, faces, room)
@@ -253,6 +285,9 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight penalizes squared changes in the weighted objective.
     Both use the last successful solve. The first command after reset
     uses initial_torque if supplied and omits both terms otherwise.
+    projection_start="active" reuses previous active faces in the fallback
+    solver. "crossed" instead repairs currently violated bounds. Both modes
+    recheck feasibility and retry cold if the warm projection fails.
     com_tracking_rate sets a repeated discrete pole for the nominal CoM
     tracking error in 1/s, with rate * dt <= 2. Omitting it preserves the
     original position and velocity gains of 60 and 16.
@@ -272,10 +307,13 @@ class RobustContactWBC(ContactWBC):
                  posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
-                 com_tracking_rate=None, com_kalman_alpha=None):
+                 com_tracking_rate=None, com_kalman_alpha=None, projection_start="active"):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
+        if not isinstance(projection_start, str) or projection_start not in ("active", "crossed"):
+            raise ValueError("projection_start must be active or crossed")
+        self._projection_start = projection_start
         self._force_basis = force_basis
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
@@ -329,6 +367,7 @@ class RobustContactWBC(ContactWBC):
         self._initial_torque = self._last_torque = initial_torque
         self._last_gradient = None
 
+    projection_start = property(lambda self: self._projection_start)
     com_tracking_rate = property(lambda self: self._com_tracking_rate)
     com_kalman_alpha = property(lambda self: self._com_kalman_alpha)
     com_observer_gain = property(lambda self: self._com_observer_gain)
@@ -484,7 +523,8 @@ class RobustContactWBC(ContactWBC):
             rows = len(scaled.lower)
             starts = [None]
             if reuse:
-                starts.insert(0, (self.previous/self._scale, seed[:rows]))
+                faces = seed[:rows] if self.projection_start == "active" else None
+                starts.insert(0, (self.previous/self._scale, faces))
             for start in starts:
                 try:
                     with np.errstate(invalid="raise", over="raise", divide="raise"):
@@ -561,14 +601,15 @@ class TubeContactWBC(RobustContactWBC):
                  force_basis=None, posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
-                 com_tracking_rate=None, com_kalman_alpha=None):
+                 com_tracking_rate=None, com_kalman_alpha=None, projection_start="active"):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
-                         com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha)
+                         com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
+                         projection_start=projection_start)
         self._com_radius = _radius(com_radius, 3, "com_radius")
         self._com_rate = _rate(com_rate, "com_rate")
 
