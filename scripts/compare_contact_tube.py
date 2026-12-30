@@ -31,6 +31,8 @@ class Profile:
     early_error: float | None = None
     sigma_scale: float = 1.
     innovation_limit: float | None = None
+    torque_step_weight: float = 3.
+    joint_rates: tuple = KNEES
 
 
 PROFILES = {
@@ -98,6 +100,11 @@ DELAY_VALIDATION = {
     "reserve35": replace(TRANSFER["fast10"], reserve=.035),
     "smooth35": replace(TRANSFER["fast10"], reserve=.035, sigma_scale=2.),
     "adaptive35": replace(ADAPTIVE["early500"], reserve=.035, sigma_scale=2.),
+}
+LAG_WEIGHTS = {
+    "adaptive35": DELAY_VALIDATION["adaptive35"],
+    "step1": replace(DELAY_VALIDATION["adaptive35"], torque_step_weight=1.),
+    "knee2": replace(DELAY_VALIDATION["adaptive35"], joint_rates=tuple((name, 2.) for name, _ in KNEES)),
 }
 SPIKES = {
     "early500": ADAPTIVE["early500"],
@@ -199,11 +206,12 @@ def observed_excesses(row):
 
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
-            delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False, selected=None):
+            delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
+            lag_weights=None, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
-               transfer, delay is not None, adaptive, delay_validation, spikes, multirate)
+               transfer, delay is not None, adaptive, delay_validation, spikes, multirate, lag_weights is not None)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -217,7 +225,16 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if multirate:
+    if lag_weights is not None:
+        if lag_weights not in ("repeat", "fresh"):
+            raise ValueError("lag_weights must be repeat or fresh")
+        delay, profiles, sensors, study = 10, LAG_WEIGHTS, 100, "lag_weights_"+lag_weights
+        block = 7
+        if lag_weights == "fresh":
+            # Independent seeds even for the later velocity noise cycles.
+            # Cases 2, 14, ..., 86 span all eight force-box corners.
+            block, force_seed, position_seed = 10, 536480, 711271
+    elif multirate:
         block, profiles, sensors, study = 9, MULTIRATE, 100, "multirate"
     elif spikes:
         block, profiles, sensors, study = 8, SPIKES, 100, "encoder_spikes"
@@ -295,8 +312,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=.35, posture_rate=8.,
-            joint_rates=KNEES, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
-            torque_step_limit=.5, torque_step_weight=3., projection_start="crossed",
+            joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
+            torque_step_limit=.5, torque_step_weight=config.torque_step_weight, projection_start="crossed",
             projection_solver=projection_solver, contact_reserve=config.reserve,
             joint_velocity_error=None if clean else config.velocity_error,
             encoder_filter=sensor, com_reference_alpha=config.reference_alpha,
@@ -311,7 +328,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             row["encoder_fusion"] = config.fusion
         if multirate:
             row["position_stride"] = POSITION_STRIDE[name]
-        if delay_validation:
+        if delay_validation or lag_weights is not None:
             row["filter_position_sigma_rad"] = sigma*config.sigma_scale
         if lag is not None:
             row["position_lag_steps"] = lag
@@ -336,6 +353,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--lag-weights", choices=("repeat", "fresh"),
+                         help="compare WBC settings at 50 ms angle lag on cases 672..767 or 960..1055")
     dataset.add_argument("--multirate", action="store_true",
                          help="sample angles at 20, 50 or 200 Hz with 200 Hz rates, case IDs 864..959")
     dataset.add_argument("--spikes", action="store_true",
@@ -367,6 +386,6 @@ if __name__ == "__main__":
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
                               transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
                               delay_validation=args.delay_validation, spikes=args.spikes,
-                              multirate=args.multirate, selected=args.profile,
+                              multirate=args.multirate, lag_weights=args.lag_weights, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)
