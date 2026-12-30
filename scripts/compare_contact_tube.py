@@ -1,7 +1,7 @@
 """Compare filtered-error decay and contact velocity fitting on paired H1 trials."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 
@@ -19,6 +19,10 @@ class Profile:
     damping: float | None = None
     reserve: float = .02
     radius: float = .004
+    velocity_error: float = .015
+    tracking_rate: float = 32.
+    period: float = .1
+    position_damping: float | None = None
 
 
 PROFILES = {
@@ -35,15 +39,40 @@ VALIDATION = {
     "split_fast": PROFILES["split_fast"],
     "buffered": Profile(32., 32., .003, radius=.00398),
 }
+TIGHTER = replace(VALIDATION["buffered"], velocity_error=.018)
+TRACKING = {
+    "buffered": VALIDATION["buffered"],
+    "track32": TIGHTER,
+    "track36": replace(TIGHTER, tracking_rate=36.),
+    "track44": replace(TIGHTER, tracking_rate=44.),
+    "track48": replace(TIGHTER, tracking_rate=48.),
+    "half36": replace(TIGHTER, tracking_rate=36., period=.05),
+    "half48": replace(TIGHTER, tracking_rate=48., period=.05),
+}
+SENSORS = {
+    "half36": TRACKING["half36"],
+    "pose36": replace(TRACKING["half36"], position_damping=.01),
+    "half48": TRACKING["half48"],
+    "pose48": replace(TRACKING["half48"], position_damping=.01),
+}
 CASES = 96
 
 
-def compare(index, *, clean=False, validation=False, cycles=1, projection_solver="python", html=None):
+def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
+            projection_solver="python", html=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
-    if validation and clean:
+    if sum((validation, clean, tracking, sensors is not None)) > 1:
         raise ValueError("choose only one study")
-    force_seed, position_seed = (952301, 862057) if validation else (739621, 401382)
+    if sensors is not None and sensors not in (10, 25, 50, 100):
+        raise ValueError("sensors must be 10, 25, 50 or 100 µrad")
+    if tracking or sensors is not None:
+        profiles = TRACKING if tracking else SENSORS
+        force_seed, position_seed = 243107, 314251
+    elif validation:
+        profiles, force_seed, position_seed = VALIDATION, 952301, 862057
+    else:
+        profiles, force_seed, position_seed = PROFILES, 739621, 401382
     options = scenario(index, seed=force_seed)
     velocity = options.pop("joint_velocity_noise")
     steps = len(velocity)*cycles
@@ -56,25 +85,34 @@ def compare(index, *, clean=False, validation=False, cycles=1, projection_solver
                 for k in range(1, cycles)
             ])
         position = np.random.default_rng(position_seed+index).normal(0., sigma, velocity.shape)
+        if sensors is not None:
+            position *= sensors/10.
+            sigma = sensors*1.e-6
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
     runs = []
-    for name, config in (VALIDATION if validation else PROFILES).items():
+    for name, config in profiles.items():
         if clean and config.damping is not None:
             continue
         frames = [] if html is not None else None
+        # Match the fraction of a fixed position error left after 100 ms.
+        feedback = .1 if config.period == .1 else 1.-np.sqrt(.9)
         row = trial(
-            "tube", **options, steps=steps, reference="mpc", periodic_feedback=.1,
-            periodic_velocity_feedback=0., jerk_preview=True, com_tracking_rate=32.,
+            "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
+            replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
+            com_tracking_rate=config.tracking_rate,
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=.35, posture_rate=8.,
             joint_rates=KNEES, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
             torque_step_limit=.5, torque_step_weight=3., projection_start="crossed",
             projection_solver=projection_solver, contact_reserve=config.reserve,
-            joint_velocity_error=None if clean else .015, contact_velocity_damping=config.damping,
+            joint_velocity_error=None if clean else config.velocity_error,
+            contact_velocity_damping=config.damping, contact_position_damping=config.position_damping,
             posture_decay_rate=config.posture_decay, com_decay_rate=config.com_decay, frames=frames,
         )
         row.update(case=index, study="tube", profile=name, cycles=cycles, position_sigma_rad=sigma,
                    validation=validation,
                    peak_velocity_noise_rad_s=0. if clean else float(np.max(abs(velocity))))
+        if tracking or sensors is not None:
+            row["study"] = "tube_tracking"
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
         yield row
@@ -90,6 +128,10 @@ if __name__ == "__main__":
     dataset = parser.add_mutually_exclusive_group()
     dataset.add_argument("--validation", action="store_true",
                          help="compare a 20 µm inner margin on independent force and noise samples")
+    dataset.add_argument("--sensors", type=int, choices=(10, 25, 50, 100),
+                         help="compare anchor-based encoder correction at this position sigma in µrad")
+    dataset.add_argument("--tracking", action="store_true",
+                         help="compare a tighter velocity error allowance, tracking gains and MPC periods")
     dataset.add_argument("--clean", action="store_true", help="omit sensor noise and velocity fitting")
     parser.add_argument("--cycles", type=int, choices=range(1, 13), default=1)
     parser.add_argument("--projection-solver", choices=("python", "native"), default="python")
@@ -98,6 +140,7 @@ if __name__ == "__main__":
     if args.all and args.html is not None:
         parser.error("select a single --case for --html")
     for case in range(CASES) if args.all else (args.case,):
-        for result in compare(case, clean=args.clean, validation=args.validation, cycles=args.cycles,
+        for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
+                              sensors=args.sensors, cycles=args.cycles,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

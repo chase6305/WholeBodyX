@@ -642,3 +642,73 @@ uv run --extra urdf python scripts/compare_contact_tube.py --validation --case 2
 内缩后最大单轴位置误差低于 3.9581 mm。这里以外层 4 mm 为评价边界。
 测速修正后的最大关节速度误差约为 0.01509 rad/s，超过设定的 0.015 rad/s，
 因此不能据此宣称测量误差假设始终成立。
+
+## 跟踪速率与重规划周期
+
+```bash
+uv run --extra urdf python scripts/compare_contact_tube.py --tracking --case 2 --html /tmp/tracking.html
+uv run --extra urdf python scripts/compare_contact_tube.py --tracking --all --projection-solver native
+uv run --extra urdf python scripts/compare_contact_tube.py --sensors 50 --case 2 --html /tmp/sensors.html
+```
+
+第二条命令依赖新版扩展。跟踪组另取 96 个场景，统一使用 3.98 mm 内部半径、
+2% 接触裕量、32 s⁻¹ 质心与关节收缩率。除 `buffered` 外，将关节速度误差
+预算提高到 0.018 rad/s。重规划间隔从 100 ms 变为 50 ms 时，将每次位置反馈
+从 0.1 改为 $1-\sqrt{0.9}$，使固定误差在 100 ms 后的剩余比例相同。
+这只匹配固定误差下的累计修正比例，规划器和执行器的实际状态仍在变化。
+
+| 方案 | 跟踪速率 s⁻¹ | 重规划间隔 ms | 完成数 | 质心 RMS mm | 力矩变化 RMS N·m |
+| --- | --- | --- | --- | --- | --- |
+| `buffered` | 32 | 100 | 96/96 | 2.171 | 0.1105 |
+| `track32` | 32 | 100 | 96/96 | 2.173 | 0.1101 |
+| `track36` | 36 | 100 | 96/96 | 2.036 | 0.1168 |
+| `track44` | 44 | 100 | 96/96 | 1.821 | 0.1246 |
+| `track48` | 48 | 100 | 86/96 | 1.679 | 0.1360 |
+| `half36` | 36 | 50 | 96/96 | 2.048 | 0.1076 |
+| `half48` | 48 | 50 | 96/96 | 1.738 | 0.1273 |
+
+RMS 为各方案完成场景的均值，`track48` 少了十个约束冲突的场景。
+`half36` 的力矩变化更小，`half48` 的跟踪误差更低。两者都需要每周期规划 160 次。
+上述数字来自固定接触仿真，未计入传感器延迟。
+
+### 用已知足底位姿校正关节编码器
+
+`--sensors` 的参数为位置噪声标准差，单位 µrad。它复用跟踪组的标准化噪声与推力。
+`pose36`、`pose48` 分别在 `half36`、`half48` 的速度修正之前加一次位置修正。
+每只脚以当前足底坐标系表示位姿误差 $\log(T^{-1}T_{anchor})$，
+用关节对应的接触雅可比做一次阻尼最小二乘更新。然后在新位姿重新计算速度修正。
+基座位姿、基座速度和时间戳保持不变。
+
+```python
+from wholebodyx import estimate_fixed_contact_position, estimate_fixed_contact_velocity
+
+aligned = estimate_fixed_contact_position(robot, measured, controller.anchors, damping=.01)
+estimate = estimate_fixed_contact_velocity(robot, aligned, damping=.003)
+command = controller.step(estimate, reference, dt)
+```
+
+这是针对小测量误差的局部修正。锚点必须与模型中的接触顺序相同，且基座位姿和锚点都可靠。
+真实滑移、接触切换、错误锚点或基座漂移可能被错误地归入关节误差。
+单独对照可在 `compare_contact_wbc.py` 使用 `--contact-position-damping .01`。
+
+## 复核投影求解耗时
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+PYTHONPATH=build/native uv run --extra urdf python scripts/benchmark_contact_projection.py --all
+PYTHONPATH=build/native uv run --extra urdf python scripts/benchmark_contact_projection.py --all --projection-start crossed
+```
+
+每种初值各比较差分、卡尔曼和平滑三种质心优先方案，每个方案运行 96 对闭环轨迹。
+交替运行两个内核，逐步比较关节力矩。计时覆盖 WBC 的 `step`，使用单线程 CPU 时间，
+不含 MPC、传感器、仿真和调度等待。以下为一次本地结果，每行每个内核各计 460,800 步。
+
+| 初值 | Python P99 ms | 原生 P99 ms | Python P99.9 ms | 原生 P99.9 ms | 最大单步力矩差 N·m |
+| --- | --- | --- | --- | --- | --- |
+| `active` | 3.381 | 1.677 | 6.163 | 2.281 | 8.10 × 10⁻⁸ 以内 |
+| `crossed` | 3.015 | 1.659 | 5.137 | 2.214 | 3.84 × 10⁻⁸ 以内 |
+
+质心投影锁定正乘子的绝对阈值取 $10^{-11}$，与释放活动面的绝对容差一致，
+相对阈值仍为最大乘子绝对值的 $10^{-9}$。这可避免漏掉小正乘子，
+使次级优化免受理论上已锁定方向的舍入残差干扰。速度级任务的阈值保持原值。
+性能随硬件和活动集变化，以上计时不能作为实时保证。

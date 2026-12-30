@@ -1259,3 +1259,59 @@ def test_tube_comparison_pairs_cycles_and_measures_simulated_errors(monkeypatch,
         np.testing.assert_array_equal(pairs[-1][j], pairs[-2][j])
     with pytest.raises(ValueError, match="only one"):
         list(study.compare(2, validation=True, clean=True))
+    tracking = list(study.compare(2, cycles=2, tracking=True))
+    assert [r["profile"] for r in tracking] == list(study.TRACKING)
+    for row in tracking:
+        assert row["study"] == "tube_tracking" and row["com_radius_m"] == .00398
+        short_period = row["profile"].startswith("half")
+        assert row["replan_period_s"] == (.05 if short_period else .1)
+        assert row["replans"] == (2 if short_period else 1)
+        assert (1.-row["periodic_feedback"])**(2 if short_period else 1) == pytest.approx(.9)
+        assert row["joint_velocity_error_rad_s"] == (.015 if row["profile"] == "buffered" else .018)
+    sensors = list(study.compare(2, cycles=2, sensors=50))
+    assert [r["profile"] for r in sensors] == list(study.SENSORS)
+    for row in sensors:
+        assert row["position_sigma_rad"] == pytest.approx(50.e-6)
+        if row["profile"].startswith("pose"):
+            assert row["contact_position_damping"] == .01
+            assert row["peak_measured_position_error_rad"] > 0.
+        else:
+            assert "contact_position_damping" not in row
+    np.testing.assert_array_equal(pairs[-1][1], pairs[-2][1])
+    np.testing.assert_array_equal(pairs[-1][1], 5.*pairs[-5][1])
+    with pytest.raises(ValueError, match="sensors"):
+        list(study.compare(2, sensors=-1))
+
+
+def test_position_fit_uses_local_contact_errors_and_preserves_base(stance):
+    from wholebodyx import estimate_fixed_contact_position
+
+    robot, initial = stance
+    anchors = robot.terms(initial).contact_poses
+    rng = np.random.default_rng(8456)
+    q = initial.q.copy()
+    q[7:] += rng.normal(0., 1.e-4, robot.na)
+    state = DynamicsState(q, rng.normal(0., .015, robot.nv), 1.25)
+
+    def residual(measured):
+        return np.concatenate([robot.pin.log6(pose.inverse()*anchor).vector
+                               for pose, anchor in zip(robot.terms(measured).contact_poses, anchors)])
+
+    damping = .01
+    fitted = estimate_fixed_contact_position(robot, state, anchors, damping=damping)
+    np.testing.assert_array_equal(fitted.q[:7], q[:7])
+    np.testing.assert_array_equal(state.q, q)
+    np.testing.assert_array_equal(fitted.v, state.v)
+    assert fitted.stamp == state.stamp
+    jac = robot.terms(state).contact_jacobian[:, 6:]
+    correction = fitted.q[7:]-state.q[7:]
+    gradient = jac.T @ (jac @ correction-residual(state))+damping**2*correction
+    np.testing.assert_allclose(gradient, 0., atol=1.e-12)
+    assert np.linalg.norm(residual(fitted)) < .1*np.linalg.norm(residual(state))
+    np.testing.assert_allclose(residual(initial), 0., atol=1.e-14)
+    reflection = robot.pin.SE3(np.diag([1., -1., 1.]), np.zeros(3))
+    for invalid in (anchors[:1], [None, anchors[1]], [reflection, anchors[1]]):
+        with pytest.raises(ValueError, match="anchor"):
+            estimate_fixed_contact_position(robot, state, invalid, damping=damping)
+    with pytest.raises(ValueError, match="damping"):
+        estimate_fixed_contact_position(robot, state, anchors, damping=0.)

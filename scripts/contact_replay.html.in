@@ -202,6 +202,12 @@ Object.assign(names,{coupled:"同速",coupled_fit:"同速＋测速修正",split:
   split_margin:"分速＋5% 裕量",split_fast:"快速＋测速修正",buffered:"内缩 20 µm"});
 Object.assign(colors,{coupled:"#6e7893",coupled_fit:"#963d98",split:"#b35c18",split_fit:"#008675",
   split_margin:"#ae3846",split_fast:"#2965c8",buffered:"#ae3846"});
+Object.assign(names,{track32:"32 · 100 ms",track36:"36 · 100 ms",track44:"44 · 100 ms",
+  track48:"48 · 100 ms",half36:"36 · 50 ms",half48:"48 · 50 ms"});
+Object.assign(colors,{track32:"#6e7893",track36:"#008675",track44:"#b35c18",track48:"#2965c8",
+  half36:"#963d98",half48:"#1c657d"});
+Object.assign(names,{pose36:"36 · 位姿修正",pose48:"48 · 位姿修正"});
+Object.assign(colors,{pose36:"#008675",pose48:"#2965c8"});
 const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
 const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
 const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);
@@ -211,7 +217,9 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
-let selected = runs.find(r=>r.report.profile==="buffered") ||
+let selected = runs.find(r=>r.report.profile==="pose48") ||
+               runs.find(r=>r.report.profile==="track36") ||
+               runs.find(r=>r.report.profile==="buffered") ||
                runs.find(r=>r.report.profile==="split_fit") ||
                runs.find(r=>r.report.profile==="kalman41") ||
                runs.find(r=>r.report.profile==="knees") ||
@@ -224,7 +232,11 @@ $("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC ·
   (parameters.replan_period_s && parameters.replan_period_s!==.1 ? " · "+1000*parameters.replan_period_s+" ms" : "") +
   "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
 if (parameters.profile) {
-  $("scenario").textContent+=(parameters.study==="tube" ? "　·　质心误差带 #" : "　·　质心优先 #")+parameters.case;
+  if (parameters.study==="tube_tracking") {
+    $("scenario").textContent="质心预览 MPC · 单侧幅度 "+ +(parameters.amplitude_m*1000).toFixed(3)+" mm";
+    names.buffered="原测速界";
+  }
+  $("scenario").textContent+=(parameters.study?.startsWith("tube") ? "　·　质心误差带 #" : "　·　质心优先 #")+parameters.case;
   document.querySelector(".summary .head p").classList.add("legend");
   document.querySelector(".summary .head p").textContent=parameters.study ?
     "位置噪声 σ = "+ +(parameters.position_sigma_rad*1e6).toPrecision(4)+" µrad" :
@@ -497,6 +509,9 @@ function draw() {
   if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
   if (r.com_tracking_rate_per_s!=null) extra.push("质心响应 "+r.com_tracking_rate_per_s+" s⁻¹");
   if (r.projection_start==="crossed") extra.push("按越界约束初始化");
+  if (r.study==="tube_tracking") extra.push("周期 "+r.replan_period_s*1000+" ms · 位置反馈 "+
+    +r.periodic_feedback.toFixed(4)+" · 测速界 "+r.joint_velocity_error_rad_s+" rad/s");
+  if (r.contact_position_damping) extra.push("编码器修正 λ "+r.contact_position_damping);
   if (r.contact_velocity_damping) extra.push("测速修正 λ "+r.contact_velocity_damping);
   if (r.projection_solver==="native") extra.push("C++ 投影");
   if (r.posture_decay_rate_per_s!=null) extra.push("关节收缩 "+r.posture_decay_rate_per_s+" s⁻¹");

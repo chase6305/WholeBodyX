@@ -26,17 +26,50 @@ def estimate_fixed_contact_velocity(dynamics, state, *, damping):
     """
     damping = _rate(damping, "damping")
     jacobian = dynamics.terms(state).contact_jacobian
-    joints = jacobian[:, 6:]
-    # Solve the augmented problem directly, without squaring its condition
-    # number. The regularizer also covers redundant contact constraints.
-    matrix = np.vstack((joints, damping*np.eye(joints.shape[1])))
-    rhs = np.r_[-jacobian @ state.v, np.zeros(joints.shape[1])]
-    correction, _, rank, _ = np.linalg.lstsq(matrix, rhs, rcond=None)
-    if rank != joints.shape[1] or not np.isfinite(correction).all():
-        raise ArithmeticError("unreliable fixed-contact velocity estimate")
+    correction = _joint_correction(jacobian[:, 6:], -jacobian @ state.v, damping)
     velocity = state.v.copy()
     velocity[6:] += correction
     return replace(state, v=velocity)
+
+
+def _joint_correction(joints, error, damping):
+    # Solve the augmented problem directly, without squaring its condition
+    # number. The regularizer also covers redundant contact constraints.
+    matrix = np.vstack((joints, damping*np.eye(joints.shape[1])))
+    rhs = np.r_[error, np.zeros(joints.shape[1])]
+    correction, _, rank, _ = np.linalg.lstsq(matrix, rhs, rcond=None)
+    if rank != joints.shape[1] or not np.isfinite(correction).all():
+        raise ArithmeticError("unreliable fixed-contact measurement correction")
+    return correction
+
+
+def estimate_fixed_contact_position(dynamics, state, anchors, *, damping):
+    """Fit small joint encoder errors to known, stationary contact poses.
+
+    Take one damped Gauss-Newton step with local contact twists. The
+    base pose, all velocities and the timestamp remain unchanged. Supply
+    anchors in model contact order, e.g. the controller's initial poses.
+    A trusted base pose and non-slipping contacts are required. Apply any
+    velocity fit afterwards so it uses the updated contact Jacobian.
+    """
+    damping = _rate(damping, "damping")
+    terms = dynamics.terms(state)
+    if len(anchors) != len(terms.contact_poses):
+        raise ValueError("expected one anchor per contact")
+    residuals = []
+    for pose, anchor in zip(terms.contact_poses, anchors):
+        if (not isinstance(anchor, dynamics.pin.SE3) or not np.isfinite(anchor.translation).all()
+                or not np.isfinite(anchor.rotation).all()
+                or np.linalg.norm(anchor.rotation.T @ anchor.rotation - np.eye(3)) > 1.e-8
+                or np.linalg.det(anchor.rotation) <= 0.):
+            raise ValueError("expected finite rigid contact anchors")
+        residuals.append(dynamics.pin.log6(pose.inverse()*anchor).vector.copy())
+    error = np.concatenate(residuals)
+    if not np.isfinite(error).all():
+        raise ValueError("invalid contact pose residual")
+    q = state.q.copy()
+    q[7:] += _joint_correction(terms.contact_jacobian[:, 6:], error, damping)
+    return replace(state, q=q)
 
 
 def _force_basis(value, nv):
