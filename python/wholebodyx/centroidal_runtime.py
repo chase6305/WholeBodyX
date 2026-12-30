@@ -36,9 +36,13 @@ class CoMReferenceManager:
     validator returns the maximum physical constraint violation (<=1e-6).
     preview(stamps) optionally returns horizon-by-2 positions and velocities;
     it is called only when planning. Vertical reference components pass through.
+    periodic_feedback controls the fraction of measured horizontal position
+    and velocity error applied at a scheduled replan. Other refreshes always
+    use measured position and velocity. The default is full feedback.
     """
 
-    def __init__(self, planner, *, replan_period=0.1, tracking_tolerance=0.03):
+    def __init__(self, planner, *, replan_period=0.1, tracking_tolerance=0.03,
+                 periodic_feedback=1.):
         if not all(
             callable(getattr(planner, name, None)) for name in ("plan", "reset", "validate_plan")
         ):
@@ -53,7 +57,30 @@ class CoMReferenceManager:
         self._horizon, self._dt = int(planner.horizon), positive(planner.dt, "planner dt")
         self.replan_period = positive(replan_period, "replan period")
         self.tracking_tolerance = positive(tracking_tolerance, "tracking tolerance")
+        gain = np.asarray(periodic_feedback)
+        if gain.ndim or gain.dtype.kind not in "iuf" or not 0. <= gain <= 1.:
+            raise ValueError("periodic_feedback must be a scalar in [0, 1]")
+        self._periodic_feedback = float(gain)
         self._clear()
+
+    @property
+    def periodic_feedback(self):
+        return self._periodic_feedback
+
+    def _periodic_origin(self, measured, sample):
+        if self.periodic_feedback == 1.:
+            return measured
+        position, velocity, _ = sample
+        dp = measured.position[:2] - position
+        dv = measured.velocity[:2] - velocity
+        # Avoid masking a fast divergence even if the current position is close.
+        if np.max(np.abs(dp + self.replan_period * dv)) > self.tracking_tolerance:
+            return measured
+        return CoMState(
+            np.r_[position + self.periodic_feedback * dp, measured.position[2]],
+            np.r_[velocity + self.periodic_feedback * dv, measured.velocity[2]],
+            measured.acceleration, measured.stamp,
+        )
 
     def _clear(self):
         self.plan = None
@@ -147,14 +174,16 @@ class CoMReferenceManager:
                 expected_shape = (self._horizon, 2)
                 if targets.shape != expected_shape or velocities.shape != expected_shape:
                     raise ValueError("CoM preview must match the planner horizon")
+                origin = (self._periodic_origin(measured, previous_sample)
+                          if reason == "periodic" else measured)
                 seed = measured.acceleration[:2]
                 can_continue = previous_sample is not None
                 if can_continue:
                     seed = previous_sample[2]
                 try:
                     plan = self.planner.plan(
-                        measured.position[:2],
-                        measured.velocity[:2],
+                        origin.position[:2],
+                        origin.velocity[:2],
                         seed,
                         targets,
                         stamp,
@@ -165,6 +194,7 @@ class CoMReferenceManager:
                         raise
                     fallback = True
                     self.continuity_fallbacks += 1
+                    origin = measured
                     seed = measured.acceleration[:2]
                     plan = self.planner.plan(
                         measured.position[:2],
@@ -174,7 +204,7 @@ class CoMReferenceManager:
                         stamp,
                         target_velocities=velocities,
                     )
-                plan = self._accept(plan, measured, seed, control_dt)
+                plan = self._accept(plan, origin, seed, control_dt)
                 next_replan = stamp + self.replan_period
                 if not np.isfinite(next_replan) or next_replan <= stamp:
                     raise ValueError("CoM replan deadline cannot be represented")

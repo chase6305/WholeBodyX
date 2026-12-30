@@ -515,3 +515,17 @@ def test_invalid_contact_trial_torque_options(key, value):
 
     with pytest.raises(ValueError, match="torque step"):
         trial("robust", steps=1, **{key: value})
+
+
+def test_contact_trial_reports_periodic_mpc_reference_jumps():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    for gain in (0., 1.):
+        result = trial("robust", steps=60, reference="mpc", periodic_feedback=gain)
+        assert result["periodic_feedback"] == gain and result["replans"] == 3
+        assert result["continuity_fallbacks"] == 0
+        for key in ("max_replan_position_jump_mm", "max_replan_velocity_jump_mm_s"):
+            assert result[key] > 0. if gain else result[key] == 0.
+    with pytest.raises(ValueError, match="requires the mpc reference"):
+        trial("robust", steps=1, periodic_feedback=.5)

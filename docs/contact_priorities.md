@@ -146,6 +146,31 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --ampl
 | 4 mm 质心误差带 | 5.119 → 1.000 | 0.544 → 0.202 | 5.662 → 5.665 |
 | 质心优先 | 1.337 → 1.000 | 0.266 → 0.289 | 0.0757 → 0.0757 |
 
+## 减小 MPC 周期刷新时的参考跳变
+
+在定时重规划时，如果把测得的位置和速度作为新参考的起点，WBC 看到的跟踪误差就会
+瞬间清零。离下一次重规划还有 20 个控制周期，误差可能再次累积。
+可通过 [`CoMReferenceManager` 的周期反馈比例](execution.md#质心预览的周期反馈)
+保留部分跟踪误差，让 WBC 继续纠偏。该选项只影响 MPC 平面参考，WBC 和仿真仍使用完整状态。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --amplitude .05 --push 0 5 0 --push-start .1 --posture-radius .5 --posture-rate 16 --torque-step-limit 1 --torque-step-weight 1 --periodic-feedback .1 --html /tmp/h1-feedback.html
+```
+
+下面固定 0.1 s 开始侧推，对照 `--periodic-feedback 1` 和 `--periodic-feedback .1`。
+速度跳变按每次刷新时新旧参考在**同一时刻**的差计算，取两个水平轴和所有刷新中的最大绝对值。
+JSON 中的 `max_replan_position_jump_mm` 和 `max_replan_velocity_jump_mm_s` 分别报告位置和速度跳变。
+`continuity_fallbacks` 统计延续求解失败后回到测量状态重试的次数。
+
+| 控制器 | 参考速度跳变 (mm/s) | 质心 RMS (mm) | 单步力矩变化峰值 (N·m) |
+| --- | ---: | ---: | ---: |
+| 外力鲁棒 | 26.846 → 1.542 | 9.966 → 7.113 | 1.000 → 0.266 |
+| 4 mm 质心误差带 | 10.483 → 0.713 | 5.681 → 3.619 | 1.000 → 0.493 |
+| 质心优先 | 1.252 → 0.124 | 0.0918 → 0.0502 | 1.000 → 1.000 |
+
+这组仿真中，质心优先控制仍触及力矩变化上限。降低反馈比例会让规划起点与实际状态产生偏差，
+应同时检查跟踪误差、重试与停止情况。上述取值仅用于这组固定接触试验。
+
 ## 如何设置质心误差带
 
 `TubeContactWBC` 的 `com_radius` 单位为 m，可以是标量，也可以是三个世界坐标轴的独立半径。

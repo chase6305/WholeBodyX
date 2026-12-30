@@ -8,8 +8,8 @@ import sys
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from wholebodyx import (CoMReference, CoMState, FixedContactSimulator, PriorityContactWBC,
-                        RobustContactWBC, TorqueControlLoop, TubeContactWBC)
+from wholebodyx import (CoMReference, CoMReferenceManager, CoMState, FixedContactSimulator,
+                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop, TubeContactWBC)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples/python"))
@@ -75,7 +75,7 @@ def write_replay(path, runs):
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), push_start=2., budget=(0., 5., 0.), posture_radius=None,
           posture_rate=None, torque_step_limit=None, torque_step_weight=0.,
-          com_radius=.004, com_rate=8., frames=None):
+          com_radius=.004, com_rate=8., periodic_feedback=1., frames=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -102,6 +102,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
 
     demo = DynamicsDemo(urdf, amplitude=amplitude, controller="mpc" if reference == "mpc" else "wbc")
     robot, dt = demo.robot, demo.dt
+    if demo.planner is not None:
+        demo.reference_manager = CoMReferenceManager(demo.planner, periodic_feedback=periodic_feedback)
+    elif periodic_feedback != 1.:
+        raise ValueError("periodic_feedback requires the mpc reference")
 
     stop = start + round(.2/dt)
     period = round(demo.duration/dt)
@@ -129,9 +133,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     loop = TorqueControlLoop(plant, robot, controller, dt)
     loop.reset()
     requested = None
+    position_jump = velocity_jump = 0.
 
     def desired(state):
-        nonlocal requested
+        nonlocal requested, position_jump, velocity_jump
         v, a = demo.target_derivatives(state.stamp)
         requested = CoMReference(demo.target(state.stamp), state.stamp, state.stamp+dt, v, a)
         if demo.reference_manager is None:
@@ -140,10 +145,15 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         acc = (np.zeros(3) if plant.acceleration is None else
                terms.com_jacobian @ plant.acceleration + terms.com_drift)
         measured = CoMState(terms.com, terms.com_velocity, acc, state.stamp)
+        previous = demo.reference_manager.plan
         update = demo.reference_manager.update(measured, requested, dt, preview=demo._preview_com)
         if not update.success:
             raise RuntimeError(update.detail)
         requested = update.reference
+        if update.replanned and previous is not None and state.stamp < previous.valid_until:
+            pos, vel, _ = previous.sample(state.stamp)
+            position_jump = max(position_jump, float(np.max(abs(requested.position[:2]-pos))))
+            velocity_jump = max(velocity_jump, float(np.max(abs(requested.velocity[:2]-vel))))
         return requested
 
     results = dict(backend=backend, reference=reference, amplitude_m=amplitude,
@@ -222,6 +232,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     results.update(completed_steps=plant.steps,
                    replans=demo.planner.replans if demo.planner is not None else 0,
                    projected_steps=projected)
+    if demo.reference_manager is not None:
+        results.update(periodic_feedback=demo.reference_manager.periodic_feedback,
+                       max_replan_position_jump_mm=1000.*position_jump,
+                       max_replan_velocity_jump_mm_s=1000.*velocity_jump,
+                       continuity_fallbacks=demo.reference_manager.continuity_fallbacks)
     if plant.steps >= 2:
         results.update(max_torque_change_Nm=max_change,
                        rms_torque_change_Nm=np.sqrt(change_squared/(plant.steps-1)))
@@ -249,6 +264,8 @@ if __name__ == "__main__":
     parser.add_argument("--backend", choices=(*CONTROLLERS, "all"), default="all")
     parser.add_argument("--reference", choices=("analytic", "mpc"), default="analytic")
     parser.add_argument("--urdf", type=Path, default=URDF)
+    parser.add_argument("--periodic-feedback", type=float, default=1.,
+                        help="fraction of measured position and velocity error at periodic MPC updates")
     parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--amplitude", type=float, default=.035)
     parser.add_argument("--push", nargs=3, type=float, default=(0., 3., 0.),

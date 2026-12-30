@@ -139,3 +139,75 @@ def test_continuous_support_validator_is_independent_of_qp_matrices():
     assert mpc.validate_plan(outside) > .5
     mpc.problem.hessian = np.eye(1)
     assert mpc.validate_plan(valid) <= 1e-6
+
+
+@pytest.mark.parametrize("gain", [0., .25, 1.])
+def test_periodic_feedback_blends_only_horizontal_origin(gain):
+    manager = CoMReferenceManager(planner(), periodic_feedback=gain)
+    assert manager.update(measured(), desired(0.), .005).success
+    p, v, a = manager.plan.sample(.1)
+    dp, dv = np.array([.004, -.002]), np.array([.013, -.01])
+    state = measured(.1, np.r_[p+dp, .96], np.r_[v+dv, .02])
+    update = manager.update(state, desired(.1), .005)
+    assert update.replanned and update.reason == "periodic"
+    assert update.tracking_error == pytest.approx(.004)
+    np.testing.assert_allclose(manager.plan.states[0], [p+gain*dp, v+gain*dv, a], atol=1e-12)
+    assert update.reference.position[2] == .95
+    assert update.reference.velocity[2] == 0.
+    assert manager.planner.validate_plan(manager.plan) <= 1e-6
+    manager.reset()
+    update = manager.update(state, desired(.1), .005)
+    assert update.reason == "initial" and update.success
+    np.testing.assert_allclose(update.reference.position[:2], state.position[:2])
+
+
+@pytest.mark.parametrize("dp,dv,force,reason", [
+    (.004, .01, True, "forced"),
+    (.031, .01, False, "tracking_error"),
+    (.029, .02, False, "periodic"),
+])
+def test_periodic_feedback_uses_measurement_when_tracking_is_at_risk(dp, dv, force, reason):
+    manager = CoMReferenceManager(planner(), periodic_feedback=0.)
+    assert manager.update(measured(), desired(0.), .005).success
+    p, v, _ = manager.plan.sample(.1)
+    state = measured(.1, np.r_[p+[0, dp], .95], np.r_[v+[0, dv], 0.])
+    update = manager.update(state, desired(.1), .005, force=force)
+    assert update.reason == reason and update.replanned, update.detail
+    np.testing.assert_allclose(update.reference.position[:2], state.position[:2])
+    np.testing.assert_allclose(update.reference.velocity[:2], state.velocity[:2])
+
+
+def test_periodic_feedback_retries_with_full_measurement_and_checks_origin(monkeypatch):
+    mpc = planner()
+    manager = CoMReferenceManager(mpc, periodic_feedback=.25)
+    assert manager.update(measured(), desired(0.), .005).success
+    p, v, _ = manager.plan.sample(.1)
+    state = measured(.1, np.r_[p+.002, .95], np.r_[v+.01, 0.])
+    calls = []
+    original = mpc.plan
+
+    def fail_once(*args, **kwargs):
+        calls.append(np.stack(args[:3]))
+        if len(calls) == 1:
+            raise RuntimeError("continuation unavailable")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mpc, "plan", fail_once)
+    update = manager.update(state, desired(.1), .005)
+    assert update.replanned and update.continuity_fallback and len(calls) == 2
+    np.testing.assert_allclose(calls[0][:2], [p+.0005, v+.0025])
+    np.testing.assert_allclose(calls[1], [p+.002, v+.01, [0., 0.]])
+    np.testing.assert_allclose(manager.plan.states[0], calls[1])
+
+    def wrong_origin(position, *args, **kwargs):
+        return original(position+.001, *args, **kwargs)
+
+    monkeypatch.setattr(mpc, "plan", wrong_origin)
+    update = manager.update(measured(.2), desired(.2), .005)
+    assert not update.success and "supplied state" in update.detail and manager.plan is None
+
+
+@pytest.mark.parametrize("gain", [-.01, 1.01, True, np.nan, np.inf, None, "0", [0.], 1j])
+def test_invalid_periodic_feedback(gain):
+    with pytest.raises(ValueError, match="periodic_feedback"):
+        CoMReferenceManager(planner(), periodic_feedback=gain)

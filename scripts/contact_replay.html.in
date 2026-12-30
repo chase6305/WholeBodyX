@@ -201,7 +201,7 @@ let selected = runs.find(r=>r.report.backend==="priority") || longest;
 let step = end>=pushStep && magnitude ? Math.min(end,pushStep+Math.round(.1/dt)) : Math.floor(end/4);
 let angle = -17, key = "error", playing = false, last, cursor;
 $("model").textContent = "固定接触仿真 · " + 1/dt + " Hz";
-$("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC" : "解析参考") +
+$("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC · 周期反馈 "+parameters.periodic_feedback : "解析参考") +
   "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
 $("note").textContent = magnitude ? "骨盆推力 ["+push.join(", ")+"] N　·　每 "+duration+" s 的 "+seconds(pushStep)+"–"+seconds(pushEnd)+" s" : "无外力";
 $("time").max = end;
