@@ -6,6 +6,7 @@ from wholebodyx import BufferedJointEncoderFilter
 
 
 MAX_DELAY = 10
+LOSS_BLOCKS = (0, 20, 80, 160)
 
 
 def packet_schedule(steps, seed):
@@ -14,6 +15,28 @@ def packet_schedule(steps, seed):
     lag = rng.integers(0, MAX_DELAY+1, size=steps)
     lag[rng.random(steps) < .1] = -1
     lag[0] = 0
+    return lag
+
+
+def fixed_loss_schedule(steps, seed, block):
+    """Drop exactly 10% of angle samples, scattered or in equal-length runs."""
+    if type(block) is not int or block not in LOSS_BLOCKS:
+        raise ValueError(f"loss block must be one of {LOSS_BLOCKS}")
+    if steps <= 0 or steps % 1600:
+        raise ValueError("fixed loss requires complete 1600-step cycles")
+    rng = np.random.default_rng(seed)
+    lag = rng.integers(0, MAX_DELAY+1, size=steps)
+    lag[0] = 0
+    if block == 0:
+        lag[rng.choice(np.arange(1, steps), steps//10, replace=False)] = -1
+    else:
+        # Leave space after each run so successive blocks cannot coalesce.
+        period = 10*block
+        starts = np.arange(0, steps, period) + rng.integers(
+            1, period-block-MAX_DELAY, size=steps//period
+        )
+        for start in starts:
+            lag[start:start+block] = -1
     return lag
 
 

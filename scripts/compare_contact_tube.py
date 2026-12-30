@@ -10,7 +10,7 @@ import numpy as np
 
 from wholebodyx import JointEncoderFilter
 
-from contact_packets import MAX_DELAY, PacketStream, packet_schedule
+from contact_packets import LOSS_BLOCKS, MAX_DELAY, PacketStream, fixed_loss_schedule, packet_schedule
 from compare_contact_noise import scenario
 from compare_contact_rates import KNEES
 from compare_contact_wbc import trial, write_replay
@@ -265,12 +265,13 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
             delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
             lag_weights=None, curvature=False, jitter=False, drift=False, coordinated=None, window=False,
-            selected=None):
+            loss_block=None, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
                transfer, delay is not None, adaptive, delay_validation, spikes, multirate,
-               lag_weights is not None, curvature, jitter, drift, coordinated is not None, window)
+               lag_weights is not None, curvature, jitter, drift, coordinated is not None, window,
+               loss_block is not None)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -284,8 +285,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if window:
-        block, profiles, sensors, study = 16, WINDOW, 100, "finite_reference"
+    if window or loss_block is not None:
+        block, profiles, sensors = 16, WINDOW, 100
+        study = "finite_reference" if window else "burst"
         force_seed, position_seed, jitter = 232393, 823184, True
     elif coordinated is not None:
         profiles = coordinated_profiles(coordinated)
@@ -361,7 +363,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             joints = rng.integers(0, position.shape[1], segments)
             position[ticks, joints] += .003*rng.choice([-1., 1.], segments)
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
-    schedule = packet_schedule(steps, 257461+index) if jitter else None
+    schedule = None
+    if loss_block is not None:
+        schedule = fixed_loss_schedule(steps, 257461+index, loss_block)
+    elif jitter:
+        schedule = packet_schedule(steps, 257461+index)
     runs = []
     for name, config in profiles.items():
         frames = [] if html is not None else None
@@ -418,6 +424,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
                        max_position_lag_steps=MAX_DELAY, dropped_packets=int(np.sum(schedule < 0)),
                        received_packets=encoder.received, discarded_packets=encoder.discarded,
                        clipped_innovations=encoder.filter.clipped_innovations)
+        if loss_block is not None:
+            row["loss_block_steps"] = loss_block
         row["observed_excesses"] = observed_excesses(row)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
@@ -436,6 +444,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--loss-block", choices=LOSS_BLOCKS, type=int,
+                         help="window inputs with exactly 10%% lost angles, 0 scattered or block size in ticks")
     dataset.add_argument("--window", action="store_true",
                          help="compare finite soft corrections under jitter, cases 1536..1631")
     dataset.add_argument("--coordinated", choices=tuple(SENSING),
@@ -481,6 +491,7 @@ if __name__ == "__main__":
                               delay_validation=args.delay_validation, spikes=args.spikes,
                               jitter=args.jitter, curvature=args.curvature, drift=args.drift,
                               multirate=args.multirate, lag_weights=args.lag_weights,
-                              coordinated=args.coordinated, window=args.window, selected=args.profile,
+                              coordinated=args.coordinated, window=args.window,
+                              loss_block=args.loss_block, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

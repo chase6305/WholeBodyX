@@ -22,7 +22,7 @@ def summarize(rows, baseline, candidate):
         if case in groups[name]:
             raise ValueError(f"duplicate {name} in case {case}")
         studies.add((row["study"], row["requested_steps"], row["position_sigma_rad"],
-                     row.get("max_position_lag_steps")))
+                     row.get("max_position_lag_steps"), row.get("loss_block_steps")))
         # A synchronized control can be paired with any one delay.
         if row.get("position_lag_steps"):
             lags.add(row["position_lag_steps"])
@@ -31,7 +31,7 @@ def summarize(rows, baseline, candidate):
     if not left or left.keys() != right.keys():
         raise ValueError("both profiles must cover the same nonempty set of cases")
     if len(studies) != 1 or len(lags) > 1:
-        raise ValueError("use one study, duration, noise level and delay")
+        raise ValueError("use one study, duration, noise level, delay and loss pattern")
     for case in left:
         for key in ("amplitude_m", "push_N", "push_start_s", "push_duration_s", "peak_velocity_noise_rad_s"):
             if left[case][key] != right[case][key]:
@@ -67,11 +67,13 @@ def summarize(rows, baseline, candidate):
         if common and all(key in group[i] for group in groups.values() for i in common):
             a, b = (mean(group[i][key] for i in common) for group in groups.values())
             paired[key] = dict(baseline=a, candidate=b, change_percent=100*(b/a-1) if a else None)
-    study, steps, noise, max_lag = studies.pop()
+    study, steps, noise, max_lag, block = studies.pop()
     if max_lag is not None and lags:
         raise ValueError("do not mix fixed and variable position lag")
     timing = (dict(position_lag_steps=max(lags, default=0)) if max_lag is None else
               dict(position_lag_steps=None, max_position_lag_steps=max_lag))
+    if block is not None:
+        timing["loss_block_steps"] = block
     return dict(study=study, requested_steps=steps, position_sigma_rad=noise,
                 **timing, baseline=baseline, candidate=candidate,
                 cases=len(left), profiles=profiles, common_completed=sorted(common), paired_means=paired)

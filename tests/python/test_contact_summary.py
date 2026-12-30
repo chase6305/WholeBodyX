@@ -53,3 +53,11 @@ def test_packet_summaries_preserve_variable_delay_and_check_loss_counts():
     for update in (dict(max_position_lag_steps=20), dict(position_lag_steps=4), dict(dropped_packets=161)):
         with pytest.raises(ValueError):
             summarize([x, dict(y, **update)], "x", "y")
+
+
+def test_equal_counts_cannot_pair_scattered_and_block_losses():
+    x = sample("x", 1, max_position_lag_steps=10, dropped_packets=160, loss_block_steps=0)
+    y = dict(x, profile="y")
+    assert summarize([x, y], "x", "y")["loss_block_steps"] == 0
+    with pytest.raises(ValueError, match="loss pattern"):
+        summarize([x, dict(y, loss_block_steps=20)], "x", "y")

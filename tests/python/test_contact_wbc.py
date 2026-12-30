@@ -1830,3 +1830,40 @@ def test_window_study_keeps_the_same_disordered_stream_and_wbc_limits(monkeypatc
     for c in calls:
         np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
         assert c["torque_step_limit"] == .5 and c["contact_reserve"] == .045
+
+
+@pytest.mark.parametrize("block", [0, 20, 80, 160])
+def test_burst_study_holds_loss_count_and_latency_samples_fixed(monkeypatch, block):
+    import compare_contact_tube as study
+
+    streams = []
+
+    def record(backend, **kw):
+        streams.append(kw["encoder_filter"].schedule)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    rows = list(study.compare(2, loss_block=block, cycles=2))
+    assert all(r["study"] == "burst" and r["loss_block_steps"] == block for r in rows)
+    assert all(r["dropped_packets"] == 320 and r["case"] == 1538 for r in rows)
+    lag = streams[0]
+    for other in streams[1:]:
+        np.testing.assert_array_equal(lag, other)
+    kept = lag >= 0
+    expected = np.random.default_rng(257461+1538).integers(0, 11, size=3200)
+    expected[0] = 0
+    assert lag[0] == 0 and np.sum(~kept) == 320
+    np.testing.assert_array_equal(lag[kept], expected[kept])
+    if block:
+        edges = np.diff(np.r_[0, (~kept).astype(int), 0])
+        assert np.all(np.flatnonzero(edges == -1)-np.flatnonzero(edges == 1) == block)
+
+
+def test_burst_study_rejects_invalid_or_mixed_loss_settings():
+    import compare_contact_tube as study
+
+    for block in (False, 2, -1, 20.):
+        with pytest.raises(ValueError, match="loss block"):
+            list(study.compare(2, loss_block=block))
+    with pytest.raises(ValueError, match="only one"):
+        list(study.compare(2, window=True, loss_block=0))
