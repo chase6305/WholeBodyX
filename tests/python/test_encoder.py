@@ -71,3 +71,67 @@ def test_encoder_rejected_updates_preserve_history_and_reset_starts_a_new_sequen
     for extreme in (1.e-250, 1.e200):
         with pytest.raises(ValueError, match="variance"):
             JointEncoderFilter(**{**settings, "velocity_sigma": extreme})
+
+
+def test_rate_only_prediction_is_causal_and_leaves_delayed_update_intact():
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.07)
+    estimator, control = JointEncoderFilter(**settings), JointEncoderFilter(**settings)
+    times = np.array([.012, .015, .024])
+    rates = np.array([[.003, -.01], [.005, -.02], [.02, .015]])
+    first = sample(0., [0., 1.], [.002, -.001])
+    second = sample(.01, [.00005, .99997], [.02, -.03])
+    with pytest.raises(RuntimeError, match="synchronized"):
+        estimator.predict_joints(times, rates)
+    for model in (control, estimator):
+        model.update(first)
+        start = model.update(second)
+    bias = second.v[6:]-start.v[6:]
+    position, velocity = start.q[7:].copy(), start.v[6:]
+    stamp = start.stamp
+    for k, (t, raw) in enumerate(zip(times, rates)):
+        bias *= np.exp(-(t-stamp)/settings["correlation_time"])
+        position += .5*(t-stamp)*(velocity+raw-bias)
+        velocity, stamp = raw-bias, t
+        q, v = estimator.predict_joints(times[:k+1], rates[:k+1])
+        np.testing.assert_allclose(q, position, atol=1.e-15, rtol=0.)
+        np.testing.assert_allclose(v, velocity, atol=1.e-15, rtol=0.)
+        q[:] = v[:] = 100.
+    for t, r in (([], []), (times, rates[:2]), (times[::-1], rates), ([.01], rates[:1]),
+                 (times, rates.astype(bool)), ([np.nan], rates[:1]), (times, rates*np.inf)):
+        with pytest.raises(ValueError):
+            estimator.predict_joints(t, r)
+    delayed = sample(times[0], [.00008, .99995], rates[0])
+    actual, expected = estimator.update(delayed), control.update(delayed)
+    np.testing.assert_array_equal(actual.q, expected.q)
+    np.testing.assert_array_equal(actual.v, expected.v)
+
+
+@pytest.mark.parametrize("mode", ["held", "integrated", "predicted"])
+def test_delayed_angles_do_not_leak_before_arrival(mode):
+    from compare_contact_tube import _PositionDelay
+
+    def driver():
+        estimator = (JointEncoderFilter(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1)
+                     if mode == "predicted" else None)
+        return _PositionDelay(4, mode, estimator)
+
+    first, other = driver(), driver()
+    for i in range(8):
+        stamp = i*.005
+        q = [stamp**2, -stamp]
+        v = [2*stamp, -1.]
+        a = first.update(sample(stamp, q, v))
+        b = other.update(sample(stamp, [q[0]+(.1 if i == 3 else 0.), q[1]], v))
+        assert a.stamp == b.stamp == stamp
+        assert a.q[0] == stamp
+        if i < 7:
+            np.testing.assert_array_equal(a.q, b.q)
+            np.testing.assert_array_equal(a.v, b.v)
+        else:
+            assert abs(a.q[7]-b.q[7]) > 1.e-5
+        if mode == "held":
+            t = max(i-4, 0)*.005
+            np.testing.assert_allclose(a.q[7:], [t*t, -t])
+        else:
+            np.testing.assert_allclose(a.q[7:], q, atol=1.e-14, rtol=0.)
+            np.testing.assert_allclose(a.v[6:], v, atol=1.e-14, rtol=0.)

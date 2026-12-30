@@ -1440,3 +1440,27 @@ def test_vectorized_preview_tracks_scalar_derivatives_and_initial_acceleration(s
     np.testing.assert_allclose(velocities, [v[:2] for v, _ in derivatives], atol=1.e-14, rtol=0.)
     np.testing.assert_allclose(jerks, np.diff(samples[:, :2], axis=0)/demo.planner.dt, atol=1.e-14, rtol=0.)
     np.testing.assert_array_equal(demo._preview_com(stamps), (positions, velocities))
+
+
+def test_delay_study_keeps_fresh_rates_and_paired_noise(monkeypatch):
+    import compare_contact_tube as study
+    trials = []
+
+    def record(backend, **options):
+        trials.append(options)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    rows = list(study.compare(8, delay=4))
+    assert [row["profile"] for row in rows] == list(study.DELAY)
+    assert [row["position_lag_steps"] for row in rows] == [4, 4, 4, 0]
+    assert all(row["case"] == 488 and row["study"] == "encoder_delay" for row in rows)
+    for opts in trials:
+        assert opts["replan_period"] == .01
+        for name in ("joint_position_noise", "joint_velocity_noise"):
+            np.testing.assert_array_equal(opts[name], trials[0][name])
+    for value in (True, -1, 0, 1.5, 9):
+        with pytest.raises(ValueError, match="delay"):
+            list(study.compare(8, delay=value))
+    with pytest.raises(ValueError, match="only one"):
+        list(study.compare(8, delay=1, transfer=True))

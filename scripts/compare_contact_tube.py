@@ -1,6 +1,7 @@
 """Compare filtered-error decay and contact velocity fitting on paired H1 trials."""
 
 import argparse
+from collections import deque
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -77,14 +78,60 @@ TRANSFER = {
     "blend40": replace(FUSION["fused48"], reference_alpha=.4),
     "fast10": replace(FUSION["fused48"], period=.01),
 }
+DELAY = {
+    "held": replace(TRANSFER["fast10"], fusion=False),
+    "integrated": replace(TRANSFER["fast10"], fusion=False),
+    "predicted": TRANSFER["fast10"],
+    "synchronized": TRANSFER["fast10"],
+}
 CASES = 96
 
 
+class _PositionDelay:
+    """Hold back joint angles, keeping rates, base and timestamps current."""
+
+    def __init__(self, lag, mode, encoder):
+        self.lag = lag
+        self.mode = mode
+        self.encoder = encoder
+        self.pending = deque()
+        self.available = None
+
+    def update(self, state):
+        self.pending.append(state)
+        # Start with one synchronized packet. No other position may
+        # influence the output until it has aged by lag samples.
+        if self.available is None or len(self.pending) > self.lag:
+            self.available = self.pending.popleft()
+            if self.encoder is not None:
+                self.encoder.update(self.available)
+        if not self.pending:
+            return state
+        pose, velocity = state.q.copy(), state.v.copy()
+        if self.mode == "held":
+            pose[7:] = self.available.q[7:]
+        elif self.mode == "integrated":
+            pose[7:] = self.available.q[7:]
+            previous = self.available
+            for knot in self.pending:
+                dt = knot.stamp-previous.stamp
+                pose[7:] += .5*dt*(previous.v[6:]+knot.v[6:])
+                previous = knot
+        else:
+            pose[7:], velocity[6:] = self.encoder.predict_joints(
+                [x.stamp for x in self.pending], [x.v[6:] for x in self.pending]
+            )
+        return replace(state, q=pose, v=velocity)
+
+
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
-            projection_solver="python", html=None, margins=False, fusion=None, transfer=False):
+            projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
+            delay=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
-    if sum((validation, clean, tracking, sensors is not None, margins, fusion is not None, transfer)) > 1:
+    studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
+               transfer, delay is not None)
+    if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
         raise ValueError("sensors must be 10, 25, 50 or 100 µrad")
@@ -93,6 +140,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             raise ValueError("fusion must be 10, 100 or 200 µrad")
         index += 3*CASES
         sensors = fusion
+    if delay is not None:
+        if type(delay) is not int or delay not in (1, 4, 10):
+            raise ValueError("delay must be 1, 4 or 10 samples")
+        index += 5*CASES
+        sensors = 100
     if transfer:
         index += 4*CASES
         sensors = 100
@@ -109,6 +161,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             profiles = FUSION
         elif transfer:
             profiles = TRANSFER
+        elif delay is not None:
+            profiles = DELAY
         force_seed, position_seed = 243107, 314251
     elif validation:
         profiles, force_seed, position_seed = VALIDATION, 952301, 862057
@@ -142,6 +196,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             # Match the stationary rate noise and one-step correlation in scenario().
             encoder = JointEncoderFilter(position_sigma=sigma, velocity_sigma=.003,
                                          correlation_time=-.005/np.log(.95))
+        if delay is not None and name != "synchronized":
+            encoder = _PositionDelay(delay, name, encoder)
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
@@ -165,6 +221,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             row.update(study="encoder_fusion", encoder_fusion=config.fusion)
         if transfer:
             row.update(study="reference_transfer", encoder_fusion=True)
+        if delay is not None:
+            row.update(study="encoder_delay", encoder_fusion=config.fusion,
+                       position_lag_steps=0 if name == "synchronized" else delay)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
         yield row
@@ -182,6 +241,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--delay", type=int, choices=(1, 4, 10),
+                         help="delay joint angles by this many 5 ms samples, case IDs 480..575")
     dataset.add_argument("--transfer", action="store_true",
                          help="compare soft reference blending with 10 ms replanning, case IDs 384..479")
     dataset.add_argument("--fusion", type=int, choices=(10, 100, 200),
@@ -200,5 +261,6 @@ if __name__ == "__main__":
     for case in range(CASES) if args.all else (args.case,):
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
-                              transfer=args.transfer, projection_solver=args.projection_solver, html=args.html):
+                              transfer=args.transfer, delay=args.delay,
+                              projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

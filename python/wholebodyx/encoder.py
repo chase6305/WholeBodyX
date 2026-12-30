@@ -88,3 +88,38 @@ class JointEncoderFilter:
         result = replace(measured, q=q, v=v)
         self._last, self._bias, self._cov = result, bias, cov
         return result
+
+    def predict_joints(self, stamps, velocities):
+        """Propagate the last estimate using newer joint rate measurements.
+
+        Use when joint position samples arrive late. Supply all unfiltered
+        rate samples after the last synchronized update, in time order, up
+        to and including the query time. Return joint angles and corrected
+        rates at that time. This does not commit a sample, so the next
+        update can still process a delayed synchronized measurement.
+        """
+        last = self._last
+        if last is None:
+            raise RuntimeError("a synchronized encoder update is required before prediction")
+        times, rates = np.asarray(stamps), np.asarray(velocities)
+        if (times.ndim != 1 or not times.size or times.dtype.kind not in "iuf"
+                or rates.dtype.kind not in "iuf" or rates.shape != (times.size, last.v.size-6)):
+            raise ValueError("expected nonempty stamps and a (samples, joints) rate array")
+        times, rates = times.astype(float, copy=False), rates.astype(float, copy=False)
+        if not np.isfinite(times).all() or not np.isfinite(rates).all():
+            raise ValueError("prediction requires finite measurements")
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            dt = np.diff(times, prepend=last.stamp)
+            if not (dt > 0.).all():
+                raise ValueError("prediction timestamps must follow the last update and increase")
+            # No new position observations. The conditional mean of the
+            # correlated rate error decays from the last posterior.
+            decay = np.exp(-(times-last.stamp)/self._tau)
+            corrected = rates-decay[:, None]*self._bias
+            mid = corrected.copy()
+            mid[0] += last.v[6:]
+            mid[1:] += corrected[:-1]
+            position = last.q[7:]+(.5*dt) @ mid
+        if not np.isfinite(position).all():
+            raise ArithmeticError("unrepresentable joint prediction")
+        return position, corrected[-1].copy()
