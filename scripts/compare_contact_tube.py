@@ -1,4 +1,4 @@
-"""Compare filtered-error decay and contact velocity fitting on paired H1 trials."""
+"""Compare H1 tube tracking, encoder fusion and MPC refresh schedules on paired trials."""
 
 import argparse
 from collections import deque
@@ -133,7 +133,7 @@ class _PositionDelay:
 
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
-            delay=None, adaptive=False):
+            delay=None, adaptive=False, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
@@ -142,44 +142,38 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
         raise ValueError("sensors must be 10, 25, 50 or 100 µrad")
-    if fusion is not None:
-        if fusion not in (10, 100, 200):
-            raise ValueError("fusion must be 10, 100 or 200 µrad")
-        index += 3*CASES
-        sensors = fusion
+    if fusion is not None and fusion not in (10, 100, 200):
+        raise ValueError("fusion must be 10, 100 or 200 µrad")
+    if delay is not None and (type(delay) is not int or delay not in (1, 4, 10)):
+        raise ValueError("delay must be 1, 4 or 10 samples")
+
+    # Each additional study uses a separate block of force and sensor seeds.
+    # Keep the original tracking and sensor comparisons on their paired cases.
+    block, study = 0, "tube_tracking"
+    force_seed, position_seed = 243107, 314251
     if adaptive:
-        index += 6*CASES
-        sensors = 100
-    if delay is not None:
-        if type(delay) is not int or delay not in (1, 4, 10):
-            raise ValueError("delay must be 1, 4 or 10 samples")
-        index += 5*CASES
-        sensors = 100
-    if transfer:
-        index += 4*CASES
-        sensors = 100
-    if margins:
-        # Use a separate range of force and sensor seeds for the
-        # single-cycle margin comparison.
-        index += 2*CASES
-        sensors = 100
-    if tracking or sensors is not None:
+        block, profiles, sensors, study = 6, ADAPTIVE, 100, "adaptive_replan"
+    elif delay is not None:
+        block, profiles, sensors, study = 5, DELAY, 100, "encoder_delay"
+    elif transfer:
+        block, profiles, sensors, study = 4, TRANSFER, 100, "reference_transfer"
+    elif fusion is not None:
+        block, profiles, sensors, study = 3, FUSION, fusion, "encoder_fusion"
+    elif margins:
+        block, profiles, sensors = 2, MARGINS, 100
+    elif tracking or sensors is not None:
         profiles = TRACKING if tracking else SENSORS
-        if margins:
-            profiles = MARGINS
-        elif fusion is not None:
-            profiles = FUSION
-        elif transfer:
-            profiles = TRANSFER
-        elif delay is not None:
-            profiles = DELAY
-        elif adaptive:
-            profiles = ADAPTIVE
-        force_seed, position_seed = 243107, 314251
     elif validation:
-        profiles, force_seed, position_seed = VALIDATION, 952301, 862057
+        study, profiles, force_seed, position_seed = "tube", VALIDATION, 952301, 862057
     else:
-        profiles, force_seed, position_seed = PROFILES, 739621, 401382
+        study, profiles, force_seed, position_seed = "tube", PROFILES, 739621, 401382
+    index += block*CASES
+    if clean:
+        profiles = {k: v for k, v in profiles.items() if v.damping is None}
+    if selected is not None:
+        if not selected or any(k not in profiles for k in selected):
+            raise ValueError(f"select profiles from {', '.join(profiles)}")
+        profiles = {k: v for k, v in profiles.items() if k in selected}
     options = scenario(index, seed=force_seed)
     velocity = options.pop("joint_velocity_noise")
     steps = len(velocity)*cycles
@@ -198,8 +192,6 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
     runs = []
     for name, config in profiles.items():
-        if clean and config.damping is not None:
-            continue
         frames = [] if html is not None else None
         # Match the fraction of a fixed position error left after 100 ms.
         feedback = .1 if config.period == .1 else 1.-.9**(config.period/.1)
@@ -226,20 +218,13 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             contact_position_damping=config.position_damping,
             posture_decay_rate=config.posture_decay, com_decay_rate=config.com_decay, frames=frames,
         )
-        row.update(case=index, study="tube", profile=name, cycles=cycles, position_sigma_rad=sigma,
+        row.update(case=index, study=study, profile=name, cycles=cycles, position_sigma_rad=sigma,
                    validation=validation,
                    peak_velocity_noise_rad_s=0. if clean else float(np.max(abs(velocity))))
-        if tracking or sensors is not None:
-            row["study"] = "tube_tracking"
-        if fusion is not None:
-            row.update(study="encoder_fusion", encoder_fusion=config.fusion)
-        if transfer:
-            row.update(study="reference_transfer", encoder_fusion=True)
+        if fusion is not None or transfer or delay is not None or adaptive:
+            row["encoder_fusion"] = config.fusion
         if delay is not None:
-            row.update(study="encoder_delay", encoder_fusion=config.fusion,
-                       position_lag_steps=0 if name == "synchronized" else delay)
-        if adaptive:
-            row.update(study="adaptive_replan", encoder_fusion=True)
+            row["position_lag_steps"] = 0 if name == "synchronized" else delay
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
         yield row
@@ -270,6 +255,7 @@ if __name__ == "__main__":
     dataset.add_argument("--tracking", action="store_true",
                          help="compare a tighter velocity error allowance, tracking gains and MPC periods")
     dataset.add_argument("--clean", action="store_true", help="omit sensor noise and velocity fitting")
+    parser.add_argument("--profile", action="append", help="run only this profile (repeatable)")
     parser.add_argument("--cycles", type=int, choices=range(1, 13), default=1)
     parser.add_argument("--projection-solver", choices=("python", "native"), default="python")
     parser.add_argument("--html", type=Path, help="write a single scenario's offline replay")
@@ -280,5 +266,5 @@ if __name__ == "__main__":
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
                               transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
-                              projection_solver=args.projection_solver, html=args.html):
+                              selected=args.profile, projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

@@ -1465,6 +1465,11 @@ def test_delay_study_keeps_fresh_rates_and_paired_noise(monkeypatch):
         assert opts["replan_period"] == .01
         for name in ("joint_position_noise", "joint_velocity_noise"):
             np.testing.assert_array_equal(opts[name], trials[0][name])
+    selected = list(study.compare(8, delay=4, selected=["predicted", "held"]))
+    assert selected == [rows[0], rows[2]]
+    for invalid in ([], ["fused48"], ["held", "unknown"]):
+        with pytest.raises(ValueError, match="profiles"):
+            list(study.compare(8, delay=4, selected=invalid))
     for value in (True, -1, 0, 1.5, 9):
         with pytest.raises(ValueError, match="delay"):
             list(study.compare(8, delay=value))
