@@ -131,7 +131,7 @@ class _JointMeasurements:
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), push_start=2., push_duration=.2, budget=(0., 5., 0.),
           posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
-          torque_step_limit=None, torque_step_weight=0.,
+          torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0.,
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
           com_observer_gain=None, com_kalman_alpha=None, com_tracking_rate=None, jerk_preview=False,
           contact_reserve=None, periodic_feedback=1.,
@@ -150,6 +150,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         raise ValueError("steps must be positive")
     if torque_step_limit is not None and (not np.isfinite(torque_step_limit) or torque_step_limit < 0.):
         raise ValueError("torque step limit must be finite and nonnegative")
+    if not np.isfinite(torque_curvature_weight) or torque_curvature_weight < 0.:
+        raise ValueError("torque_curvature_weight must be finite and nonnegative")
     if not np.isfinite(torque_step_weight) or torque_step_weight < 0.:
         raise ValueError("torque step weight must be finite and nonnegative")
     if com_bias_limit is not None:
@@ -239,6 +241,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                           posture_rate=posture_rate, posture_decay_rate=posture_decay_rate,
                           joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
+                          torque_curvature_weight=torque_curvature_weight,
                           torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
                           com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                           com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
@@ -300,6 +303,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if backend != "weighted" and torque_curvature_weight:
+        results["torque_curvature_weight"] = torque_curvature_weight
     if backend != "weighted" and posture_decay_rate is not None:
         results["posture_decay_rate_per_s"] = controller.posture_decay_rate
     if backend == "tube":
@@ -328,7 +333,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     peak_error = squared = torque = contact = violation = motion = shift = 0.
     cycle_squared = 0.
     cycle_rms = []
-    last_torque = None
+    last_torque = last_step = None
+    max_curvature = curvature_squared = 0.
     max_change = change_squared = 0.
     peak_reference = np.zeros(3)
     peak_filtered = np.zeros(3)
@@ -372,7 +378,13 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             ) if value > high or plant.steps == 1]
             change = None
             if last_torque is not None:
-                differences = abs(result.command.torque-last_torque)
+                step = result.command.torque-last_torque
+                if last_step is not None:
+                    curvature = float(np.max(abs(step-last_step)))
+                    max_curvature = max(max_curvature, curvature)
+                    curvature_squared += curvature**2
+                last_step = step
+                differences = abs(step)
                 change = float(differences.max())
                 if change > max_change or plant.steps == 2:
                     peaks.append("change")
@@ -427,6 +439,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                        continuity_fallbacks=demo.reference_manager.continuity_fallbacks)
     if steps > period:
         results.update(cycle_com_rms_mm=cycle_rms)
+    if plant.steps >= 3:
+        results.update(max_torque_curvature_Nm=max_curvature,
+                       rms_torque_curvature_Nm=np.sqrt(curvature_squared/(plant.steps-2)))
     if plant.steps >= 2:
         results.update(max_torque_change_Nm=max_change,
                        rms_torque_change_Nm=np.sqrt(change_squared/(plant.steps-1)))
@@ -492,6 +507,8 @@ if __name__ == "__main__":
                         help="maximum change per joint in N m after the first command, except weighted")
     parser.add_argument("--torque-step-weight", type=float, default=0.,
                         help="weight on squared torque changes for all except weighted")
+    parser.add_argument("--torque-curvature-weight", type=float, default=0.,
+                        help="penalize squared second differences of torque, except weighted")
     parser.add_argument("--com-bias-limit", type=float,
                         help="per-axis cap in m/s² on measured acceleration bias compensation, except weighted")
     parser.add_argument("--com-bias-alpha", type=float, default=1.,

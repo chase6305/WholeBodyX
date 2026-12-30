@@ -1631,3 +1631,50 @@ def test_long_lag_weights_pair_distinct_noise_sets_and_cover_force_corners(monke
             assert len(corners) == 8
     with pytest.raises(ValueError, match="lag_weights"):
         list(study.compare(0, lag_weights="invalid"))
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_second_difference_uses_two_accepted_torques_at_secondary_level(stance, kind):
+    robot, state = stance
+    target = robot.terms(state).com
+    options = dict(com_radius=.01) if kind is TubeContactWBC else {}
+    weights = np.linspace(0., 2., robot.na)
+    controller = kind(robot, state, torque_step_limit=.5, torque_step_weight=.2,
+                      torque_curvature_weight=weights, **options)
+    control = kind(robot, state, torque_step_limit=.5, torque_step_weight=.2, **options)
+    cols = slice(robot.nv, robot.nv+robot.na)
+    for goal in (target, target+[0., .001, 0.]):
+        a, b = (c.solve(state, goal).command.torque for c in (controller, control))
+        np.testing.assert_allclose(a, b)
+        if goal is target:
+            first = a.copy()
+    assert np.max(abs(a-first)) > 1.e-6
+    plain = control.formulate(state, target).problem
+    for _ in range(2):
+        curved = controller.formulate(state, target).problem
+        np.testing.assert_allclose((curved.hessian-plain.hessian)[cols, cols], np.diag(weights))
+        np.testing.assert_allclose((curved.gradient-plain.gradient)[cols], -weights*(2.*a-first))
+        np.testing.assert_array_equal(curved.lower, plain.lower)
+        np.testing.assert_array_equal(curved.upper, plain.upper)
+    third = controller.solve(state, target).command.torque
+    assert np.max(abs(third-a)) <= .5+1.e-8
+    controller.reset()
+    np.testing.assert_allclose(controller.solve(state, target).command.torque, first)
+
+
+def test_curvature_cost_counts_initial_torque_and_ignores_failed_solve(stance):
+    robot, state = stance
+    target = robot.terms(state).com
+    seed = RobustContactWBC(robot, state).solve(state, target).command.torque
+    controller = TubeContactWBC(robot, state, com_radius=.001, initial_torque=seed, torque_curvature_weight=.5)
+    control = TubeContactWBC(robot, state, com_radius=.001)
+    first = controller.solve(state, target).command.torque
+    with pytest.raises(RuntimeError):
+        controller.solve(state, target+[0., 1., 0.])
+    actual = controller.formulate(state, target).problem
+    base = control.formulate(state, target).problem
+    cols = slice(robot.nv, robot.nv+robot.na)
+    np.testing.assert_allclose((actual.gradient-base.gradient)[cols], -.5*(2.*first-seed))
+    for bad in (-.1, True, np.inf, [1.], np.finfo(float).max):
+        with pytest.raises(ValueError, match="torque_curvature_weight"):
+            RobustContactWBC(robot, state, torque_curvature_weight=bad)

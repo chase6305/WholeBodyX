@@ -405,6 +405,10 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight penalizes squared changes in the weighted objective.
     Both use the last successful solve. The first command after reset
     uses initial_torque if supplied and omits both terms otherwise.
+    torque_curvature_weight penalizes squared second differences in
+    command order, starting with two available torques (initial_torque
+    counts as one). It does not rescale with dt. Use a fixed cadence and
+    reset after gaps or rejected commands. Neither cost relaxes limits.
     projection_solver="native" opts into the optional C++ contact fit
     kernel. The default "python" needs no extension. Both retain the
     original physical checks and level locks.
@@ -429,7 +433,7 @@ class RobustContactWBC(ContactWBC):
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
                  posture_radius=None, posture_rate=None,
                  posture_decay_rate=None, joint_velocity_error=None,
-                 torque_step_limit=None, torque_step_weight=0., initial_torque=None,
+                 torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
                  projection_solver="python"):
@@ -462,10 +466,17 @@ class RobustContactWBC(ContactWBC):
         if not np.isfinite(weights).all():
             raise ValueError("torque_step_weight must be finite")
         self._torque_step_weight = weights
-        self._step_indices = np.arange(dynamics.nv, dynamics.nv+dynamics.na) if weights.any() else None
+        curvature = _radius(torque_curvature_weight, dynamics.na, "torque_curvature_weight")
+        if not np.isfinite(curvature).all():
+            raise ValueError("torque_curvature_weight must be finite")
+        self._torque_curvature_weight = curvature
+        self._use_curvature = bool(curvature.any())
+        self._previous_torque = None
+        enabled = weights.any() or self._use_curvature
+        self._step_indices = np.arange(dynamics.nv, dynamics.nv+dynamics.na) if enabled else None
         if self._step_indices is not None and np.any(
-                weights > np.finfo(float).max/self._scale[self._step_indices]**2):
-            raise ValueError("torque_step_weight overflows the scaled QP")
+                weights > np.finfo(float).max/self._scale[self._step_indices]**2-curvature):
+            raise ValueError("torque_step_weight plus torque_curvature_weight overflows the scaled QP")
         if initial_torque is not None:
             if np.asarray(initial_torque).dtype.kind not in "iuf":
                 raise ValueError("initial_torque must be a real vector")
@@ -508,6 +519,7 @@ class RobustContactWBC(ContactWBC):
     initial_torque = property(lambda self: self._initial_torque)
     torque_step_limit = property(lambda self: self._torque_step_limit)
     torque_step_weight = property(lambda self: self._torque_step_weight)
+    torque_curvature_weight = property(lambda self: self._torque_curvature_weight)
     force_basis = property(lambda self: self._force_basis)
     posture_radius = property(lambda self: self._posture_radius)
     joint_velocity_error = property(lambda self: self._joint_velocity_error)
@@ -518,6 +530,7 @@ class RobustContactWBC(ContactWBC):
         super().reset()
         self._com_prediction = None
         self._motion_sample = None
+        self._previous_torque = None
         self._last_torque = self.initial_torque
         self._last_gradient = None
 
@@ -577,6 +590,10 @@ class RobustContactWBC(ContactWBC):
             with np.errstate(over="raise", invalid="raise"):
                 hessian[indices, indices] += self.torque_step_weight
                 gradient[indices] -= self.torque_step_weight*self._last_torque
+                if self._previous_torque is not None:
+                    predicted = 2.*self._last_torque-self._previous_torque
+                    hessian[indices, indices] += self.torque_curvature_weight
+                    gradient[indices] -= self.torque_curvature_weight*predicted
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         robot = self.robot
@@ -694,6 +711,8 @@ class RobustContactWBC(ContactWBC):
         elif self.com_bias_limit is not None:
             self._motion_sample = (outcome.command.valid_until, float(dt), _immutable(state.v),
                                    outcome.acceleration, bias)
+        if self._use_curvature:
+            self._previous_torque = self._last_torque
         self._last_torque = outcome.command.torque
         self._last_gradient = scaled.gradient
         return outcome
@@ -741,7 +760,7 @@ class TubeContactWBC(RobustContactWBC):
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8., com_decay_rate=None,
                  force_basis=None, posture_radius=None, posture_rate=None,
                  posture_decay_rate=None, joint_velocity_error=None,
-                 torque_step_limit=None, torque_step_weight=0., initial_torque=None,
+                 torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
                  projection_solver="python", com_reference_alpha=1.):
@@ -749,6 +768,7 @@ class TubeContactWBC(RobustContactWBC):
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          posture_decay_rate=posture_decay_rate, joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
+                         torque_curvature_weight=torque_curvature_weight,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                          com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
