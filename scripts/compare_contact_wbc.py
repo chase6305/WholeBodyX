@@ -9,7 +9,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from wholebodyx import (CoMReference, CoMReferenceManager, CoMState, DynamicsState, FixedContactSimulator,
-                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop, TubeContactWBC)
+                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop, TubeContactWBC,
+                        estimate_fixed_contact_velocity)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples/python"))
@@ -75,7 +76,7 @@ def write_replay(path, runs):
 class _JointMeasurements:
     """Alter only the controller observation, leaving the plant and recorded state intact."""
 
-    def __init__(self, plant, noise, steps, na, position_noise=None):
+    def __init__(self, plant, noise, steps, na, position_noise=None, *, damping=None):
         def checked(value, name):
             if value is None:
                 return None
@@ -85,6 +86,8 @@ class _JointMeasurements:
                 raise ValueError(f"{name} must be a finite (steps, na) array")
             return samples
 
+        self.damping = damping
+        self.peak_error = 0.
         self.plant = plant
         self.velocity = checked(noise, "joint_velocity_noise")
         self.position = checked(position_noise, "joint_position_noise")
@@ -97,7 +100,12 @@ class _JointMeasurements:
             v[6:] += self.velocity[self.plant.steps]
         if self.position is not None:
             q[7:] += self.position[self.plant.steps]
-        return DynamicsState(q, v, state.stamp)
+        measured = DynamicsState(q, v, state.stamp)
+        if self.damping is not None:
+            measured = estimate_fixed_contact_velocity(self.plant.dynamics, measured, damping=self.damping)
+            # The simulator state is used for reporting only.
+            self.peak_error = max(self.peak_error, float(np.max(abs(measured.v[6:]-state.v[6:]))))
+        return measured
 
 
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
@@ -109,7 +117,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           contact_reserve=None, periodic_feedback=1.,
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
           joint_velocity_noise=None, joint_position_noise=None, projection_start="active",
-          projection_solver="python", posture_decay_rate=None, com_decay_rate=None):
+          projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
+          contact_velocity_damping=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if jerk_preview and reference != "mpc":
@@ -210,8 +219,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if contact_reserve is not None:
         controller.contact_reserve = contact_reserve
     driver = plant
-    if joint_velocity_noise is not None or joint_position_noise is not None:
-        driver = _JointMeasurements(plant, joint_velocity_noise, steps, robot.na, joint_position_noise)
+    if any(x is not None for x in (joint_velocity_noise, joint_position_noise, contact_velocity_damping)):
+        driver = _JointMeasurements(plant, joint_velocity_noise, steps, robot.na, joint_position_noise,
+                                    damping=contact_velocity_damping)
     loop = TorqueControlLoop(driver, robot, controller, dt)
     loop.reset()
     requested = None
@@ -291,6 +301,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     last_torque = None
     max_change = change_squared = 0.
     peak_reference = np.zeros(3)
+    peak_filtered = np.zeros(3)
+    peak_filtered_joint = 0.
     projected = 0
     stride = (steps+3199)//3200
     peak_steps, peak_frames = {}, {}
@@ -305,6 +317,14 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             error = float(np.linalg.norm(com-demo.target(state.stamp)))
             local = requested.position + dt*(requested.velocity + .5*dt*requested.acceleration)
             peak_reference = np.maximum(peak_reference, np.abs(com-local))
+            if backend == "tube":
+                # Observe the independent plant relative to the same local
+                # reference as the QP, before any subsequent MPC replan.
+                dv = terms.com_velocity-(requested.velocity+dt*requested.acceleration)
+                peak_filtered = np.maximum(peak_filtered, np.abs(com-local+dv/controller.com_rate))
+                if rates is not None:
+                    z = state.q[7:]-demo.state.q[7:] + state.v[6:]/controller.posture_rate
+                    peak_filtered_joint = max(peak_filtered_joint, float(np.max(np.abs(z))))
             squared += error**2
             if steps > period:
                 cycle_squared += error**2
@@ -351,6 +371,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     finally:
         if not plant.stops:
             plant.stop()
+    if contact_velocity_damping is not None:
+        results["peak_measured_velocity_error_rad_s"] = driver.peak_error
+        results["contact_velocity_damping"] = contact_velocity_damping
     results.update(completed_steps=plant.steps,
                    replans=demo.planner.replans if demo.planner is not None else 0,
                    projected_steps=projected)
@@ -368,6 +391,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         results.update(max_torque_change_Nm=max_change,
                        rms_torque_change_Nm=np.sqrt(change_squared/(plant.steps-1)))
     if plant.steps:
+        if backend == "tube":
+            results["filtered_reference_axis_peak_mm"] = (1000.*peak_filtered).tolist()
+            if rates is not None:
+                results["peak_filtered_joint_change_rad"] = peak_filtered_joint
         if frames is not None:
             results.update(joint_names=joint_names)
             if frames[-1]["step"] != plant.steps:
@@ -411,6 +438,8 @@ if __name__ == "__main__":
                         help="maximum joint change in rad for all except weighted")
     parser.add_argument("--posture-rate", type=float,
                         help="optional joint limit approach rate in 1/s for all except weighted")
+    parser.add_argument("--contact-velocity-damping", type=float,
+                        help="fit joint velocities to stationary contacts with this damping")
     parser.add_argument("--posture-decay-rate", type=float,
                         help="filtered joint error contraction rate in 1/s, requires --posture-rate")
     parser.add_argument("--joint-velocity-error", type=float,

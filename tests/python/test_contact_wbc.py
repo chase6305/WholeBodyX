@@ -1162,3 +1162,100 @@ def test_two_poles_preserve_position_and_filtered_velocity_bands(dt):
             np.testing.assert_allclose(filtered, rho*z+(1.-rho)*w, atol=1.e-12)
             assert np.max(np.abs(pos)) <= .35+1.e-12
             assert np.max(np.abs(filtered)) <= .35+1.e-12
+
+
+def test_fixed_contact_velocity_estimator_respects_base_and_nullspace(stance):
+    from wholebodyx import estimate_fixed_contact_velocity
+
+    robot, initial = stance
+    velocity = np.random.default_rng(8).normal(0., .01, robot.nv)
+    state = DynamicsState(initial.q, velocity, .025)
+    jac = robot.terms(state).contact_jacobian
+    joints = jac[:, 6:]
+    damping = .02
+    fitted = estimate_fixed_contact_velocity(robot, state, damping=damping)
+    assert fitted.stamp == state.stamp
+    np.testing.assert_array_equal(fitted.q, state.q)
+    np.testing.assert_array_equal(fitted.v[:6], velocity[:6])
+    np.testing.assert_array_equal(state.v, velocity)
+    correction = fitted.v[6:]-velocity[6:]
+    # Independently check optimality and the unobservable joint directions.
+    gradient = joints.T @ (jac @ fitted.v) + damping**2*correction
+    np.testing.assert_allclose(gradient, 0., atol=1.e-12)
+    null = np.linalg.svd(joints)[2][np.linalg.matrix_rank(joints):]
+    np.testing.assert_allclose(null @ correction, 0., atol=1.e-12)
+    assert np.linalg.norm(jac @ fitted.v) < np.linalg.norm(jac @ velocity)
+    for bad in (0., -1., np.nan, np.inf, True, [1.]):
+        with pytest.raises(ValueError, match="damping"):
+            estimate_fixed_contact_velocity(robot, state, damping=bad)
+
+
+def test_contact_velocity_estimator_uses_no_plant_velocity_or_future_noise(stance):
+    from compare_contact_wbc import _JointMeasurements, trial
+
+    robot, initial = stance
+    noisy = np.full((3, robot.na), .003)
+    plant = FixedContactSimulator(robot, initial)
+    first = _JointMeasurements(plant, noisy, 3, robot.na, damping=.003).read()
+    shifted = initial.v.copy()
+    shifted[6:] += .001
+    other = FixedContactSimulator(robot, DynamicsState(initial.q, shifted))
+    changed = noisy.copy()
+    changed[0] -= .001
+    changed[1:] += .25
+    second = _JointMeasurements(other, changed, 3, robot.na, damping=.003).read()
+    np.testing.assert_allclose(second.v, first.v, atol=1.e-14)
+    np.testing.assert_array_equal(plant.read().v, initial.v)
+    row = trial("tube", steps=3, contact_velocity_damping=.003, joint_velocity_noise=noisy,
+                posture_rate=8., posture_decay_rate=32., com_decay_rate=24.)
+    assert row["status"] == "completed"
+    assert row["posture_decay_rate_per_s"] == 32. and row["com_decay_rate_per_s"] == 24.
+    assert row["contact_velocity_damping"] == .003
+    assert 0. < row["peak_measured_velocity_error_rad_s"] < .015
+
+
+def test_tube_comparison_pairs_cycles_and_measures_simulated_errors(monkeypatch, tmp_path):
+    pytest.importorskip("pinocchio")
+    import compare_contact_tube as study
+
+    original = study.trial
+    pairs = []
+
+    def short(backend, **options):
+        assert options["steps"] == 3200
+        options["steps"] = 12
+        if "joint_velocity_noise" in options:
+            pairs.append((options["joint_velocity_noise"], options["joint_position_noise"]))
+            for key in ("joint_velocity_noise", "joint_position_noise"):
+                options[key] = options[key][:12]
+        return original(backend, **options)
+
+    monkeypatch.setattr(study, "trial", short)
+    page = tmp_path/"tube.html"
+    rows = list(study.compare(2, cycles=2, html=page))
+    payload = page.read_text(encoding="utf8").split('id="data">')[1].split("</script>")[0]
+    assert [run["report"] for run in json.loads(payload)["runs"]] == rows
+    assert [row["profile"] for row in rows] == list(study.PROFILES)
+    for row, pair in zip(rows, pairs, strict=True):
+        for samples, reference in zip(pair, pairs[0], strict=True):
+            np.testing.assert_array_equal(samples, reference)
+            assert not np.array_equal(samples[:1600], samples[1600:])
+        assert row["completed_steps"] == 12
+        assert row["posture_radius_rad"] == .35 and row["posture_rate_per_s"].count(3.) == 2
+        assert row["peak_filtered_joint_change_rad"] <= .35
+        assert max(row["filtered_reference_axis_peak_mm"]) <= 4.
+    clean = list(study.compare(2, cycles=2, clean=True))
+    assert len(pairs) == len(rows)
+    assert all("contact_velocity_damping" not in row for row in clean)
+    for cycles in (True, 0, 1.5, 13):
+        with pytest.raises(ValueError, match="cycles"):
+            list(study.compare(2, cycles=cycles))
+    validation = list(study.compare(2, cycles=2, validation=True))
+    assert [r["profile"] for r in validation] == list(study.VALIDATION)
+    assert validation[-1]["com_radius_m"] == .00398
+    assert validation[-2]["com_radius_m"] == .004
+    for j in range(2):
+        assert not np.array_equal(pairs[0][j], pairs[-1][j])
+        np.testing.assert_array_equal(pairs[-1][j], pairs[-2][j])
+    with pytest.raises(ValueError, match="only one"):
+        list(study.compare(2, validation=True, clean=True))

@@ -575,3 +575,70 @@ uv run --extra urdf python scripts/compare_contact_observer.py --case 1 --kalman
 
 不同浮点求解路径可能改变临界约束的切换时刻。评估时应配对比较完成步数、
 任务误差和约束残差，同时分别统计常规步和投影步耗时。
+
+## 固定接触测速修正与紧误差带对照
+
+双脚相对地面静止且基座速度可靠时，可以利用接触雅可比修正关节测速。
+设 $J=[J_b,J_q]$，$v$ 为测量速度。下式只修正后面的关节分量。
+
+$$
+\min_{\delta}\ \lVert Jv+J_q\delta\rVert_2^2+\lambda^2\lVert\delta\rVert_2^2.
+$$
+
+```python
+from wholebodyx import estimate_fixed_contact_velocity
+
+estimate = estimate_fixed_contact_velocity(robot, measured, damping=.003)
+command = controller.step(estimate, reference, dt)
+```
+
+正的 `damping` 对应 $\lambda$。使用增广最小二乘，平移和旋转速度以 SI 数值等权，
+相当于每弧度取一米。位姿、时间戳、基座速度和关节零空间中的测量值保留。
+修正结果用于控制器和参考管理器，仿真端仍独立计算力矩响应和足底力。
+接触移动、打滑或基座速度有偏时，静止假设会给估计引入误差。
+此方法不能保证关节速度误差小于任何指定界。
+`joint_velocity_error` 仍只用于关节运动约束。命令行可用
+`--contact-velocity-damping .003` 单独开启。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_tube.py --case 2 --html /tmp/tube.html
+uv run --extra urdf python scripts/compare_contact_tube.py --all
+uv run --extra urdf python scripts/compare_contact_tube.py --all --clean
+uv run --extra urdf python scripts/compare_contact_tube.py --all --validation
+uv run --extra urdf python scripts/compare_contact_tube.py --validation --case 2 --cycles 12
+```
+
+以上命令使用 Python。安装新版扩展后可加 `--projection-solver native`。
+每个场景共享参考运动、外力、测速噪声和位置噪声。关节偏移上限 0.35 rad，
+双膝速率为 3 s⁻¹，其他关节和质心速率为 8 s⁻¹。每轴质心半径为 4 mm，
+除首步外的力矩变化上限为 0.5 N·m。使用带加加速度前馈的 MPC，
+位置和速度的周期反馈分别为 0.1 和 0，跟踪速率为 32 s⁻¹，
+卡尔曼位置增益为 0.41。噪声组使用标准差为 10 µrad 的独立关节位置噪声，
+标准差为 0.003 rad/s、相关系数为 0.95 的关节速度噪声，关节运动约束按
+0.015 rad/s 测速误差收紧。重复周期沿用同一推力，每个周期重新采样传感器噪声。
+
+| 方案 | 质心 / 关节收缩率 s⁻¹ | 测速修正 | 接触裕量 | 完成数 |
+| --- | --- | --- | --- | --- |
+| `coupled` | 同各自速率 | 关 | 2% | 33/96 |
+| `coupled_fit` | 同各自速率 | 开 | 2% | 39/96 |
+| `split` | 24 / 32 | 关 | 2% | 80/96 |
+| `split_fit` | 24 / 32 | 开 | 2% | 96/96 |
+| `split_margin` | 24 / 32 | 关 | 5% | 79/96 |
+| `split_fast` | 32 / 32 | 开 | 2% | 96/96 |
+
+表中是原生内核的单周期仿真结果。每次 1,600 步。两种完成全部试验的方案中，
+`split_fit` 的各场景质心 RMS 均值为 2.154 mm，最大单轴局部位置误差为 3.9643 mm
+以内，最大关节偏移低于 0.3483 rad。两种方案在第 2、14、22、50 号场景的
+实际滤波误差均略高于 4 mm。完成数仅表示没有触发停止。
+
+`reference_axis_peak_mm` 与 `filtered_reference_axis_peak_mm` 分别统计仿真真实
+位置差和 $z$ 的分轴绝对峰值，均相对于当前步使用恒定加速度推进的参考。
+`com_rms_mm` 与 `com_peak_mm` 则相对于原始三维运动目标。
+`--validation` 使用另一组力和噪声样本，增加 `buffered`，仅把 `split_fast`
+的内部半径收紧到 3.98 mm。它用于实测 20 µm 余量的效果，不提供跨周期保证。
+
+独立验证的 96 个场景中，`coupled_fit` 完成 41 次，另三种配置各完成 96 次。
+`split_fast` 和 `buffered` 的实际滤波误差峰值分别为 4.0051 mm 以内和 3.9851 mm 以内。
+内缩后最大单轴位置误差低于 3.9581 mm。这里以外层 4 mm 为评价边界。
+测速修正后的最大关节速度误差约为 0.01509 rad/s，超过设定的 0.015 rad/s，
+因此不能据此宣称测量误差假设始终成立。

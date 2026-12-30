@@ -15,6 +15,30 @@ from .task_wbc import _fit
 from .types import _braking_speed, positive
 
 
+def estimate_fixed_contact_velocity(dynamics, state, *, damping):
+    """Return a state with joint velocities fitted to stationary contacts.
+
+    Assume a reliable base twist and fixed, non-slipping contacts. Keep the
+    pose, timestamp and base velocity. Penalize the measured contact twist
+    (numerical SI units, one metre per radian) and the joint correction
+    weighted by positive damping. Unobservable directions retain their
+    measured velocity. This estimate supplies no uncertainty bound.
+    """
+    damping = _rate(damping, "damping")
+    jacobian = dynamics.terms(state).contact_jacobian
+    joints = jacobian[:, 6:]
+    # Solve the augmented problem directly, without squaring its condition
+    # number. The regularizer also covers redundant contact constraints.
+    matrix = np.vstack((joints, damping*np.eye(joints.shape[1])))
+    rhs = np.r_[-jacobian @ state.v, np.zeros(joints.shape[1])]
+    correction, _, rank, _ = np.linalg.lstsq(matrix, rhs, rcond=None)
+    if rank != joints.shape[1] or not np.isfinite(correction).all():
+        raise ArithmeticError("unreliable fixed-contact velocity estimate")
+    velocity = state.v.copy()
+    velocity[6:] += correction
+    return replace(state, v=velocity)
+
+
 def _force_basis(value, nv):
     matrix = _real_qp_array(value, 2, "force basis")
     if matrix.shape[0] != nv or not matrix.shape[1]:
