@@ -147,6 +147,35 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --backend priority --r
   --torque-step-limit .5 --torque-step-weight .1 --steps 19200 --html /tmp/h1-knees.html
 ```
 
+### 复现同一扰动下的四组参数
+
+```bash
+uv run --extra urdf python scripts/compare_contact_rates.py --case 0 --html /tmp/h1-rates.html
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --extra urdf python scripts/compare_contact_rates.py --all > /tmp/h1-rates.jsonl
+```
+
+第一条命令只运行一个场景，编号 0 至 95。第二条串行运行全部 384 次，每次 1600 步。
+脚本固定随机种子 824118。96 个场景中，48 个使用 50 mm 侧移，另外 48 个在 30–50 mm 间采样。
+骨盆受力范围为世界坐标各轴 ±1、±5、±3 N。32 次使用范围的八个角点，其余在内部采样。
+每个场景复用同一侧移幅度、推力和起始时刻，四次独立初始化。
+
+使用质心优先 WBC、MPC 周期反馈 0.1、关节偏移上限 0.5 rad 和力矩变化权重 0.1。
+下表先对每次完整运行计算 RMS，再在场景间取算术平均。提前停止时只计完成数，
+避免把部分轨迹与完整轨迹的误差作比较。
+
+| 姿态收敛率 (s⁻¹) | 单步力矩差上限 (N·m) | 完成数 | 平均质心 RMS (mm) | 平均单步变化 RMS (N·m) |
+| --- | ---: | ---: | ---: | ---: |
+| 统一 5 | 0.50 | 96/96 | 0.12033 | 0.14593 |
+| 统一 8 | 0.50 | 49/96 | — | — |
+| 双膝 3，其余 8 | 0.50 | 96/96 | 0.04146 | 0.09266 |
+| 双膝 3，其余 8 | 0.25 | 96/96 | 0.04147 | 0.08950 |
+
+同为 0.5 N·m 上限，双膝提前减速相较统一 5 s⁻¹ 在 93 个场景中的质心 RMS 更低。
+代价是关节偏移更接近上限，观测到的最大值由 0.4934 rad 增至 0.4990 rad。
+统一 8 s⁻¹ 的 47 个停止点，固定当时的状态和其余约束，独立用线性规划最小化
+$\|\tau-\tau_{\mathrm{prev}}\|_\infty$，最小所需变化在 0.5154 至 0.7675 N·m 之间。
+这个结果只解释当前一步的约束冲突。示例参数针对该 H1 模型和动作，均未设为库默认值。
+
 ## 直接约束相邻命令的力矩差
 
 `RobustContactWBC`、`PriorityContactWBC` 和 `TubeContactWBC` 支持下面三个可选参数。
@@ -179,7 +208,8 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --ampl
 ## 减小 MPC 周期刷新时的参考跳变
 
 在定时重规划时，如果把测得的位置和速度作为新参考的起点，WBC 看到的跟踪误差就会
-瞬间清零。离下一次重规划还有 20 个控制周期，误差可能再次累积。
+瞬间清零。默认重规划间隔为 0.1 s，即 20 个控制周期，误差可能再次累积。
+可用 `--replan-period` 按秒调整计划刷新间隔，WBC 仍每 5 ms 更新。
 可通过 [`CoMReferenceManager` 的周期反馈比例](execution.md#质心预览的周期反馈)
 保留部分跟踪误差，让 WBC 继续纠偏。该选项只影响 MPC 平面参考，WBC 和仿真仍使用完整状态。
 

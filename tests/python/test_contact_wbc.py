@@ -637,3 +637,40 @@ def test_force_response_checks_sum_of_residuals_across_all_directions(monkeypatc
     monkeypatch.setattr(np.linalg, "lstsq", lambda *args, **kwargs: (inaccurate, None, 3, None))
     with pytest.raises(RuntimeError, match="unreliable"):
         contact_wbc._response(terms, basis)
+
+
+def test_contact_rate_sweep_pairs_the_same_forces_and_replays_profiles(monkeypatch, tmp_path):
+    pytest.importorskip("pinocchio")
+    import compare_contact_rates as sweep
+
+    cases = list(sweep.scenarios())
+    assert len(cases) == 96
+    np.testing.assert_array_equal(cases[0]["push"], [-1., -5., -3.])
+    assert cases[0]["push_start"] == pytest.approx(2.34)
+    for scenario in cases:
+        assert np.all(abs(scenario["push"]) <= scenario["budget"])
+        assert .03 <= scenario["amplitude"] <= .05
+        assert 0 <= scenario["push_start"] <= 7.8
+    original = sweep.trial
+    monkeypatch.setattr(sweep, "trial", lambda *a, **kw: original(*a, **kw, steps=3))
+    page = tmp_path/"profiles.html"
+    rows = list(sweep.compare(0, cases[0], page))
+    assert [r["profile"] for r in rows] == ["uniform5", "uniform8", "knees", "tight"]
+    assert [r["torque_step_limit_Nm"] for r in rows] == [.5, .5, .5, .25]
+    assert all(r["case"] == 0 and r["completed_steps"] == 3 for r in rows)
+    assert all(r["push_N"] == [-1., -5., -3.] for r in rows)
+    assert all(r["posture_rate_per_s"].count(3.) == 2 for r in rows[2:])
+    data = page.read_text(encoding="utf8").split('id="data">')[1].split("</script>")[0]
+    assert [run["report"] for run in json.loads(data)["runs"]] == rows
+
+
+def test_contact_trial_mpc_interval_and_guard():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    row = trial("robust", steps=42, reference="mpc", periodic_feedback=.1, replan_period=.05)
+    assert row["replans"] == 5 and row["replan_period_s"] == .05
+    with pytest.raises(ValueError, match="replan"):
+        trial("robust", steps=2, reference="mpc", replan_period=0.)
+    with pytest.raises(ValueError, match="requires the mpc reference"):
+        trial("robust", steps=2, replan_period=.05)

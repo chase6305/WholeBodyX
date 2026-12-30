@@ -75,7 +75,7 @@ def write_replay(path, runs):
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), push_start=2., budget=(0., 5., 0.), posture_radius=None,
           posture_rate=None, joint_rates=(), torque_step_limit=None, torque_step_weight=0.,
-          com_radius=.004, com_rate=8., periodic_feedback=1., frames=None):
+          com_radius=.004, com_rate=8., periodic_feedback=1., replan_period=.1, frames=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -108,9 +108,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     demo = DynamicsDemo(urdf, amplitude=amplitude, controller="mpc" if reference == "mpc" else "wbc")
     robot, dt = demo.robot, demo.dt
     if demo.planner is not None:
-        demo.reference_manager = CoMReferenceManager(demo.planner, periodic_feedback=periodic_feedback)
-    elif periodic_feedback != 1.:
-        raise ValueError("periodic_feedback requires the mpc reference")
+        demo.reference_manager = CoMReferenceManager(
+            demo.planner, periodic_feedback=periodic_feedback, replan_period=replan_period
+        )
+    elif periodic_feedback != 1. or replan_period != .1:
+        raise ValueError("changing periodic_feedback or replan_period requires the mpc reference")
 
     joint_names = [None]*robot.na
     for name, joint in zip(robot.model.names, robot.model.joints):
@@ -263,6 +265,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    projected_steps=projected)
     if demo.reference_manager is not None:
         results.update(periodic_feedback=demo.reference_manager.periodic_feedback,
+                       replan_period_s=demo.reference_manager.replan_period,
                        max_replan_position_jump_mm=1000.*position_jump,
                        max_replan_velocity_jump_mm_s=1000.*velocity_jump,
                        continuity_fallbacks=demo.reference_manager.continuity_fallbacks)
@@ -295,6 +298,8 @@ if __name__ == "__main__":
     parser.add_argument("--backend", choices=(*CONTROLLERS, "all"), default="all")
     parser.add_argument("--reference", choices=("analytic", "mpc"), default="analytic")
     parser.add_argument("--urdf", type=Path, default=URDF)
+    parser.add_argument("--replan-period", type=float, default=.1,
+                        help="time in seconds between scheduled MPC updates")
     parser.add_argument("--periodic-feedback", type=float, default=1.,
                         help="fraction of measured position and velocity error at periodic MPC updates")
     parser.add_argument("--steps", type=int, default=1600)

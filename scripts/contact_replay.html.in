@@ -43,7 +43,7 @@ canvas {position:absolute; width:100%; height:100%; left:0; top:0; touch-action:
 .loads {padding:11px 0 15px; border-top:1px solid #ffffff26; margin:0 20px; color:#acccd3; font-size:13px}
 .loads b {color:white; font-size:17px; font-weight:550; margin-left:6px}
 #event {color:#ffcf88; font-weight:600}
-.stage .caption {position:absolute; top:12px; left:20px; font-size:12px; color:#bbd1d8; pointer-events:none}
+.stage .caption {padding:8px 20px 0; min-height:42px; line-height:17px; font-size:12px; color:#bbd1d8}
 aside {display:grid; gap:14px; min-width:0; grid-template-rows:auto 1fr}
 .summary,.plot {padding:16px 19px}
 .summary .head {margin-bottom:10px}
@@ -101,7 +101,7 @@ footer {margin:10px 3px 0}
   #play {min-width:56px; padding:5px}
   #cue,select {padding:5px; font-size:12px}
   .head {flex-wrap:wrap; gap:5px}
-  .stage .caption {top:7px; left:14px}
+  .stage .caption {padding:7px 14px 0}
   .plot .head {align-items:flex-start}
   .plot .options {font-size:12px}
   .row {font-size:11px; grid-template-columns:1.18fr 1fr 1fr 1fr}
@@ -116,7 +116,8 @@ footer {margin:10px 3px 0}
   .summary,.plot {padding:10px 8px}
   .dot {width:7px; height:7px}
   button.row {font-size:12px}
-  .summary p {display:none}
+  .summary p:not(.legend) {display:none}
+  .summary p.legend {font-size:10px}
 }
 </style>
 <main>
@@ -142,9 +143,9 @@ footer {margin:10px 3px 0}
           <button data-angle="0">正视</button><button data-angle="-17">斜视</button><button data-angle="-90">侧视</button>
         </div>
       </div>
+      <div class="caption" id="phase"></div>
       <div class="scene">
         <canvas id="robot" aria-label="由测量姿态重建的 H1 连杆示意图，可横向拖动旋转"></canvas>
-        <div class="caption" id="phase"></div>
       </div>
       <div class="loads"><span>左足<b id="left"></b></span><span id="event"></span><span>右足<b id="right"></b></span></div>
     </section>
@@ -189,6 +190,8 @@ const $ = id => document.getElementById(id);
 const {dt,duration,runs} = JSON.parse($("data").textContent);
 const names = {weighted:"加权基线", robust:"外力鲁棒", priority:"质心优先", tube:"质心误差带"};
 const colors = {weighted:"#6e7893", robust:"#2965c8", priority:"#008675", tube:"#b35c18"};
+Object.assign(names,{uniform5:"统一 5",uniform8:"统一 8",knees:"双膝 3",tight:"双膝 3*"});
+Object.assign(colors,{uniform5:"#6e7893",uniform8:"#b35c18",knees:"#2965c8",tight:"#008675"});
 const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
 const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
 const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);
@@ -197,13 +200,24 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
-let selected = runs.find(r=>r.report.backend==="priority") || longest;
+let selected = runs.find(r=>r.report.profile==="knees") ||
+               runs.find(r=>r.report.backend==="priority") || longest;
 let step = end>=pushStep && magnitude ? Math.min(end,pushStep+Math.round(.1/dt)) : Math.floor(end/4);
 let angle = -17, key = "error", playing = false, last, cursor;
 $("model").textContent = "固定接触仿真 · " + 1/dt + " Hz";
 $("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC · 周期反馈 "+parameters.periodic_feedback : "解析参考") +
+  (parameters.replan_period_s && parameters.replan_period_s!==.1 ? " · "+1000*parameters.replan_period_s+" ms" : "") +
   "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
-$("note").textContent = magnitude ? "骨盆推力 ["+push.join(", ")+"] N　·　每 "+duration+" s 的 "+seconds(pushStep)+"–"+seconds(pushEnd)+" s" : "无外力";
+if (parameters.profile) {
+  $("scenario").textContent+="　·　质心优先 #"+parameters.case;
+  document.querySelector(".summary .head p").classList.add("legend");
+  document.querySelector(".summary .head p").textContent="* 单步上限 0.25 N·m，其余 0.5 N·m";
+  const headers=document.querySelectorAll(".row.labels span");
+  headers[0].innerHTML="收敛率<br>s⁻¹";
+  headers[2].innerHTML="变化峰值<br>N·m";
+  headers[3].innerHTML="变化 RMS<br>N·m";
+}
+$("note").textContent = magnitude ? "骨盆推力 ["+push.map(v=>+v.toFixed(3)).join(", ")+"] N　·　每 "+duration+" s 的 "+seconds(pushStep)+"–"+seconds(pushEnd)+" s" : "无外力";
 $("time").max = end;
 $("cue").hidden = !magnitude || end < pushStep;
 $("time").disabled = $("play").disabled = !end;
@@ -216,15 +230,22 @@ function label(parent, value, className="") {
 }
 for (const run of runs) {
   const r = run.report, button = document.createElement("button");
-  run.color = colors[r.backend]; run.name = names[r.backend];
-  button.className = "row"; button.id = "choose-"+r.backend;
+  const series=r.profile || r.backend;
+  run.color = colors[series]; run.name = names[series];
+  button.className = "row"; button.id = "choose-"+series;
   button.style.setProperty("--color",run.color);
   const title = label(button,run.name);
   const dot = document.createElement("i"); dot.className = "dot"; title.prepend(dot);
   if (r.status==="stopped") label(button,seconds(r.completed_steps)+" s 停止", "failure");
   else {
-    label(button,r.com_rms_mm.toFixed(3)); label(button,r.peak_torque_Nm.toFixed(2));
-    label(button,r.peak_joint_change_rad.toFixed(3));
+    label(button,r.com_rms_mm.toFixed(3));
+    if (r.profile) {
+      label(button,r.max_torque_change_Nm.toFixed(3));
+      label(button,r.rms_torque_change_Nm.toFixed(3));
+    } else {
+      label(button,r.peak_torque_Nm.toFixed(2));
+      label(button,r.peak_joint_change_rad.toFixed(3));
+    }
   }
   button.onclick = () => {selected = run; draw()};
   run.button = button;
@@ -448,7 +469,8 @@ function draw() {
   const extra=[];
   if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
   const rate=r.posture_rate_per_s;
-  if (Array.isArray(rate)) extra.push("分关节 "+Math.min(...rate)+"–"+Math.max(...rate)+" s⁻¹");
+  if (r.profile && Array.isArray(rate)) extra.push("双膝 3 · 其余 8 s⁻¹");
+  else if (Array.isArray(rate)) extra.push("分关节 "+Math.min(...rate)+"–"+Math.max(...rate)+" s⁻¹");
   else if (rate!=null) extra.push(rate+" s⁻¹");
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
