@@ -214,6 +214,7 @@ Object.assign(names,{
   fused36:"36 · 融合",fused48:"48 · 融合",blend20:"平滑 0.2",blend40:"平滑 0.4",fast10:"固定 10 ms",
   held:"沿用旧角度",integrated:"速度积分",predicted:"延迟预测",synchronized:"同步采样",
   reserve35:"裕量 3.5%",smooth35:"加大滤波方差",adaptive35:"提前重规划",
+  fixed60:"固定裕量 6%",ramp20:"按样本时龄调整",inner:"时龄调整 + 姿态内缩",
   window4:"4 步平滑",window6:"6 步平滑",
   absolute:"绝对偏差",incremental:"偏差变化",softAbsolute:"绝对偏差 + 平滑",softDrift:"偏差变化 + 平滑",
   curve25:"二阶权重 0.25",curve50:"二阶权重 0.5",curve100:"二阶权重 1",
@@ -228,6 +229,7 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
+  fixed60:"#2965c8",ramp20:"#008675",inner:"#b35c18",
   window4:"#b35c18",window6:"#963d98",
   absolute:"#2965c8",incremental:"#b35c18",softAbsolute:"#963d98",softDrift:"#008675",
   curve25:"#2965c8",curve50:"#963d98",curve100:"#008675",
@@ -246,7 +248,15 @@ const pushMid = Math.ceil((pushStep+pushEnd)/2);
 const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
-const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad"};
+const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%"};
+if (runs.some(run=>run.report.peak_steps?.age!=null)) {
+  for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"]]) {
+    const button=document.createElement("button");
+    button.dataset.key=field;
+    button.textContent=label;
+    $("signals").append(button);
+  }
+}
 let selected = runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="predicted" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="fused48" && r.report.status==="completed") ||
@@ -545,7 +555,8 @@ function draw() {
   else if (rate!=null) extra.push(rate+" s⁻¹");
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
-  if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
+  if (r.peak_contact_reserve!=null) extra.push("接触裕量 "+(f.reserve??100*r.contact_reserve)+"% · 按角度采样时间调整");
+  else if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
   if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · "+
     (r.com_kalman_alpha!=null ? "卡尔曼 α "+r.com_kalman_alpha : r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));
   if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
@@ -559,6 +570,8 @@ function draw() {
   if (r.com_reference_kernel) extra.push("有限平滑 "+r.com_reference_kernel.length+" 步");
   if (r.com_reference_alpha<1) extra.push("软位置比例 "+r.com_reference_alpha);
   if (r.torque_curvature_weight) extra.push("力矩二阶差分权重 "+r.torque_curvature_weight);
+  if (r.loss_block_steps!=null) extra.push(r.loss_block_steps?"连续丢失 "+r.loss_block_steps+" 步":"分散丢包");
+  if (r.outer_posture_radius_rad!=null) extra.push("实测姿态上限 "+r.outer_posture_radius_rad+" rad");
   if (r.received_packets!=null) extra.push("角度包收到 "+r.received_packets+" · 丢弃乱序 "+r.discarded_packets);
   if (r.position_lag_steps!=null) extra.push("角度延迟 "+Math.round(r.position_lag_steps*dt*1000)+" ms");
   if (r.spike_size_rad!=null) extra.push("角度尖峰 "+r.spike_size_rad*1000+" mrad · "+

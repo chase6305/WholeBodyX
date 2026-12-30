@@ -10,7 +10,8 @@ import numpy as np
 
 from wholebodyx import JointEncoderFilter
 
-from contact_packets import LOSS_BLOCKS, MAX_DELAY, PacketStream, fixed_loss_schedule, packet_schedule
+from contact_packets import (LOSS_BLOCKS, MAX_DELAY, AgeReserve, PacketStream,
+                             fixed_loss_schedule, packet_schedule)
 from compare_contact_noise import scenario
 from compare_contact_rates import KNEES
 from compare_contact_wbc import trial, write_replay
@@ -38,6 +39,8 @@ class Profile:
     torque_curvature_weight: float = 0.
     joint_rates: tuple = KNEES
     position_stride: int = 1
+    age_reserve: bool = False
+    posture_radius: float = .35
 
 
 PROFILES = {
@@ -162,6 +165,12 @@ WINDOW = {
     "window4": replace(_PACKET_DRIFT["incremental"], reference_kernel=(.25,)*4),
     "window6": replace(_PACKET_DRIFT["incremental"], reference_kernel=(1./6.,)*6),
 }
+OUTAGE = {
+    "window6": WINDOW["window6"],
+    "fixed60": replace(WINDOW["window6"], reserve=.06),
+    "ramp20": replace(WINDOW["window6"], age_reserve=True),
+    "inner": replace(WINDOW["window6"], age_reserve=True, posture_radius=.346),
+}
 SPIKES = {
     "early500": ADAPTIVE["early500"],
     "clip4": replace(ADAPTIVE["early500"], innovation_limit=4.),
@@ -251,11 +260,12 @@ def observed_excesses(row):
     """
     if row.get("status") != "completed" or row["completed_steps"] != row["requested_steps"]:
         return None
+    posture_limit = row.get("outer_posture_radius_rad", row["posture_radius_rad"])
     checks = (
         ("com", max(row["reference_axis_peak_mm"]), 4.),
         ("filtered_com", max(row["filtered_reference_axis_peak_mm"]), 4.),
-        ("posture", row["peak_joint_change_rad"], row["posture_radius_rad"]),
-        ("filtered_posture", row["peak_filtered_joint_change_rad"], row["posture_radius_rad"]),
+        ("posture", row["peak_joint_change_rad"], posture_limit),
+        ("filtered_posture", row["peak_filtered_joint_change_rad"], posture_limit),
         ("torque_step", row.get("max_torque_change_Nm", 0.), row["torque_step_limit_Nm"]),
     )
     return [name for name, peak, limit in checks if not peak <= limit+1.e-9]
@@ -265,13 +275,13 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
             delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
             lag_weights=None, curvature=False, jitter=False, drift=False, coordinated=None, window=False,
-            loss_block=None, selected=None):
+            loss_block=None, outage=None, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
                transfer, delay is not None, adaptive, delay_validation, spikes, multirate,
                lag_weights is not None, curvature, jitter, drift, coordinated is not None, window,
-               loss_block is not None)
+               loss_block is not None, outage is not None)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -285,7 +295,16 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if window or loss_block is not None:
+    if outage is not None:
+        if outage not in ("screen", "validation"):
+            raise ValueError("outage must be screen or validation")
+        profiles, sensors, study = OUTAGE, 100, "outage_"+outage
+        jitter, loss_block = True, 160
+        if outage == "screen":
+            block, force_seed, position_seed = 16, 232393, 823184
+        else:
+            block, force_seed, position_seed = 17, 903191, 298673
+    elif window or loss_block is not None:
         block, profiles, sensors = 16, WINDOW, 100
         study = "finite_reference" if window else "burst"
         force_seed, position_seed, jitter = 232393, 823184, True
@@ -387,13 +406,15 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         sensor = _PositionDelay(lag, name, encoder) if lag else encoder
         if multirate:
             sensor = _SparsePosition(name, config.position_stride, encoder)
+        reserve_schedule = AgeReserve(encoder) if config.age_reserve else None
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
             early_replan_error=config.early_error, early_replan_mode=config.early_mode,
             min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
-            com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=.35, posture_rate=8.,
+            com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=config.posture_radius,
+            posture_rate=8., reserve_schedule=reserve_schedule,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
             torque_curvature_weight=config.torque_curvature_weight,
             torque_step_limit=.5, torque_step_weight=config.torque_step_weight, projection_start="crossed",
@@ -426,6 +447,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
                        clipped_innovations=encoder.filter.clipped_innovations)
         if loss_block is not None:
             row["loss_block_steps"] = loss_block
+        if outage is not None:
+            row["outer_posture_radius_rad"] = .35
+        if reserve_schedule is not None:
+            row.update(age_reserve_ticks=reserve_schedule.active_ticks,
+                       peak_contact_reserve=reserve_schedule.peak_reserve)
         row["observed_excesses"] = observed_excesses(row)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
@@ -444,6 +470,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--outage", choices=("screen", "validation"),
+                         help="800 ms angle outage, compare fixed and age-dependent cone reserves")
     dataset.add_argument("--loss-block", choices=LOSS_BLOCKS, type=int,
                          help="window inputs with exactly 10%% lost angles, 0 scattered or block size in ticks")
     dataset.add_argument("--window", action="store_true",
@@ -492,6 +520,6 @@ if __name__ == "__main__":
                               jitter=args.jitter, curvature=args.curvature, drift=args.drift,
                               multirate=args.multirate, lag_weights=args.lag_weights,
                               coordinated=args.coordinated, window=args.window,
-                              loss_block=args.loss_block, selected=args.profile,
+                              loss_block=args.loss_block, outage=args.outage, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

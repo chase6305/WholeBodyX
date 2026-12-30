@@ -1867,3 +1867,47 @@ def test_burst_study_rejects_invalid_or_mixed_loss_settings():
             list(study.compare(2, loss_block=block))
     with pytest.raises(ValueError, match="only one"):
         list(study.compare(2, window=True, loss_block=0))
+
+
+def test_outage_pairing_preserves_measurements_and_separates_validation(monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+
+    def record(backend, **kw):
+        calls.append(kw)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    for group, case in (("screen", 1538), ("validation", 1634)):
+        rows = list(study.compare(2, outage=group))
+        assert [r["profile"] for r in rows] == ["window6", "fixed60", "ramp20", "inner"]
+        assert all(r["case"] == case and r["loss_block_steps"] == 160 for r in rows)
+        assert all(r["outer_posture_radius_rad"] == .35 for r in rows)
+        batch = calls[-4:]
+        assert [c["contact_reserve"] for c in batch] == [.045, .06, .045, .045]
+        assert [c["posture_radius"] for c in batch] == [.35, .35, .35, .346]
+        assert [c["reserve_schedule"] is None for c in batch] == [True, True, False, False]
+        for c in batch:
+            np.testing.assert_array_equal(c["encoder_filter"].schedule, batch[0]["encoder_filter"].schedule)
+            if c["reserve_schedule"] is not None:
+                assert c["reserve_schedule"].stream is c["encoder_filter"]
+    assert not np.array_equal(calls[0]["encoder_filter"].schedule, calls[4]["encoder_filter"].schedule)
+    with pytest.raises(ValueError, match="outage"):
+        list(study.compare(2, outage="unknown"))
+
+
+def test_packet_replay_aligns_angle_age_and_reserve_with_command(stance):
+    import compare_contact_wbc as study
+    from contact_packets import AgeReserve, PacketStream
+
+    stream = PacketStream([0]+[-1]*31+[0]*20, discard_old=False,
+                          position_sigma=.0001, velocity_sigma=.003, correlation_time=.1)
+    frames = []
+    row = study.trial("robust", steps=52, encoder_filter=stream, contact_reserve=.045,
+                      reserve_schedule=AgeReserve(stream), frames=frames)
+    assert row["completed_steps"] == 52
+    assert row["peak_steps"]["age"] == 32 and row["peak_steps"]["reserve"] == 31
+    assert frames[32]["age"] == 155 and frames[32]["reserve"] == 6.
+    assert frames[33]["age"] == 0 and frames[33]["reserve"] == pytest.approx(5.925)
+    assert frames[-1]["reserve"] == 4.5

@@ -61,3 +61,12 @@ def test_equal_counts_cannot_pair_scattered_and_block_losses():
     assert summarize([x, y], "x", "y")["loss_block_steps"] == 0
     with pytest.raises(ValueError, match="loss pattern"):
         summarize([x, dict(y, loss_block_steps=20)], "x", "y")
+
+
+def test_inner_planning_radius_keeps_the_common_outer_posture_check():
+    x = sample("x", 1, posture_radius_rad=.346, outer_posture_radius_rad=.35,
+               peak_filtered_joint_change_rad=.349)
+    y = dict(x, profile="y", peak_filtered_joint_change_rad=.351)
+    profiles = summarize([x, y], "x", "y")["profiles"]
+    assert profiles["x"]["within_bounds"] == 1
+    assert profiles["y"]["excesses"] == [dict(case=1, metrics=["filtered_posture"])]

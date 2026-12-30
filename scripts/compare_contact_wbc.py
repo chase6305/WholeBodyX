@@ -141,7 +141,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
           contact_velocity_damping=None, contact_position_damping=None, encoder_filter=None,
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
-          early_replan_mode="absolute", com_reference_kernel=None):
+          early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if backend != "tube" and com_reference_kernel is not None:
@@ -270,6 +270,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
 
     def desired(state):
         nonlocal requested, position_jump, velocity_jump
+        if reserve_schedule is not None:
+            # The current packets have already been delivered by driver.read().
+            reserve = reserve_schedule()
+            if reserve != controller.contact_reserve:
+                controller.contact_reserve = reserve
         v, a = demo.target_derivatives(state.stamp)
         requested = CoMReference(demo.target(state.stamp), state.stamp, state.stamp+dt, v, a)
         if demo.reference_manager is None:
@@ -348,6 +353,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     projected = 0
     stride = (steps+3199)//3200
     peak_steps, peak_frames = {}, {}
+    trace_packets = frames is not None and hasattr(encoder_filter, "age_steps")
+    max_age = max_reserve = -1.
+    packet_data = {}
     try:
         if frames is not None:
             frames.append(_frame(demo, plant, robot.terms(plant.read())))
@@ -400,6 +408,17 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                     max_change = change
                 change_squared += change**2
             last_torque = result.command.torque
+            if trace_packets:
+                # Snapshot only accepted commands, including the last one before a fault.
+                age = encoder_filter.age_steps*dt*1000.
+                reserve = 100.*controller.contact_reserve
+                packet_data = dict(age=round(age, 6), reserve=round(reserve, 6))
+                if age > max_age:
+                    peaks.append("age")
+                    max_age = age
+                if reserve > max_reserve:
+                    peaks.append("reserve")
+                    max_reserve = reserve
             peak_steps.update(dict.fromkeys(peaks, plant.steps))
             peak_error = max(peak_error, error)
             shift = max(shift, lateral)
@@ -413,11 +432,13 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 joints = [int(efforts.argmax()), int(excursions.argmax()),
                           None if change is None else int(differences.argmax()),
                           None if curvature is None else int(second.argmax())]
-                if plant.steps % stride == 0:
-                    frames.append(_frame(demo, plant, terms, effort, excursion, joints, change, curvature))
-                elif peaks:
+                if plant.steps % stride == 0 or peaks:
                     frame = _frame(demo, plant, terms, effort, excursion, joints, change, curvature)
-                    peak_frames.update(dict.fromkeys(peaks, frame))
+                    frame.update(packet_data)
+                    if plant.steps % stride == 0:
+                        frames.append(frame)
+                    else:
+                        peak_frames.update(dict.fromkeys(peaks, frame))
     except RuntimeError as exc:
         results.update(status="stopped", detail=str(exc))
     finally:
@@ -467,6 +488,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             if frames[-1]["step"] != plant.steps:
                 frames.append(_frame(demo, plant, robot.terms(plant.read()),
                                      effort, excursion, joints, change, curvature))
+                frames[-1].update(packet_data)
             if peak_frames:
                 keep = set(peak_steps.values()) - {f["step"] for f in frames}
                 samples = {f["step"]: f for f in peak_frames.values()}

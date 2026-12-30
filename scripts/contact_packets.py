@@ -53,6 +53,11 @@ class PacketStream:
         self.discarded = 0
         self.received = 0
 
+    @property
+    def age_steps(self):
+        """Ticks since sampling the freshest available angle packet."""
+        return self.step-1-self.latest
+
     def update(self, state):
         k = self.step
         delay = int(self.schedule[k])
@@ -73,3 +78,26 @@ class PacketStream:
             self.latest = k
         self.step += 1
         return self.filter.update(state, position_available=delay == 0, delayed_positions=delayed)
+
+
+class AgeReserve:
+    """Ramp the planning cone reserve during missing angles, then release gradually.
+
+    Call once per control tick after reading the PacketStream. Only the
+    freshest received timestamp matters, never the future loss schedule.
+    """
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.level = 0
+        self.peak_reserve = .045
+        self.active_ticks = 0
+
+    def __call__(self):
+        age = self.stream.age_steps
+        # At 200 Hz allow the usual 50 ms delay, then ramp over 100 ms.
+        self.level = max(self.level-1, min(20, age-MAX_DELAY), 0)
+        self.active_ticks += int(self.level > 0)
+        reserve = .045 + .015*(self.level/20)
+        self.peak_reserve = max(self.peak_reserve, reserve)
+        return reserve
