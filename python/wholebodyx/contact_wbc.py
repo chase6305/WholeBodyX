@@ -753,7 +753,12 @@ class TubeContactWBC(RobustContactWBC):
 
     With com_reference_alpha in (0, 1], blend only the position used by
     the soft CoM acceleration task with its extrapolated previous target.
-    The default 1 tracks immediately. Hard tube bounds, load sharing and
+    Alternatively supply com_reference_kernel, a nonnegative vector of
+    two or more weights summing to one. Each change from the unfiltered
+    one-step prediction is applied over that many accepted commands, in
+    order. A gap, a jump beyond the radius, or an accumulated offset beyond
+    the radius discards pending corrections. Leave alpha at 1 in this mode.
+    The default tracks immediately. Hard tube bounds, load sharing and
     velocity/acceleration feedforward always use the supplied reference.
     """
 
@@ -763,7 +768,7 @@ class TubeContactWBC(RobustContactWBC):
                  torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
-                 projection_solver="python", com_reference_alpha=1.):
+                 projection_solver="python", com_reference_alpha=1., com_reference_kernel=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          posture_decay_rate=posture_decay_rate, joint_velocity_error=joint_velocity_error,
@@ -781,8 +786,21 @@ class TubeContactWBC(RobustContactWBC):
         self._com_reference_alpha = _rate(com_reference_alpha, "com_reference_alpha")
         if self._com_reference_alpha > 1.:
             raise ValueError("com_reference_alpha must be in (0, 1]")
+        self._com_reference_kernel = self._tail = None
+        if com_reference_kernel is not None:
+            if self._com_reference_alpha != 1.:
+                raise ValueError("com_reference_kernel requires com_reference_alpha=1")
+            if np.asarray(com_reference_kernel).dtype.kind not in "iuf":
+                raise ValueError("com_reference_kernel must be a real vector")
+            taps = _real_qp_array(com_reference_kernel, 1, "com_reference_kernel")
+            if (len(taps) < 2 or np.any(taps < 0.) or np.any(taps > 1.)
+                    or abs(taps.sum()-1.) > 1.e-12):
+                raise ValueError("com_reference_kernel must have at least two nonnegative weights summing to one")
+            self._com_reference_kernel = _immutable(taps)
+            self._tail = np.cumsum(taps[:0:-1])[::-1, None]
         self._next_reference = None
 
+    com_reference_kernel = property(lambda self: self._com_reference_kernel)
     com_reference_alpha = property(lambda self: self._com_reference_alpha)
     com_radius = property(lambda self: self._com_radius)
     com_rate = property(lambda self: self._com_rate)
@@ -792,31 +810,45 @@ class TubeContactWBC(RobustContactWBC):
         super().reset()
         self._next_reference = None
 
-    def _com_task_position(self, state, position):
+    def _soft_reference(self, state, position):
         if self._next_reference is None:
-            return position
-        end, dt, predicted = self._next_reference
+            return position, None
+        end, dt, predicted, pending = self._next_reference
         if abs(state.stamp-end) > min(4*ulp(end), 1.e-6*dt):
-            return position
-        # Reacquire immediately on a large change of goal.
+            return position, None
         delta = predicted-position
         if np.any(np.abs(delta) > self.com_radius):
-            return position
-        return position + (1.-self.com_reference_alpha)*delta
+            return position, None
+        if self._tail is None:
+            return position + (1.-self.com_reference_alpha)*delta, None
+        # Each row contains the part of this jump still unapplied after
+        # one more tick. Superpose prior jumps without feeding back an
+        # already smoothed position into the next raw prediction.
+        offsets = self._tail*delta
+        if pending is not None:
+            offsets[:-1] += pending
+        if np.any(np.abs(offsets[0]) > self.com_radius):
+            return position, None
+        return position+offsets[0], offsets[1:]
+
+    def _com_task_position(self, state, position):
+        return self._soft_reference(state, position)[0]
 
     def solve(self, state, target_com, dt=.005, *, target_velocity=None, target_acceleration=None):
-        if self.com_reference_alpha == 1.:
+        if self.com_reference_alpha == 1. and self._tail is None:
             return super().solve(state, target_com, dt, target_velocity=target_velocity,
                                  target_acceleration=target_acceleration)
         formulation = self.formulate(state, target_com, dt, target_velocity=target_velocity,
                                      target_acceleration=target_acceleration)
-        position = self._com_task_position(state, np.asarray(target_com, dtype=float))
+        raw = np.asarray(target_com, dtype=float)
+        position, pending = self._soft_reference(state, raw)
         velocity = 0. if target_velocity is None else np.asarray(target_velocity, dtype=float)
         acceleration = 0. if target_acceleration is None else np.asarray(target_acceleration, dtype=float)
         with np.errstate(over="raise", invalid="raise"):
-            predicted = position + dt*(velocity + .5*dt*acceleration)
+            origin = position if self._tail is None else raw
+            predicted = origin + dt*(velocity + .5*dt*acceleration)
         result = self._solve_formulation(state, dt, formulation)
-        self._next_reference = (result.command.valid_until, float(dt), predicted)
+        self._next_reference = (result.command.valid_until, float(dt), predicted, pending)
         return result
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):

@@ -141,9 +141,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
           contact_velocity_damping=None, contact_position_damping=None, encoder_filter=None,
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
-          early_replan_mode="absolute"):
+          early_replan_mode="absolute", com_reference_kernel=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
+    if backend != "tube" and com_reference_kernel is not None:
+        raise ValueError("com_reference_kernel requires the tube controller")
     if backend != "tube" and com_reference_alpha != 1.:
         raise ValueError("com_reference_alpha requires the tube controller")
     if jerk_preview and reference != "mpc":
@@ -237,7 +239,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         kind = {"robust": RobustContactWBC, "priority": PriorityContactWBC,
                 "tube": TubeContactWBC}[backend]
         extras = (dict(com_radius=com_radius, com_rate=com_rate, com_decay_rate=com_decay_rate,
-                       com_reference_alpha=com_reference_alpha)
+                       com_reference_alpha=com_reference_alpha, com_reference_kernel=com_reference_kernel)
                   if backend == "tube" else {})
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius,
                           posture_rate=posture_rate, posture_decay_rate=posture_decay_rate,
@@ -311,6 +313,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         results["posture_decay_rate_per_s"] = controller.posture_decay_rate
     if backend == "tube":
         results["com_reference_alpha"] = controller.com_reference_alpha
+        if controller.com_reference_kernel is not None:
+            results["com_reference_kernel"] = controller.com_reference_kernel.tolist()
     if backend == "tube" and com_decay_rate is not None:
         results["com_decay_rate_per_s"] = controller.com_decay_rate
     if backend != "weighted" and projection_solver != "python":

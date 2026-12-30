@@ -29,6 +29,7 @@ class Profile:
     position_damping: float | None = None
     fusion: bool = False
     reference_alpha: float = 1.
+    reference_kernel: tuple | None = None
     early_error: float | None = None
     early_mode: str = "absolute"
     sigma_scale: float = 1.
@@ -154,6 +155,13 @@ def coordinated_profiles(mode):
     }
 
 
+_PACKET_DRIFT = coordinated_profiles("jitter")
+WINDOW = {
+    "absolute": _PACKET_DRIFT["absolute"],
+    "softDrift": _PACKET_DRIFT["softDrift"],
+    "window4": replace(_PACKET_DRIFT["incremental"], reference_kernel=(.25,)*4),
+    "window6": replace(_PACKET_DRIFT["incremental"], reference_kernel=(1./6.,)*6),
+}
 SPIKES = {
     "early500": ADAPTIVE["early500"],
     "clip4": replace(ADAPTIVE["early500"], innovation_limit=4.),
@@ -256,12 +264,13 @@ def observed_excesses(row):
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
             delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
-            lag_weights=None, curvature=False, jitter=False, drift=False, coordinated=None, selected=None):
+            lag_weights=None, curvature=False, jitter=False, drift=False, coordinated=None, window=False,
+            selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
                transfer, delay is not None, adaptive, delay_validation, spikes, multirate,
-               lag_weights is not None, curvature, jitter, drift, coordinated is not None)
+               lag_weights is not None, curvature, jitter, drift, coordinated is not None, window)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -275,7 +284,10 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if coordinated is not None:
+    if window:
+        block, profiles, sensors, study = 16, WINDOW, 100, "finite_reference"
+        force_seed, position_seed, jitter = 232393, 823184, True
+    elif coordinated is not None:
         profiles = coordinated_profiles(coordinated)
         block, sensors, study = 15, 100, "coordinated_"+coordinated
         # Cases 2, 14, ..., 86 cover the eight force-box corners.
@@ -382,6 +394,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             projection_solver=projection_solver, contact_reserve=config.reserve,
             joint_velocity_error=None if clean else config.velocity_error,
             encoder_filter=sensor, com_reference_alpha=config.reference_alpha,
+            com_reference_kernel=config.reference_kernel,
             contact_velocity_damping=config.damping,
             contact_position_damping=config.position_damping,
             posture_decay_rate=config.posture_decay, com_decay_rate=config.com_decay, frames=frames,
@@ -423,6 +436,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--window", action="store_true",
+                         help="compare finite soft corrections under jitter, cases 1536..1631")
     dataset.add_argument("--coordinated", choices=tuple(SENSING),
                          help="pair MPC error triggers with WBC reference blending, cases 1440..1535")
     dataset.add_argument("--drift", action="store_true",
@@ -466,6 +481,6 @@ if __name__ == "__main__":
                               delay_validation=args.delay_validation, spikes=args.spikes,
                               jitter=args.jitter, curvature=args.curvature, drift=args.drift,
                               multirate=args.multirate, lag_weights=args.lag_weights,
-                              coordinated=args.coordinated, selected=args.profile,
+                              coordinated=args.coordinated, window=args.window, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

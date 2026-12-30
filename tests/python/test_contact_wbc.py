@@ -1758,3 +1758,75 @@ def test_coordinated_study_changes_only_the_intended_feedback_factors(monkeypatc
         np.testing.assert_array_equal(c["joint_velocity_noise"], calls[0]["joint_velocity_noise"])
     with pytest.raises(ValueError, match="only one"):
         list(study.compare(2, coordinated="lag", drift=True))
+
+
+def test_finite_position_correction_superposes_jumps_and_preserves_hard_rows(stance, monkeypatch):
+    robot, initial = stance
+    origin = robot.terms(initial).com
+    dt = .005
+    taps = np.array([.2, .3, .5])
+    controller = TubeContactWBC(robot, initial, com_radius=.004, com_reference_kernel=taps)
+    taps[:] = 0.
+    assert not controller.com_reference_kernel.flags.writeable
+    baseline = TubeContactWBC(robot, initial, com_radius=.004)
+    # +100 µm position jump, then -40 µm.
+    for k, (raw, expected) in enumerate([(0, 0), (100, 20), (60, 42), (60, 80), (60, 60)]):
+        state = DynamicsState(initial.q, initial.v, k*dt)
+        goal = origin+[0., raw*1.e-6, 0.]
+        soft = origin+[0., expected*1.e-6, 0.]
+        a = controller.formulate(state, goal).problem
+        b = baseline.formulate(state, goal).problem
+        for field in ("hessian", "constraint", "lower", "upper"):
+            np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+        np.testing.assert_allclose(controller._com_task_position(state, goal), soft, rtol=0., atol=1.e-15)
+        if k == 2:
+            with monkeypatch.context() as m:
+                def fail(*args):
+                    raise RuntimeError("failed solve")
+                m.setattr(controller, "_solve_formulation", fail)
+                with pytest.raises(RuntimeError, match="failed solve"):
+                    controller.solve(state, goal)
+            np.testing.assert_array_equal(controller.formulate(state, goal).problem.gradient, a.gradient)
+        controller.solve(state, goal)
+    controller.reset()
+    assert controller._com_task_position(state, goal) is goal
+
+
+def test_kernel_tracks_nominal_motion_and_drops_pending_corrections(stance):
+    robot, initial = stance
+    position = robot.terms(initial).com
+    options = dict(com_radius=.004)
+    for bad in ([1.], [True, False], [np.nan, 0.], [.2, .2], [1.1, -.1], [[.5, .5]]):
+        with pytest.raises(ValueError, match="com_reference_kernel"):
+            TubeContactWBC(robot, initial, com_reference_kernel=bad, **options)
+    with pytest.raises(ValueError, match="com_reference_alpha"):
+        TubeContactWBC(robot, initial, com_reference_kernel=[.5, .5], com_reference_alpha=.8, **options)
+    c = TubeContactWBC(robot, initial, com_reference_kernel=[.5, .5], **options)
+    v = np.array([.001, .002, 0.])
+    a = np.array([.01, .03, 0.])
+    c.solve(initial, position, target_velocity=v, target_acceleration=a)
+    state = DynamicsState(initial.q, initial.v, .005)
+    predicted = position+.005*(v+.0025*a)
+    np.testing.assert_array_equal(c._com_task_position(state, predicted), predicted)
+    jump = predicted+[.01, 0., 0.]
+    assert c._com_task_position(state, jump) is jump
+    late = DynamicsState(initial.q, initial.v, .01)
+    assert c._com_task_position(late, position) is position
+
+
+def test_window_study_keeps_the_same_disordered_stream_and_wbc_limits(monkeypatch):
+    import compare_contact_tube as study
+    calls = []
+
+    def record(backend, **kw):
+        calls.append(kw)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    rows = list(study.compare(2, window=True))
+    assert [r["profile"] for r in rows] == list(study.WINDOW)
+    assert all(r["case"] == 1538 and r["innovation_limit"] == 4. for r in rows)
+    assert [c["com_reference_kernel"] for c in calls] == [None, None, (.25,)*4, (1./6.,)*6]
+    for c in calls:
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+        assert c["torque_step_limit"] == .5 and c["contact_reserve"] == .045

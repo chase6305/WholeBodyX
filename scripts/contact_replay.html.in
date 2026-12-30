@@ -214,6 +214,7 @@ Object.assign(names,{
   fused36:"36 · 融合",fused48:"48 · 融合",blend20:"平滑 0.2",blend40:"平滑 0.4",fast10:"固定 10 ms",
   held:"沿用旧角度",integrated:"速度积分",predicted:"延迟预测",synchronized:"同步采样",
   reserve35:"裕量 3.5%",smooth35:"加大滤波方差",adaptive35:"提前重规划",
+  window4:"4 步平滑",window6:"6 步平滑",
   absolute:"绝对偏差",incremental:"偏差变化",softAbsolute:"绝对偏差 + 平滑",softDrift:"偏差变化 + 平滑",
   curve25:"二阶权重 0.25",curve50:"二阶权重 0.5",curve100:"二阶权重 1",
   drift50:"变化 50 µm",drift100:"变化 100 µm",drift250:"变化 250 µm",
@@ -227,6 +228,7 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
+  window4:"#b35c18",window6:"#963d98",
   absolute:"#2965c8",incremental:"#b35c18",softAbsolute:"#963d98",softDrift:"#008675",
   curve25:"#2965c8",curve50:"#963d98",curve100:"#008675",
   drift50:"#2965c8",drift100:"#963d98",drift250:"#b35c18",
@@ -554,6 +556,7 @@ function draw() {
   if (r.encoder_fusion!=null) extra.push((r.encoder_fusion ? "编码器融合" : "未融合")+" · 重规划 "+r.replans+" 次");
   if (r.early_replan_error_m!=null) extra.push((r.early_replan_mode==="drift"?"偏差变化 ":"偏差 ")+r.early_replan_error_m*1000+" mm · 最短 "+
     r.min_replan_period_s*1000+" ms · 提前 "+r.early_replans+" 次");
+  if (r.com_reference_kernel) extra.push("有限平滑 "+r.com_reference_kernel.length+" 步");
   if (r.com_reference_alpha<1) extra.push("软位置比例 "+r.com_reference_alpha);
   if (r.torque_curvature_weight) extra.push("力矩二阶差分权重 "+r.torque_curvature_weight);
   if (r.received_packets!=null) extra.push("角度包收到 "+r.received_packets+" · 丢弃乱序 "+r.discarded_packets);
