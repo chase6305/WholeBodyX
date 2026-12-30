@@ -5,7 +5,7 @@ from time import perf_counter
 
 import numpy as np
 
-from .centroidal import CoMPlan
+from .centroidal import CoMPlan, _jerk_targets
 from .dynamics_types import CoMReference, CoMState
 from .types import array, positive
 from .runtime import _deadline_reached
@@ -41,8 +41,9 @@ class CoMReferenceManager:
 
     planner implements plan(), reset(), validate_plan(), horizon and dt. The
     validator returns the maximum physical constraint violation (<=1e-6).
-    preview(stamps) optionally returns horizon-by-2 positions and velocities;
-    it is called only when planning. Vertical reference components pass through.
+    preview(stamps) returns horizon-by-2 positions and velocities at the knots.
+    A third array of interval jerks is optional for planners accepting target_jerks.
+    Preview is called only when planning. Vertical reference components pass through.
     periodic_feedback controls the fraction of measured horizontal position
     and velocity error applied at a scheduled replan. periodic_velocity_feedback
     optionally overrides only the velocity fraction. Other refreshes always
@@ -174,12 +175,17 @@ class CoMReferenceManager:
                     raise ValueError(
                         "CoM planner timing changed; construct a new reference manager"
                     )
+                options = {}
                 if preview is None:
                     targets = np.tile(desired.position[:2], (self._horizon, 1))
                     velocities = np.tile(desired.velocity[:2], (self._horizon, 1))
                 else:
                     stamps = stamp + (np.arange(self._horizon) + 1) * self._dt
-                    targets, velocities = preview(stamps)
+                    targets, velocities, *extra = preview(stamps)
+                    if extra:
+                        if len(extra) != 1:
+                            raise ValueError("CoM preview expects positions, velocities and optional jerks")
+                        options["target_jerks"] = _jerk_targets(extra[0], self._horizon)
                     targets, velocities = (
                         array(targets, 2, "CoM preview targets"),
                         array(velocities, 2, "CoM preview velocities"),
@@ -201,6 +207,7 @@ class CoMReferenceManager:
                         targets,
                         stamp,
                         target_velocities=velocities,
+                        **options,
                     )
                 except RuntimeError:
                     if not can_continue:
@@ -216,6 +223,7 @@ class CoMReferenceManager:
                         targets,
                         stamp,
                         target_velocities=velocities,
+                        **options,
                     )
                 plan = self._accept(plan, origin, seed, control_dt)
                 next_replan = stamp + self.replan_period

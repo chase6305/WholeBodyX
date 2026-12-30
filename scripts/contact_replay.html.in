@@ -192,6 +192,10 @@ const names = {weighted:"加权基线", robust:"外力鲁棒", priority:"质心�
 const colors = {weighted:"#6e7893", robust:"#2965c8", priority:"#008675", tube:"#b35c18"};
 Object.assign(names,{uniform5:"统一 5",uniform8:"统一 8",knees:"双膝 3",tight:"双膝 3*"});
 Object.assign(colors,{uniform5:"#6e7893",uniform8:"#b35c18",knees:"#2965c8",tight:"#008675"});
+Object.assign(names,{difference:"速度差分",hold_velocity:"保留速度",observer:"位置观测",combined:"组合观测",
+  low_gain:"低增益",jerk_only:"加加速度",rate_only:"离散反馈",jerk_rate:"联合跟踪",smooth:"平滑",quiet:"低增益平滑"});
+Object.assign(colors,{difference:"#6e7893",hold_velocity:"#b35c18",observer:"#2965c8",combined:"#008675",
+  low_gain:"#963d98",jerk_only:"#2965c8",rate_only:"#b35c18",jerk_rate:"#963d98",smooth:"#ae3846",quiet:"#1c657d"});
 const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
 const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
 const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);
@@ -202,19 +206,22 @@ const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
 let selected = runs.find(r=>r.report.profile==="knees") ||
+               runs.find(r=>r.report.profile==="smooth") || runs.find(r=>r.report.profile==="combined") ||
                runs.find(r=>r.report.backend==="priority") || longest;
 let step = end>pushStep && magnitude ? Math.min(end,pushMid) : Math.floor(end/4);
 let angle = -17, key = "error", playing = false, last, cursor;
 $("model").textContent = "固定接触仿真 · " + 1/dt + " Hz";
-$("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC · 周期反馈 "+parameters.periodic_feedback : "解析参考") +
+$("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC · 位置反馈 "+parameters.periodic_feedback : "解析参考") +
   (parameters.replan_period_s && parameters.replan_period_s!==.1 ? " · "+1000*parameters.replan_period_s+" ms" : "") +
   "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
 if (parameters.profile) {
   $("scenario").textContent+="　·　质心优先 #"+parameters.case;
   document.querySelector(".summary .head p").classList.add("legend");
-  document.querySelector(".summary .head p").textContent="* 单步上限 0.25 N·m，其余 0.5 N·m";
+  document.querySelector(".summary .head p").textContent=parameters.study ?
+    "位置噪声 σ = "+ +(parameters.position_sigma_rad*1e6).toPrecision(4)+" µrad" :
+    "* 单步上限 0.25 N·m，其余 0.5 N·m";
   const headers=document.querySelectorAll(".row.labels span");
-  headers[0].innerHTML="收敛率<br>s⁻¹";
+  headers[0].innerHTML=parameters.study ? "方案" : "收敛率<br>s⁻¹";
   headers[2].innerHTML="变化峰值<br>N·m";
   headers[3].innerHTML="变化 RMS<br>N·m";
 }
@@ -476,7 +483,11 @@ function draw() {
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
   if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
-  if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · α "+r.com_bias_alpha);
+  if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · "+
+    (r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));
+  if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
+  if (r.com_tracking_rate_per_s!=null) extra.push("质心响应 "+r.com_tracking_rate_per_s+" s⁻¹");
+  if (r.jerk_preview) extra.push("加加速度前馈");
   if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
   $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :
       (extra.join(" · ") || "拖动旋转视角");

@@ -975,7 +975,8 @@ def test_position_observer_requires_a_cap_and_excludes_velocity_differencing(sta
                        com_observer_gain=.25)
 
 
-def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypatch):
+@pytest.mark.parametrize("preview", [False, True])
+def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypatch, preview, tmp_path):
     pytest.importorskip("pinocchio")
     import compare_contact_observer as sweep
 
@@ -989,19 +990,71 @@ def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypat
         return original(backend, **options, steps=22)
 
     monkeypatch.setattr(sweep, "trial", short)
-    rows = list(sweep.compare(2, 1.e-6))
-    assert [r["profile"] for r in rows] == list(sweep.PROFILES)
+    page = tmp_path/"observer.html"
+    rows = list(sweep.compare(2, 1.e-6, preview=preview, html=page))
+    content = page.read_text(encoding="utf8").split('id="data">')[1].split("</script>")[0]
+    runs = json.loads(content)["runs"]
+    assert [r["report"] for r in runs] == rows
+    assert all(r["frames"][-1]["step"] == 22 for r in runs)
+    profiles = sweep.PREVIEW_PROFILES if preview else sweep.PROFILES
+    assert [r["profile"] for r in rows] == list(profiles)
     for row, (velocity, position) in zip(rows, samples, strict=True):
         np.testing.assert_array_equal(velocity, samples[0][0])
         np.testing.assert_array_equal(position, samples[0][1])
         assert row["completed_steps"] == 22 and row["replans"] == 2
         assert row["posture_excess_rad"] == 0.
         assert 0. < row["peak_position_noise_rad"] < 1.e-5
-        gain, fraction = sweep.PROFILES[row["profile"]]
-        assert row.get("com_observer_gain") == gain
-        assert row["periodic_velocity_feedback"] == fraction
-        if not fraction:
+        config = profiles[row["profile"]]
+        assert row.get("com_observer_gain") == config.gain
+        assert row["periodic_velocity_feedback"] == config.velocity_feedback
+        assert row["torque_step_weight"] == config.torque_weight
+        assert row.get("com_tracking_rate_per_s") == config.tracking_rate
+        assert row.get("jerk_preview", False) == config.jerk_preview
+        if not config.velocity_feedback:
             assert row["max_replan_velocity_jump_mm_s"] == pytest.approx(0., abs=1.e-9)
         json.dumps(row, allow_nan=False)
     with pytest.raises(ValueError, match="requires the mpc reference"):
         original("priority", steps=2, periodic_velocity_feedback=.1)
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_discrete_com_tracking_rate_changes_cost_only_and_reuses_velocity_gain(stance, kind):
+    robot, initial = stance
+    rate = 20.
+    extras = dict(com_radius=.01, com_rate=8.) if kind is TubeContactWBC else {}
+    observed = kind(*stance, com_tracking_rate=rate, com_observer_gain=.4, com_bias_limit=.2, **extras)
+    original = kind(*stance, **extras)
+    assert observed.com_tracking_rate == rate and original.com_tracking_rate is None
+    p = robot.terms(initial).com
+    first = observed.solve(initial, p, .005)
+    following = robot.integrate(initial, first.acceleration, .005)
+    v = following.v.copy()
+    v[0] += .002
+    state = DynamicsState(following.q, v, following.stamp)
+    terms = robot.terms(state)
+    target = p + [.002, -.001, 0.]
+    velocity = np.array([0., .003, .001])
+    for dt in (.005, .01):
+        # Repeated discrete eigenvalue under a constant command over dt.
+        pole = (2.-rate*dt)/(2.+rate*dt)
+        kp = (1.-pole)**2/dt**2
+        kd = (1.-pole**2)/dt+.5*dt*kp
+        old = original.formulate(state, target, dt, target_velocity=velocity).problem
+        new = observed.formulate(state, target, dt, target_velocity=velocity).problem
+        for key in ("constraint", "lower", "upper", "hessian"):
+            np.testing.assert_array_equal(getattr(new, key), getattr(old, key))
+        _, estimated, bias = observed._observer_state(state, terms)
+        correction = np.clip(bias+kd*(estimated-terms.com_velocity), -.2, .2)
+        assert .05 < abs(correction[0]) < .2
+        delta = ((kp-60.)*(target-terms.com)+(kd-16.)*(velocity-terms.com_velocity)-correction)
+        np.testing.assert_allclose((new.gradient-old.gradient)[:robot.nv],
+                                   -1000.*terms.com_jacobian.T @ delta, atol=1.e-9)
+        if kind is PriorityContactWBC:
+            _, rhs = observed.formulate_levels(state, target, dt, target_velocity=velocity)
+            np.testing.assert_allclose(rhs, kp*(target-terms.com)+kd*(velocity-terms.com_velocity)
+                                       -terms.com_drift-correction, atol=1.e-10)
+    for bad in (False, .0, -1., [8.], np.inf, np.nan):
+        with pytest.raises(ValueError, match="com_tracking_rate"):
+            kind(*stance, com_tracking_rate=bad, **extras)
+    with pytest.raises(ValueError, match="com_tracking_rate"):
+        kind(*stance, com_tracking_rate=201., **extras).formulate(initial, p, .01)

@@ -238,3 +238,33 @@ def test_periodic_velocity_feedback_defaults_to_position_fraction():
     for value in (-.01, 1.01, True, np.nan, np.inf, "1", [0.], 1j):
         with pytest.raises(ValueError, match="periodic_velocity_feedback"):
             CoMReferenceManager(planner(), periodic_velocity_feedback=value)
+
+
+def test_interval_jerk_preview_preserved_across_retry_and_validated(monkeypatch):
+    mpc = planner()
+    manager = CoMReferenceManager(mpc)
+    targets = np.zeros((mpc.horizon, 2))
+    jerks = np.tile([.1, -.2], (mpc.horizon, 1))
+    original = mpc.plan
+    calls = []
+
+    def plan(*args, **kwargs):
+        calls.append(kwargs.get("target_jerks"))
+        if len(calls) == 2:
+            raise RuntimeError("retry from measurement")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mpc, "plan", plan)
+    assert manager.update(measured(), desired(0.), .005, preview=lambda t: (targets, targets)).success
+    assert calls == [None]
+    update = manager.update(measured(.1), desired(.1), .005,
+                            preview=lambda t: (targets, targets, jerks))
+    assert update.success and manager.continuity_fallbacks == 1
+    assert len(calls) == 3
+    for received in calls[1:]:
+        np.testing.assert_array_equal(received, jerks)
+    for extra in ((jerks[:-1],), (jerks*np.nan,), (jerks, jerks)):
+        result = manager.update(measured(.2), desired(.2), .005, force=True,
+                                preview=lambda t: (targets, targets, *extra))
+        assert not result.success and "jerks" in result.detail
+        assert manager.plan is None and len(calls) == 3

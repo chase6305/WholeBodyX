@@ -83,6 +83,13 @@ class CoMPlan:
         return self.states[:, 0] - self.height / self.gravity * self.states[:, 2]
 
 
+def _jerk_targets(values, horizon):
+    values = np.asarray(values)
+    if values.shape != (horizon, 2) or values.dtype.kind not in "iuf":
+        raise ValueError("target jerks must be a real (horizon, 2) array")
+    return array(values, 2, "target jerks")
+
+
 class CoMPlanner(Protocol):
     horizon: int
     dt: float
@@ -371,7 +378,13 @@ class CoMPreviewMPC:
             self._interior_solves += 1
         return plan
 
-    def plan(self, position, velocity, acceleration, targets, stamp=0.0, *, target_velocities=None):
+    def plan(self, position, velocity, acceleration, targets, stamp=0.0, *,
+             target_velocities=None, target_jerks=None):
+        """Track planar knot targets and optional mean jerks in m/s³ over each interval.
+
+        A (horizon, 2) jerk reference shifts only the cost. Omitting it retains
+        the minimum-jerk penalty. All preview constraints remain in force.
+        """
         initial = array((position, velocity, acceleration), 2, "CoM state")
         targets = array(targets, 2, "CoM targets")
         if initial.shape != (3, 2) or targets.shape != (self.horizon, 2):
@@ -381,6 +394,8 @@ class CoMPreviewMPC:
             target_velocities = array(target_velocities, 2, "target velocities")
             if target_velocities.shape != targets.shape:
                 raise ValueError("target velocities must match horizon")
+        if target_jerks is not None:
+            target_jerks = _jerk_targets(target_jerks, self.horizon)
         nominal = self.state_start @ initial
         # Apply scalar weights to vectors, avoiding scaled copies of both maps.
         gradient = 1000 * (self.position_map.T @ (nominal[:, 0] - targets).ravel())
@@ -388,6 +403,8 @@ class CoMPreviewMPC:
         if target_velocities is not None:
             velocity_error = velocity_error - target_velocities
         gradient += 10 * (self.velocity_map.T @ velocity_error.ravel())
+        if target_jerks is not None:
+            gradient -= 0.01 * target_jerks.ravel()
         # Fill fresh vectors in the row order of _prepare. A custom solver
         # may retain the problem after this call, so never reuse its buffers.
         support = (self.z_start @ initial) @ self.normals.T

@@ -8,7 +8,7 @@ from scipy.linalg import qr
 
 from ._contact_qp import ACTIVE_TOLERANCE, constraint_violation
 from .constrained_wbc import _find_feasible, _Infeasible
-from .dynamics import (ContactWBC, _COM_VELOCITY_GAIN, _forward_full_rank_solution,
+from .dynamics import (ContactWBC, _forward_full_rank_solution,
                        _forward_system, _FORWARD_RANK_CUTOFF)
 from .qp import QPResult, _immutable, _real_qp_array
 from .task_wbc import _fit
@@ -230,6 +230,9 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight penalizes squared changes in the weighted objective.
     Both use the last successful solve. The first command after reset
     uses initial_torque if supplied and omits both terms otherwise.
+    com_tracking_rate sets a repeated discrete pole for the nominal CoM
+    tracking error in 1/s, with rate * dt <= 2. Omitting it preserves the
+    original position and velocity gains of 60 and 16.
     com_bias_limit enables one-step CoM acceleration bias compensation,
     clipped per world axis in m/s². com_bias_alpha sets the fraction of
     the latest residual used in each update. Alternatively, com_observer_gain
@@ -243,7 +246,8 @@ class RobustContactWBC(ContactWBC):
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
                  posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
-                 com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None):
+                 com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
+                 com_tracking_rate=None):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
@@ -285,6 +289,8 @@ class RobustContactWBC(ContactWBC):
             self._com_bias_limit = _radius(com_bias_limit, 3, "com_bias_limit")
             if not np.isfinite(self._com_bias_limit).all():
                 raise ValueError("com_bias_limit must be finite")
+        self._com_tracking_rate = (None if com_tracking_rate is None
+                                   else _rate(com_tracking_rate, "com_tracking_rate"))
         self._com_observer_gain = None
         if com_observer_gain is not None:
             gain = _rate(com_observer_gain, "com_observer_gain")
@@ -298,6 +304,7 @@ class RobustContactWBC(ContactWBC):
         self._initial_torque = self._last_torque = initial_torque
         self._last_gradient = None
 
+    com_tracking_rate = property(lambda self: self._com_tracking_rate)
     com_observer_gain = property(lambda self: self._com_observer_gain)
     com_bias_alpha = property(lambda self: self._com_bias_alpha)
     com_bias_limit = property(lambda self: self._com_bias_limit)
@@ -331,11 +338,16 @@ class RobustContactWBC(ContactWBC):
                 position + dt*(velocity + .5*dt*actual), velocity + dt*actual, bias
             )
 
-    def _com_task_target(self, state, terms, target):
+    def _com_task_gains(self, dt):
+        if self.com_tracking_rate is None:
+            return super()._com_task_gains(dt)
+        return _contraction_gains(self.com_tracking_rate, dt, "com_tracking_rate")
+
+    def _com_task_target(self, state, terms, target, kd):
         if self.com_observer_gain is not None:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
                 _, velocity, bias = self._observer_state(state, terms)
-                correction = bias + _COM_VELOCITY_GAIN*(velocity-terms.com_velocity)
+                correction = bias + kd*(velocity-terms.com_velocity)
                 return target - np.clip(correction, -self.com_bias_limit, self.com_bias_limit)
         if self._motion_sample is None:
             return target
@@ -522,13 +534,15 @@ class TubeContactWBC(RobustContactWBC):
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
                  force_basis=None, posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
-                 com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None):
+                 com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
+                 com_tracking_rate=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
-                         com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain)
+                         com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
+                         com_tracking_rate=com_tracking_rate)
         self._com_radius = _radius(com_radius, 3, "com_radius")
         self._com_rate = _rate(com_rate, "com_rate")
 

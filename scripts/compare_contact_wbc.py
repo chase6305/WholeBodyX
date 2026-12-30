@@ -105,11 +105,14 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
           torque_step_limit=None, torque_step_weight=0.,
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
-          com_observer_gain=None, contact_reserve=None, periodic_feedback=1.,
+          com_observer_gain=None, com_tracking_rate=None, jerk_preview=False,
+          contact_reserve=None, periodic_feedback=1.,
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
           joint_velocity_noise=None, joint_position_noise=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
+    if jerk_preview and reference != "mpc":
+        raise ValueError("jerk_preview requires the mpc reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ValueError("steps must be positive")
     if torque_step_limit is not None and (not np.isfinite(torque_step_limit) or torque_step_limit < 0.):
@@ -198,7 +201,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                           posture_rate=posture_rate, joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
                           torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
-                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain, **extras)
+                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
+                          com_tracking_rate=com_tracking_rate, **extras)
     if contact_reserve is not None:
         controller.contact_reserve = contact_reserve
     driver = plant
@@ -208,6 +212,15 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     loop.reset()
     requested = None
     position_jump = velocity_jump = 0.
+
+    def preview_with_jerk(stamps):
+        # Use only the prescribed reference, including its value at the start
+        # of the first interval. No simulated or measured acceleration enters.
+        derivatives = [demo.target_derivatives(t) for t in stamps]
+        positions = np.array([demo.target(t)[:2] for t in stamps])
+        velocities = np.array([v[:2] for v, _ in derivatives])
+        accelerations = np.array([requested.acceleration[:2]] + [a[:2] for _, a in derivatives])
+        return positions, velocities, np.diff(accelerations, axis=0)/demo.planner.dt
 
     def desired(state):
         nonlocal requested, position_jump, velocity_jump
@@ -220,7 +233,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                terms.com_jacobian @ plant.acceleration + terms.com_drift)
         measured = CoMState(terms.com, terms.com_velocity, acc, state.stamp)
         previous = demo.reference_manager.plan
-        update = demo.reference_manager.update(measured, requested, dt, preview=demo._preview_com)
+        preview = preview_with_jerk if jerk_preview else demo._preview_com
+        update = demo.reference_manager.update(measured, requested, dt, preview=preview)
         if not update.success:
             raise RuntimeError(update.detail)
         requested = update.reference
@@ -244,6 +258,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if jerk_preview:
+        results["jerk_preview"] = True
+    if backend != "weighted" and com_tracking_rate is not None:
+        results["com_tracking_rate_per_s"] = controller.com_tracking_rate
     if backend != "weighted" and com_observer_gain is not None:
         results["com_observer_gain"] = controller.com_observer_gain
     if backend != "weighted" and joint_velocity_error is not None:
@@ -391,6 +409,10 @@ if __name__ == "__main__":
                         help="per-axis cap in m/s² on measured acceleration bias compensation, except weighted")
     parser.add_argument("--com-bias-alpha", type=float, default=1.,
                         help="weight of the latest measured residual, requires --com-bias-limit")
+    parser.add_argument("--jerk-preview", action="store_true",
+                        help="track interval-average reference jerk in the MPC cost")
+    parser.add_argument("--com-tracking-rate", type=float,
+                        help="discrete nominal CoM response rate in 1/s, except weighted")
     parser.add_argument("--com-observer-gain", type=float,
                         help="position observer in (0,1], requires --com-bias-limit and default alpha")
     parser.add_argument("--contact-reserve", type=float, help="shrink contact cones by a fraction in [0, .75]")

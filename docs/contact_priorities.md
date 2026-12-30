@@ -357,6 +357,65 @@ done
 这些结果限于给定模型、扰动和采样周期。高斯噪声没有确定上界，设置的速度裕量
 不构成对测量误差或实机约束的保证。
 
+### 同时调整 MPC 加加速度目标和 WBC 跟踪速度
+
+`com_tracking_rate` 控制名义质心任务的反馈增益，单位 s⁻¹。与姿态边界的
+`posture_rate` 和误差带的 `com_rate` 分开设置。省略时沿用 $K_p=60$、$K_d=16$。
+指定正数 $r$ 时，令 $h$ 为**当前**控制周期，要求 $rh\le2$。每步使用
+
+$$
+B=1+rh/2,\qquad K_p=(r/B)^2,\qquad K_d=(r/B)(1+1/B).
+$$
+
+对于无约束、区间内相对加速度恒定且能精确执行指令的离散双积分器，
+两个闭环极点均为 $(1-rh/2)/(1+rh/2)$。这也给出了参数的直观含义。
+位置观测器总修正量中的速度系数随之从 16 变为 $K_d$。反馈增益不改变物理约束，
+也不保证接触切换、饱和或测量异常时能达到名义响应。
+
+`--jerk-preview` 让 MPC 跟踪目标轨迹每个区间的平均加加速度。
+它由相邻目标加速度之差除以 MPC 步长得到，详见[预览接口](execution.md#跟踪区间加加速度)。
+以下示例使用 100 ms 规划步长和 5 ms 控制周期。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_wbc.py --backend priority --reference mpc \
+  --amplitude .05 --posture-radius .5 --posture-rate 8 --joint-rate left_knee_joint 3 \
+  --joint-rate right_knee_joint 3 --contact-reserve .25 --budget 1 5 3 --joint-velocity-error .015 \
+  --torque-step-limit .5 --torque-step-weight 8 --periodic-feedback .1 --periodic-velocity-feedback 0 \
+  --com-bias-limit .2 --com-observer-gain .4 --com-tracking-rate 32 --jerk-preview
+
+for sigma in 1e-6 1e-5; do
+  uv run --extra urdf python scripts/compare_contact_observer.py --all --preview --position-sigma "$sigma" > "preview-$sigma.jsonl"
+done
+```
+
+第二条命令为每档噪声重放另外 96 个场景，采用上一节的噪声模型、速度裕量和约束。
+同一场景内七组输入共用推力和测量噪声。每格仍为质心 RMS 均值（mm）和
+力矩变化 RMS 均值（N·m）。`difference` 为速度差分和 0.1 周期速度反馈，
+其他组均用位置观测器和零周期速度反馈。
+
+| 方案 | 观测增益 | 前馈 | 响应率 s⁻¹ | 力矩变化权重 | 1 µrad | 10 µrad |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: |
+| difference | — | 否 | 默认 | 0.1 | 0.04671 / 0.13841 | 0.04672 / 0.13840 |
+| combined | 0.4 | 否 | 默认 | 0.1 | 0.01919 / 0.13987 | 0.01922 / 0.18493 |
+| jerk_only | 0.4 | 是 | 默认 | 0.1 | 0.01615 / 0.14003 | 0.01619 / 0.18498 |
+| rate_only | 0.4 | 否 | 32 | 0.1 | 0.01521 / 0.14325 | 0.01525 / 0.29159 |
+| jerk_rate | 0.4 | 是 | 32 | 0.1 | 0.00771 / 0.14358 | 0.00778 / 0.29157 |
+| smooth | 0.4 | 是 | 32 | 8 | 0.00773 / 0.13675 | 0.00777 / 0.22273 |
+| quiet | 0.22 | 是 | 32 | 16 | 0.01034 / 0.13500 | 0.01035 / 0.14196 |
+
+这 1,344 次仿真均完成 1,600 步。比较 `combined`、`jerk_only`、`rate_only` 和
+`jerk_rate` 可分别观察前馈、反馈和两者组合的效果。在 1 µrad 下，
+`smooth` 相对 `difference` 的误差均值下降 83.5%，力矩变化均值下降 1.2%。
+在 10 µrad 下，`smooth` 仍保持较小的质心误差，但力矩变化均值上升约 61%。
+`quiet` 把增幅降至 2.6%，此时误差均值仍下降约 77.8%。
+两组同时改变了观测增益与平滑权重，无法将二者的差异归因于单一参数。
+
+选取单个场景时，加上 `--html` 可以逐帧查看仿真姿态、足底法向力、质心误差和各关节力矩变化。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_observer.py --preview --case 2 --position-sigma 1e-5 --html build/observer.html
+```
+
 ## 如何设置质心误差带
 
 `TubeContactWBC` 的 `com_radius` 单位为 m，可以是标量，也可以是三个世界坐标轴的独立半径。

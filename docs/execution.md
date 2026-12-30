@@ -367,6 +367,31 @@ uv run --extra urdf python examples/python/torque_control.py --csv /tmp/torque.c
 重试一次。刷新失败时清除旧参考，不延长或重新标记旧计划的时间。
 应用更换运动目标时可显式 `invalidate()`；连续目标变化本身不强制每个控制周期重规划。
 
+### 跟踪区间加加速度
+
+`CoMPreviewMPC.plan(..., target_jerks=J)` 可指定未来每个区间的目标加加速度（jerk）。
+`J` 是形状为 `(horizon, 2)` 的有限实数数组，单位 m/s³，列依次为世界系 x、y。
+位置、速度目标对应区间末端，`J[i]` 对应到达该点之前的整个区间。
+省略时保留最小化 jerk 幅值的原代价。传入后，原来的 jerk 二次项改为
+$0.01 \sum_i \lVert j_i-J_i\rVert^2$（略去与其他项共享的常数因子）。
+只有目标函数的一次项发生变化。速度、加速度、jerk、ZMP 和终端捕获点约束仍然生效。
+
+`CoMReferenceManager` 的预览回调可以返回第三个数组。下例中的 `trajectory(t)`
+给出同一目标运动在时刻 `t` 的平面位置、速度、加速度。首个区间的差分从当前目标
+加速度开始。当前测量或旧计划的加速度仍用于初始化规划状态。
+
+```python
+def preview(stamps):
+    positions, velocities, accelerations = map(np.asarray, zip(*(trajectory(t) for t in stamps)))
+    knots = np.vstack((desired.acceleration[:2], accelerations))
+    return positions, velocities, np.diff(knots, axis=0) / planner.dt
+
+update = manager.update(measured, desired, control_dt, preview=preview)
+```
+
+第三个数组要求规划器的 `plan` 接受 `target_jerks` 关键字。只返回位置和速度时，
+管理器沿用原来的调用方式。加速度连续性重试会复用同一份预览数据。
+
 ### 质心预览的周期反馈
 
 `CoMReferenceManager(planner, periodic_feedback=1.)` 默认按测量值重规划。

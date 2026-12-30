@@ -31,7 +31,6 @@ from .dynamics_types import (
 from .types import positive
 
 
-_COM_VELOCITY_GAIN = 16.0
 _PHYSICAL_TOLERANCE = 1e-5
 _OSQP_MAX_ITERATIONS = 30000
 _OSQP_WORKING_SET_ITERATIONS = 600
@@ -376,13 +375,14 @@ class ContactWBC:
         hessian = self._hessian_template.copy()
         gradient = np.zeros(decision_count)
 
+        kp, kd = self._com_task_gains(dt)
         desired_com_acceleration = (
             target_acceleration
-            + 60 * (target_com - com)
-            + _COM_VELOCITY_GAIN * (target_velocity - com_velocity)
+            + kp * (target_com - com)
+            + kd * (target_velocity - com_velocity)
             - com_drift
         )
-        desired_com_acceleration = self._com_task_target(state, terms, desired_com_acceleration)
+        desired_com_acceleration = self._com_task_target(state, terms, desired_com_acceleration, kd)
         hessian[:nv, :nv] += 1000.0 * com_jacobian.T @ com_jacobian
         gradient[:nv] -= 1000.0 * com_jacobian.T @ desired_com_acceleration
         posture = robot.pin.difference(robot.model, state.q, self.nominal)
@@ -460,7 +460,10 @@ class ContactWBC:
         v = state.v[6:]
         return v, v
 
-    def _com_task_target(self, state, terms, target):
+    def _com_task_gains(self, dt):
+        return 60., 16.
+
+    def _com_task_target(self, state, terms, target, kd):
         """Adjust the nominal task only, preserving the physical reference for hard bounds."""
         return target
 
