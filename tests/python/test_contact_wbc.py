@@ -1297,7 +1297,14 @@ def test_tube_comparison_pairs_cycles_and_measures_simulated_errors(monkeypatch,
         assert 0. < row["rms_measured_velocity_error_rad_s"] <= row["peak_measured_velocity_error_rad_s"]
         for values, last in zip(pair, pairs[-1], strict=True):
             np.testing.assert_array_equal(values, last)
-    for bad in (dict(fusion=0), dict(fusion=100, margins=True), dict(fusion=10, sensors=10)):
+    transfer = list(study.compare(2, cycles=2, transfer=True))
+    assert [r["profile"] for r in transfer] == list(study.TRANSFER)
+    assert [r["com_reference_alpha"] for r in transfer] == [1., .2, .4, 1.]
+    assert [r["replans"] for r in transfer] == [2, 2, 2, 6]
+    for r in transfer:
+        assert r["case"] == 386 and r["encoder_fusion"]
+        assert (1.-r["periodic_feedback"])**(.1/r["replan_period_s"]) == pytest.approx(.9)
+    for bad in (dict(transfer=True, fusion=10), dict(fusion=0), dict(fusion=100, margins=True), dict(fusion=10, sensors=10)):
         with pytest.raises(ValueError):
             list(study.compare(2, **bad))
 
@@ -1351,3 +1358,51 @@ def test_measurement_kinematics_match_full_terms_and_own_snapshots(stance):
     jacobian_only, skipped = robot.contact_kinematics(state, poses=False)
     np.testing.assert_array_equal(jacobian_only, jacobian)
     assert skipped is None
+
+
+def test_soft_position_transfer_preserves_tube_and_commits_only_after_success(stance, monkeypatch):
+    robot, state = stance
+    dt, alpha = .005, .2
+    position = robot.terms(state).com
+    velocity = np.array([.002, -.001, 0.])
+    acceleration = np.array([-.02, .01, 0.])
+    options = dict(com_radius=.004, com_rate=8.)
+    smooth = TubeContactWBC(robot, state, com_reference_alpha=alpha, **options)
+    plain = TubeContactWBC(robot, state, **options)
+    smooth.solve(state, position.tolist(), dt, target_velocity=velocity.tolist(),
+                 target_acceleration=acceleration.tolist())
+    predicted = position+dt*(velocity+.5*dt*acceleration)
+    at_step = DynamicsState(state.q, state.v, dt)
+    target = predicted + np.array([.0001, .0002, -.0001])
+    raw = plain.formulate(at_step, target, dt)
+    blended = smooth.formulate(at_step, target, dt)
+    for key in ("hessian", "constraint", "lower", "upper"):
+        np.testing.assert_array_equal(getattr(blended.problem, key), getattr(raw.problem, key))
+    change = blended.problem.gradient-raw.problem.gradient
+    kp, _ = smooth._com_task_gains(dt)
+    expected = 1000.*kp*(1.-alpha)*raw.terms.com_jacobian.T @ (target-predicted)
+    np.testing.assert_allclose(change[:robot.nv], expected, atol=1.e-12)
+    np.testing.assert_array_equal(change[robot.nv:], 0.)
+
+    def fail(*args):
+        raise RuntimeError("rejected command")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(smooth, "_solve_formulation", fail)
+        with pytest.raises(RuntimeError, match="rejected"):
+            smooth.solve(at_step, predicted, dt)
+    np.testing.assert_array_equal(smooth.formulate(at_step, target, dt).problem.gradient,
+                                  blended.problem.gradient)
+
+    def immediate(current, goal):
+        np.testing.assert_array_equal(smooth.formulate(current, goal, dt).problem.gradient,
+                                      plain.formulate(current, goal, dt).problem.gradient)
+
+    immediate(DynamicsState(state.q, state.v, 2*dt), target)
+    immediate(at_step, target+[0., .01, 0.])
+    immediate(at_step, predicted)
+    smooth.reset()
+    immediate(at_step, target)
+    for bad in (True, 0., [-1.], 1.001, np.nan, np.inf):
+        with pytest.raises(ValueError, match="com_reference_alpha"):
+            TubeContactWBC(robot, state, com_reference_alpha=bad, **options)

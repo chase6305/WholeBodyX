@@ -396,7 +396,7 @@ class ContactWBC:
         kp, kd = self._com_task_gains(dt)
         desired_com_acceleration = (
             target_acceleration
-            + kp * (target_com - com)
+            + kp * (self._com_task_position(state, target_com) - com)
             + kd * (target_velocity - com_velocity)
             - com_drift
         )
@@ -480,6 +480,10 @@ class ContactWBC:
 
     def _com_task_gains(self, dt):
         return 60., 16.
+
+    def _com_task_position(self, state, position):
+        """Return the soft task position without moving any physical constraints."""
+        return position
 
     def _com_task_target(self, state, terms, target, kd):
         """Adjust the nominal task only, preserving the physical reference for hard bounds."""

@@ -708,6 +708,11 @@ class TubeContactWBC(RobustContactWBC):
     if both e and z = e + e_dot/com_rate are inside, the next e and z remain
     inside. For initial errors outside, the constraints drive them back.
     This is a one-step local model, re-evaluated at each measurement.
+
+    With com_reference_alpha in (0, 1], blend only the position used by
+    the soft CoM acceleration task with its extrapolated previous target.
+    The default 1 tracks immediately. Hard tube bounds, load sharing and
+    velocity/acceleration feedforward always use the supplied reference.
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8., com_decay_rate=None,
@@ -716,7 +721,7 @@ class TubeContactWBC(RobustContactWBC):
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
-                 projection_solver="python"):
+                 projection_solver="python", com_reference_alpha=1.):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          posture_decay_rate=posture_decay_rate, joint_velocity_error=joint_velocity_error,
@@ -730,9 +735,46 @@ class TubeContactWBC(RobustContactWBC):
         self._com_decay_rate = (None if com_decay_rate is None else
                                 _rate(com_decay_rate, "com_decay_rate"))
 
+        self._com_reference_alpha = _rate(com_reference_alpha, "com_reference_alpha")
+        if self._com_reference_alpha > 1.:
+            raise ValueError("com_reference_alpha must be in (0, 1]")
+        self._next_reference = None
+
+    com_reference_alpha = property(lambda self: self._com_reference_alpha)
     com_radius = property(lambda self: self._com_radius)
     com_rate = property(lambda self: self._com_rate)
     com_decay_rate = property(lambda self: self._com_decay_rate)
+
+    def reset(self):
+        super().reset()
+        self._next_reference = None
+
+    def _com_task_position(self, state, position):
+        if self._next_reference is None:
+            return position
+        end, dt, predicted = self._next_reference
+        if abs(state.stamp-end) > min(4*ulp(end), 1.e-6*dt):
+            return position
+        # Reacquire immediately on a large change of goal.
+        delta = predicted-position
+        if np.any(np.abs(delta) > self.com_radius):
+            return position
+        return position + (1.-self.com_reference_alpha)*delta
+
+    def solve(self, state, target_com, dt=.005, *, target_velocity=None, target_acceleration=None):
+        if self.com_reference_alpha == 1.:
+            return super().solve(state, target_com, dt, target_velocity=target_velocity,
+                                 target_acceleration=target_acceleration)
+        formulation = self.formulate(state, target_com, dt, target_velocity=target_velocity,
+                                     target_acceleration=target_acceleration)
+        position = self._com_task_position(state, np.asarray(target_com, dtype=float))
+        velocity = 0. if target_velocity is None else np.asarray(target_velocity, dtype=float)
+        acceleration = 0. if target_acceleration is None else np.asarray(target_acceleration, dtype=float)
+        with np.errstate(over="raise", invalid="raise"):
+            predicted = position + dt*(velocity + .5*dt*acceleration)
+        result = self._solve_formulation(state, dt, formulation)
+        self._next_reference = (result.command.valid_until, float(dt), predicted)
+        return result
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         position, velocity, acceleration = reference

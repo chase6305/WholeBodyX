@@ -26,6 +26,7 @@ class Profile:
     period: float = .1
     position_damping: float | None = None
     fusion: bool = False
+    reference_alpha: float = 1.
 
 
 PROFILES = {
@@ -70,14 +71,20 @@ FUSION = {
     "wide48": MARGINS["wide48"],
     "fused48": replace(MARGINS["wide48"], fusion=True),
 }
+TRANSFER = {
+    "fused48": FUSION["fused48"],
+    "blend20": replace(FUSION["fused48"], reference_alpha=.2),
+    "blend40": replace(FUSION["fused48"], reference_alpha=.4),
+    "fast10": replace(FUSION["fused48"], period=.01),
+}
 CASES = 96
 
 
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
-            projection_solver="python", html=None, margins=False, fusion=None):
+            projection_solver="python", html=None, margins=False, fusion=None, transfer=False):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
-    if sum((validation, clean, tracking, sensors is not None, margins, fusion is not None)) > 1:
+    if sum((validation, clean, tracking, sensors is not None, margins, fusion is not None, transfer)) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
         raise ValueError("sensors must be 10, 25, 50 or 100 µrad")
@@ -86,6 +93,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             raise ValueError("fusion must be 10, 100 or 200 µrad")
         index += 3*CASES
         sensors = fusion
+    if transfer:
+        index += 4*CASES
+        sensors = 100
     if margins:
         # Use a separate range of force and sensor seeds for the
         # single-cycle margin comparison.
@@ -97,6 +107,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             profiles = MARGINS
         elif fusion is not None:
             profiles = FUSION
+        elif transfer:
+            profiles = TRANSFER
         force_seed, position_seed = 243107, 314251
     elif validation:
         profiles, force_seed, position_seed = VALIDATION, 952301, 862057
@@ -124,7 +136,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             continue
         frames = [] if html is not None else None
         # Match the fraction of a fixed position error left after 100 ms.
-        feedback = .1 if config.period == .1 else 1.-np.sqrt(.9)
+        feedback = .1 if config.period == .1 else 1.-.9**(config.period/.1)
         encoder = None
         if config.fusion:
             # Match the stationary rate noise and one-step correlation in scenario().
@@ -139,7 +151,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             torque_step_limit=.5, torque_step_weight=3., projection_start="crossed",
             projection_solver=projection_solver, contact_reserve=config.reserve,
             joint_velocity_error=None if clean else config.velocity_error,
-            encoder_filter=encoder, contact_velocity_damping=config.damping,
+            encoder_filter=encoder, com_reference_alpha=config.reference_alpha,
+            contact_velocity_damping=config.damping,
             contact_position_damping=config.position_damping,
             posture_decay_rate=config.posture_decay, com_decay_rate=config.com_decay, frames=frames,
         )
@@ -150,6 +163,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             row["study"] = "tube_tracking"
         if fusion is not None:
             row.update(study="encoder_fusion", encoder_fusion=config.fusion)
+        if transfer:
+            row.update(study="reference_transfer", encoder_fusion=True)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
         yield row
@@ -167,6 +182,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--transfer", action="store_true",
+                         help="compare soft reference blending with 10 ms replanning, case IDs 384..479")
     dataset.add_argument("--fusion", type=int, choices=(10, 100, 200),
                          help="compare encoder fusion at this position sigma in µrad, case IDs 288..383")
     dataset.add_argument("--sensors", type=int, choices=(10, 25, 50, 100),
@@ -183,5 +200,5 @@ if __name__ == "__main__":
     for case in range(CASES) if args.all else (args.case,):
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
-                              projection_solver=args.projection_solver, html=args.html):
+                              transfer=args.transfer, projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)
