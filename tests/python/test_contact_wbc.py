@@ -1449,8 +1449,11 @@ def test_vectorized_preview_tracks_scalar_derivatives_and_initial_acceleration(s
 
 
 def test_jerk_preview_preserves_custom_target_callbacks():
-    from compare_contact_wbc import DynamicsDemo, URDF
-    demo = DynamicsDemo(URDF, controller="mpc")
+    from types import SimpleNamespace
+    from compare_contact_wbc import DynamicsDemo
+
+    # The custom preview needs only the sampling period and the two callbacks.
+    demo = SimpleNamespace(planner=SimpleNamespace(dt=.02))
     stamps = demo.planner.dt*np.arange(1, 6)
     calls = []
     demo.target = lambda t: np.array([t**3, -t, .9])
@@ -1460,7 +1463,7 @@ def test_jerk_preview_preserves_custom_target_callbacks():
         return np.array([3*t*t, -1., 0.]), np.array([6*t, 0., 0.])
 
     demo.target_derivatives = derivatives
-    pos, vel, jerk = demo._preview_com_with_jerk(stamps, initial_acceleration=np.zeros(3))
+    pos, vel, jerk = DynamicsDemo._preview_com_with_jerk(demo, stamps, initial_acceleration=np.zeros(3))
     np.testing.assert_array_equal(calls, stamps)
     np.testing.assert_allclose(pos, np.column_stack((stamps**3, -stamps)))
     np.testing.assert_allclose(vel, np.column_stack((3*stamps**2, -np.ones(5))))
