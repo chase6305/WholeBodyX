@@ -137,6 +137,23 @@ JITTER = {
     "discard4": replace(PACKET_BASE, innovation_limit=4.),
     "replay4": replace(PACKET_BASE, innovation_limit=4.),
 }
+SENSING = {"sync": PACKET_BASE, "lag": LAG_WEIGHTS["step45"], "jitter": JITTER["replay4"]}
+
+
+def coordinated_profiles(mode):
+    """Factorial comparison of tracking trigger and soft WBC reference."""
+    if mode not in SENSING:
+        raise ValueError("coordinated must be sync, lag or jitter")
+    base = SENSING[mode]
+    drift = replace(base, early_error=.0001, early_mode="drift")
+    return {
+        "absolute": base,
+        "incremental": drift,
+        "softAbsolute": replace(base, reference_alpha=.4),
+        "softDrift": replace(drift, reference_alpha=.4),
+    }
+
+
 SPIKES = {
     "early500": ADAPTIVE["early500"],
     "clip4": replace(ADAPTIVE["early500"], innovation_limit=4.),
@@ -239,12 +256,12 @@ def observed_excesses(row):
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
             delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
-            lag_weights=None, curvature=False, jitter=False, drift=False, selected=None):
+            lag_weights=None, curvature=False, jitter=False, drift=False, coordinated=None, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
                transfer, delay is not None, adaptive, delay_validation, spikes, multirate,
-               lag_weights is not None, curvature, jitter, drift)
+               lag_weights is not None, curvature, jitter, drift, coordinated is not None)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -258,7 +275,14 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if drift:
+    if coordinated is not None:
+        profiles = coordinated_profiles(coordinated)
+        block, sensors, study = 15, 100, "coordinated_"+coordinated
+        # Cases 2, 14, ..., 86 cover the eight force-box corners.
+        force_seed, position_seed = 924537, 514298
+        jitter = coordinated == "jitter"
+        delay = 10 if coordinated == "lag" else None
+    elif drift:
         block, profiles, sensors, study = 14, DRIFT, 100, "replan_drift"
         force_seed, position_seed = 649078, 251737
     elif jitter:
@@ -365,11 +389,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row.update(case=index, study=study, profile=name, cycles=cycles, position_sigma_rad=sigma,
                    validation=validation,
                    peak_velocity_noise_rad_s=0. if clean else float(np.max(abs(velocity))))
-        if fusion is not None or transfer or delay is not None or adaptive or spikes or multirate or jitter or drift:
+        if block >= 3:
             row["encoder_fusion"] = config.fusion
         if multirate:
             row["position_stride"] = config.position_stride
-        if delay_validation or lag_weights is not None or curvature:
+        if delay_validation or lag_weights is not None or curvature or coordinated is not None:
             row["filter_position_sigma_rad"] = sigma*config.sigma_scale
         if lag is not None:
             row["position_lag_steps"] = lag
@@ -399,6 +423,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--coordinated", choices=tuple(SENSING),
+                         help="pair MPC error triggers with WBC reference blending, cases 1440..1535")
     dataset.add_argument("--drift", action="store_true",
                          help="compare absolute and incremental MPC tracking error, cases 1344..1439")
     dataset.add_argument("--jitter", action="store_true",
@@ -439,6 +465,7 @@ if __name__ == "__main__":
                               transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
                               delay_validation=args.delay_validation, spikes=args.spikes,
                               jitter=args.jitter, curvature=args.curvature, drift=args.drift,
-                              multirate=args.multirate, lag_weights=args.lag_weights, selected=args.profile,
+                              multirate=args.multirate, lag_weights=args.lag_weights,
+                              coordinated=args.coordinated, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

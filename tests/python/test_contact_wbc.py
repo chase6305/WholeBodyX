@@ -1732,3 +1732,29 @@ def test_new_feedback_studies_keep_disturbance_inputs_paired(mode, first, monkey
             np.testing.assert_array_equal(schedule, calls[0]["encoder_filter"].schedule)
     else:
         assert [c["early_replan_mode"] for c in calls] == ["absolute", "drift", "drift", "drift"]
+
+
+def test_coordinated_study_changes_only_the_intended_feedback_factors(monkeypatch):
+    import compare_contact_tube as study
+    calls = []
+
+    def record(backend, **options):
+        calls.append(options)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    for mode in ("sync", "lag", "jitter"):
+        rows = list(study.compare(2, coordinated=mode))
+        assert [r["profile"] for r in rows] == ["absolute", "incremental", "softAbsolute", "softDrift"]
+        assert all(r["case"] == 1442 and r["study"] == "coordinated_"+mode for r in rows)
+        assert all(r["filter_position_sigma_rad"] == pytest.approx(.0002 if mode == "lag" else .0001)
+                   for r in rows)
+        assert [c["early_replan_mode"] for c in calls[-4:]] == ["absolute", "drift"]*2
+        assert [c["early_replan_error"] for c in calls[-4:]] == [.0005, .0001]*2
+        assert [c["com_reference_alpha"] for c in calls[-4:]] == [1., 1., .4, .4]
+        assert all(c["contact_reserve"] == .045 and c["torque_step_weight"] == 1. for c in calls)
+    for c in calls[1:]:
+        np.testing.assert_array_equal(c["push"], calls[0]["push"])
+        np.testing.assert_array_equal(c["joint_velocity_noise"], calls[0]["joint_velocity_noise"])
+    with pytest.raises(ValueError, match="only one"):
+        list(study.compare(2, coordinated="lag", drift=True))
