@@ -206,11 +206,11 @@ def _projection_fit(solver):
     if not callable(kernel):
         raise ImportError("Rebuild wholebodyx-native with contact projection support")
 
-    def fit(a, b, c, d, *, initial_active=()):
-        result = kernel(a, b, c, d, initial_active)
+    def fit(a, b, c, d, *, initial_active=(), binding_atol=1.e-9):
+        result = kernel(a, b, c, d, initial_active, binding_atol)
         if result is None:
             # Ambiguous rank or residual. Repeat with the original SVD path.
-            return _fit(a, b, c, d, initial_active=initial_active)
+            return _fit(a, b, c, d, initial_active=initial_active, binding_atol=binding_atol)
         return result
 
     return fit
@@ -252,7 +252,11 @@ def _project_contact(scaled, task, target, warm=None, *, fit=_fit):
         slack = room-faces @ position
         step, count, binding = fit(
             primary, target-task @ (origin+basis @ position), faces, slack,
-            initial_active=() if warm is None else _tight_faces(faces, slack)
+            initial_active=() if warm is None else _tight_faces(faces, slack),
+            # Small positive duals can be significant at the CoM task
+            # scale. Preserve them down to the absolute release tolerance
+            # so their normals do not reappear as roundoff-sized blockers.
+            binding_atol=1.e-11,
         )
         position += step
         iterations += count

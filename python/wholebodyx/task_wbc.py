@@ -49,7 +49,7 @@ def _scaled(jacobian, target, scale):
     return matrix / size, (target * scale) / size
 
 
-def _fit(a, b, c, d, *, resolution=0., initial_active=()):
+def _fit(a, b, c, d, *, resolution=0., initial_active=(), binding_atol=1.e-9):
     """Minimize ||a x - b|| with c x <= d, starting at feasible x = 0.
 
     Each iteration works on the face of the current blocking inequalities.
@@ -112,7 +112,7 @@ def _fit(a, b, c, d, *, resolution=0., initial_active=()):
             raise ArithmeticError("working-set residual exceeded tolerance")
         binding = []
         if k:
-            threshold = 1e-9 * max(1., np.max(np.abs(multipliers)))
+            threshold = max(binding_atol, 1.e-9*np.max(np.abs(multipliers)))
             binding = [row for row, value in zip(active, multipliers) if value > threshold]
         return x, iteration, binding
     raise ArithmeticError("working-set iteration limit")

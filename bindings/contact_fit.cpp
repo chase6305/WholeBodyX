@@ -33,11 +33,14 @@ bool full_rank(const Matrix& qr, double tol) {
 }
 
 py::object contact_fit(const Matrix& a, const Vector& b, const Matrix& c, const Vector& d,
-                       std::vector<Index> active) {
+                       std::vector<Index> active, double binding_atol) {
   const Index n = a.cols(), m = c.rows();
   if (a.rows() == 0 || a.rows() != b.size() || c.cols() != n || d.size() != m ||
       !a.allFinite() || !b.allFinite() || !c.allFinite() || !d.allFinite()) {
     throw py::value_error("expected finite, compatible contact fit arrays");
+  }
+  if (!std::isfinite(binding_atol) || binding_atol < 0.) {
+    throw py::value_error("invalid binding tolerance");
   }
   std::vector<bool> held(m);
   for (Index i : active) {
@@ -136,7 +139,7 @@ py::object contact_fit(const Matrix& a, const Vector& b, const Matrix& c, const 
         (m && violation.maxCoeff() > 1e-7)) return py::none();
     std::vector<Index> binding;
     if (k) {
-      const double threshold = 1e-9 * std::max(1., multipliers.cwiseAbs().maxCoeff());
+      const double threshold = std::max(binding_atol, 1e-9 * multipliers.cwiseAbs().maxCoeff());
       for (Index j = 0; j < k; ++j) {
         if (std::abs(violation[active[j]]) > 1e-9) return py::none();
         if (multipliers[j] > threshold) binding.push_back(active[j]);
@@ -150,5 +153,5 @@ py::object contact_fit(const Matrix& a, const Vector& b, const Matrix& c, const 
 
 void bind_contact_fit(py::module_& module) {
   module.def("_contact_fit", &contact_fit, py::arg("a"), py::arg("b"), py::arg("c"), py::arg("d"),
-             py::arg("initial_active") = std::vector<Index>{});
+             py::arg("initial_active") = std::vector<Index>{}, py::arg("binding_atol") = 1e-9);
 }

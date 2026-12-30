@@ -35,14 +35,14 @@ def test_projection_solver_selection_is_explicit_and_local(monkeypatch):
     calls = []
 
     def uncertain(*args):
-        calls.append(args[-1])
+        calls.append(args[-2:])
         return None
 
     monkeypatch.setattr(native, "_extension", lambda: SimpleNamespace(_contact_fit=uncertain))
     fit = _projection_fit("native")
     x, _, binding = fit(np.eye(2), np.ones(2), np.eye(2), np.array([0., .4]), initial_active=(0,))
     np.testing.assert_allclose(x, [0., .4])
-    assert calls == [(0,)] and set(binding) == {0, 1}
+    assert calls == [((0,), 1.e-9)] and set(binding) == {0, 1}
 
 
 @pytest.mark.parametrize("m,n", [(1, 6), (3, 14), (8, 8), (10, 4)])
@@ -98,3 +98,44 @@ def test_native_projection_detects_poorly_conditioned_basis(kernel):
     x, _, _ = kernel(c.T.copy(), np.ones(2), c[:0], np.zeros(0))
     expected, _, _ = _fit(c.T, np.ones(2), c[:0], np.zeros(0))
     np.testing.assert_allclose(x, expected, atol=1.e-12)
+
+
+def test_small_contact_multiplier_is_preserved_only_when_resolved(kernel):
+    # The first and second upper limits have positive multipliers. The
+    # third is tight with a zero multiplier and must stay free to move.
+    a = np.eye(3)
+    b = np.array([1.e-6, 8.e-10, 0.])
+    for fit in (_fit, kernel):
+        args = a, b, a, np.zeros(3)
+        assert set(fit(*args, initial_active=(0, 1, 2))[2]) == {0}
+        x, _, locks = fit(*args, initial_active=(0, 1, 2), binding_atol=1.e-11)
+        np.testing.assert_array_equal(x, 0.)
+        assert set(locks) == {0, 1}
+    for invalid in (-1., np.nan, np.inf):
+        with pytest.raises(ValueError, match="binding tolerance"):
+            kernel(*args, binding_atol=invalid)
+
+
+def _check_small_multiplier_projection(fit):
+    from wholebodyx._contact_qp import ScaledContactQP
+    from wholebodyx.contact_wbc import _project_contact
+
+    # For a,b orthonormal and a.x <= 0, b.x <= 0, maximizing
+    # (a + 5e-6 b).x fixes both rows. The multiplier of b is 5e-10.
+    # Omitting b can leave a roundoff-sized component of that face
+    # blocking one sign of the exact free direction in the second level.
+    a, b, tangent = np.linalg.qr(np.random.default_rng(0).normal(size=(3, 3)))[0]
+    matrix = np.stack((a, b))
+    task = (a + 5.e-6*b)[None]
+    for sign in (-1., 1.):
+        qp = ScaledContactQP(np.eye(3), -sign*tangent, matrix, np.full(2, -np.inf), np.zeros(2))
+        result, _ = _project_contact(qp, task, np.array([1.e-4]), fit=fit)
+        np.testing.assert_allclose(result, sign*tangent, atol=1.e-12, rtol=0.)
+
+
+def test_small_multiplier_preserves_secondary_optimum_python():
+    _check_small_multiplier_projection(_projection_fit("python"))
+
+
+def test_small_multiplier_preserves_secondary_optimum_native(kernel):
+    _check_small_multiplier_projection(_projection_fit("native"))
