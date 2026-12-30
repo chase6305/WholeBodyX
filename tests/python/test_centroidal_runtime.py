@@ -268,3 +268,58 @@ def test_interval_jerk_preview_preserved_across_retry_and_validated(monkeypatch)
                                 preview=lambda t: (targets, targets, *extra))
         assert not result.success and "jerks" in result.detail
         assert manager.plan is None and len(calls) == 3
+
+
+@pytest.mark.parametrize("gp,gv", [(0., .6), (.2, .05), (1., 0.), (1., 1.), (1.e-12, .2)])
+def test_early_refresh_scales_feedback_and_restarts_deadline(gp, gv):
+    manager = CoMReferenceManager(planner(), periodic_feedback=gp, periodic_velocity_feedback=gv,
+                                  early_replan_error=.001, min_replan_period=.02)
+    assert manager.update(measured(), desired(0.), .005).replanned
+
+    def advance(stamp, dy):
+        p, v, _ = manager.plan.sample(stamp)
+        current = measured(stamp, np.r_[p+[0., dy], .95], np.r_[v+[.01, 0.], 0.])
+        return manager.update(current, desired(stamp), .005)
+
+    assert advance(.015, .002).reason == "reused"
+    assert advance(.02, .0005).reason == "reused"
+    p, v, a = manager.plan.sample(.025)
+    update = advance(.025, .002)
+    assert update.replanned and update.reason == "early"
+    assert update.tracking_error == pytest.approx(.002)
+    assert manager.early_replans == 1
+    new_p, new_v, new_a = manager.plan.states[0]
+    np.testing.assert_allclose(new_p, p+[0., .002*(1.-(1.-gp)**.25)], atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(new_v, v+[.01*(1.-(1.-gv)**.25), 0.], atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(new_a, a, atol=1.e-14, rtol=0.)
+    assert advance(.1, .0005).reason == "reused"
+    assert advance(.125, .002).reason == "periodic"
+    assert manager.early_replans == 1
+    manager.reset()
+    assert manager.early_replans == 0
+
+
+def test_early_refresh_never_delays_tracking_recovery_or_masks_divergence():
+    manager = CoMReferenceManager(planner(), periodic_feedback=0., early_replan_error=.001,
+                                  min_replan_period=.02)
+    manager.update(measured(), desired(0.), .005)
+    p, v, _ = manager.plan.sample(.005)
+    now = measured(.005, np.r_[p+[.031, 0.], .95], np.r_[v, 0.])
+    result = manager.update(now, desired(.005), .005)
+    assert result.replanned and result.reason == "tracking_error"
+    np.testing.assert_allclose(result.reference.position, now.position)
+    p, v, _ = manager.plan.sample(.025)
+    now = measured(.025, np.r_[p+[0., .029], .95], np.r_[v+[0., .02], 0.])
+    result = manager.update(now, desired(.025), .005)
+    assert result.replanned and result.reason == "early"
+    np.testing.assert_allclose(result.reference.position, now.position)
+    np.testing.assert_allclose(result.reference.velocity, now.velocity)
+
+
+@pytest.mark.parametrize("threshold,period", [
+    (None, .01), (.001, None), (.03, .01), (.001, .1), (0., .01), (.001, -.01),
+    (True, .01), (.001, True), (np.nan, .01), (.001, np.inf), ([.001], .01),
+])
+def test_invalid_early_schedule(threshold, period):
+    with pytest.raises(ValueError, match="early_replan_error|min_replan_period"):
+        CoMReferenceManager(planner(), early_replan_error=threshold, min_replan_period=period)

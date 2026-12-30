@@ -1,6 +1,7 @@
 """Synchronous, clock-based acceptance and scheduling of CoM preview plans."""
 
 from dataclasses import dataclass
+from math import expm1, log1p
 from time import perf_counter
 
 import numpy as np
@@ -36,6 +37,13 @@ def _feedback(value, name):
     return float(gain)
 
 
+def _elapsed_gain(gain, fraction):
+    # Preserve the residual fraction of a fixed error over a full period.
+    if fraction == 1. or gain in (0., 1.):
+        return gain
+    return -expm1(fraction*log1p(-gain))
+
+
 class CoMReferenceManager:
     """Accept fixed-height preview plans and retain acceleration continuity.
 
@@ -48,10 +56,16 @@ class CoMReferenceManager:
     and velocity error applied at a scheduled replan. periodic_velocity_feedback
     optionally overrides only the velocity fraction. Other refreshes always
     use measured position and velocity. The default is full feedback.
+
+    Set early_replan_error (metres, max horizontal component) together
+    with min_replan_period (seconds) to request an earlier scheduled
+    refresh. Its feedback gains account for the elapsed interval. Forced
+    refreshes, expired plans and tracking failures bypass this schedule.
     """
 
     def __init__(self, planner, *, replan_period=0.1, tracking_tolerance=0.03,
-                 periodic_feedback=1., periodic_velocity_feedback=None):
+                 periodic_feedback=1., periodic_velocity_feedback=None,
+                 early_replan_error=None, min_replan_period=None):
         if not all(
             callable(getattr(planner, name, None)) for name in ("plan", "reset", "validate_plan")
         ):
@@ -66,6 +80,16 @@ class CoMReferenceManager:
         self._horizon, self._dt = int(planner.horizon), positive(planner.dt, "planner dt")
         self.replan_period = positive(replan_period, "replan period")
         self.tracking_tolerance = positive(tracking_tolerance, "tracking tolerance")
+        if (early_replan_error is None) != (min_replan_period is None):
+            raise ValueError("set both early_replan_error and min_replan_period")
+        if early_replan_error is not None:
+            for name, value, bound in (("early_replan_error", early_replan_error, self.tracking_tolerance),
+                                       ("min_replan_period", min_replan_period, self.replan_period)):
+                scalar = np.asarray(value)
+                if scalar.ndim or scalar.dtype.kind not in "iuf" or not 0. < float(value) < bound:
+                    raise ValueError(f"{name} must be positive and less than {bound}")
+        self.early_replan_error = None if early_replan_error is None else float(early_replan_error)
+        self.min_replan_period = None if min_replan_period is None else float(min_replan_period)
         self._periodic_feedback = _feedback(periodic_feedback, "periodic_feedback")
         self._periodic_velocity_feedback = (
             self._periodic_feedback if periodic_velocity_feedback is None
@@ -81,7 +105,7 @@ class CoMReferenceManager:
     def periodic_velocity_feedback(self):
         return self._periodic_velocity_feedback
 
-    def _periodic_origin(self, measured, sample):
+    def _periodic_origin(self, measured, sample, fraction=1.):
         if self.periodic_feedback == self.periodic_velocity_feedback == 1.:
             return measured
         position, velocity, _ = sample
@@ -91,8 +115,8 @@ class CoMReferenceManager:
         if np.max(np.abs(dp + self.replan_period * dv)) > self.tracking_tolerance:
             return measured
         return CoMState(
-            np.r_[position + self.periodic_feedback * dp, measured.position[2]],
-            np.r_[velocity + self.periodic_velocity_feedback * dv, measured.velocity[2]],
+            np.r_[position + _elapsed_gain(self.periodic_feedback, fraction) * dp, measured.position[2]],
+            np.r_[velocity + _elapsed_gain(self.periodic_velocity_feedback, fraction) * dv, measured.velocity[2]],
             measured.acceleration, measured.stamp,
         )
 
@@ -102,6 +126,7 @@ class CoMReferenceManager:
         self._clock_invalid = False
         self._pending_reason = "initial"
         self.continuity_fallbacks = 0
+        self.early_replans = 0
 
     def invalidate(self, reason="forced"):
         self.plan = None
@@ -164,6 +189,10 @@ class CoMReferenceManager:
             reason = "tracking_error"
         elif _deadline_reached(stamp, self._next_replan, previous.stamp, control_dt):
             reason = "periodic"
+        elif (self.early_replan_error is not None and error >= self.early_replan_error
+              and _deadline_reached(stamp, previous.stamp+self.min_replan_period,
+                                    previous.stamp, control_dt)):
+            reason = "early"
         else:
             reason = "reused"
         solve_ms, fallback = None, False
@@ -193,8 +222,10 @@ class CoMReferenceManager:
                 expected_shape = (self._horizon, 2)
                 if targets.shape != expected_shape or velocities.shape != expected_shape:
                     raise ValueError("CoM preview must match the planner horizon")
-                origin = (self._periodic_origin(measured, previous_sample)
-                          if reason == "periodic" else measured)
+                origin = measured
+                if reason in ("periodic", "early"):
+                    fraction = (stamp-previous.stamp)/self.replan_period if reason == "early" else 1.
+                    origin = self._periodic_origin(measured, previous_sample, fraction)
                 seed = measured.acceleration[:2]
                 can_continue = previous_sample is not None
                 if can_continue:
@@ -227,6 +258,8 @@ class CoMReferenceManager:
                     )
                 plan = self._accept(plan, origin, seed, control_dt)
                 next_replan = stamp + self.replan_period
+                if self.min_replan_period is not None and stamp+self.min_replan_period <= stamp:
+                    raise ValueError("early replan deadline cannot be represented")
                 if not np.isfinite(next_replan) or next_replan <= stamp:
                     raise ValueError("CoM replan deadline cannot be represented")
             except (ValueError, RuntimeError) as exc:
@@ -234,6 +267,8 @@ class CoMReferenceManager:
                     None, reason, (perf_counter() - started) * 1000, error, fallback, str(exc)
                 )
             self.plan, self._next_replan = plan, next_replan
+            if reason == "early":
+                self.early_replans += 1
             solve_ms = (perf_counter() - started) * 1000
         # Reuse the sample that established tracking error when no plan changed.
         position, velocity, acceleration = (

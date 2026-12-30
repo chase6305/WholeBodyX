@@ -1304,6 +1304,12 @@ def test_tube_comparison_pairs_cycles_and_measures_simulated_errors(monkeypatch,
     for r in transfer:
         assert r["case"] == 386 and r["encoder_fusion"]
         assert (1.-r["periodic_feedback"])**(.1/r["replan_period_s"]) == pytest.approx(.9)
+    adaptive = list(study.compare(2, cycles=2, adaptive=True))
+    assert [r["profile"] for r in adaptive] == list(study.ADAPTIVE)
+    for row in adaptive[1:]:
+        assert row["case"] == 578 and row["study"] == "adaptive_replan"
+        assert row["min_replan_period_s"] == .01
+        assert 0 <= row["early_replans"] < row["replans"] <= 6
     for bad in (dict(transfer=True, fusion=10), dict(fusion=0), dict(fusion=100, margins=True), dict(fusion=10, sensors=10)):
         with pytest.raises(ValueError):
             list(study.compare(2, **bad))

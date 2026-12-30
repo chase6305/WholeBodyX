@@ -137,7 +137,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           joint_velocity_noise=None, joint_position_noise=None, projection_start="active",
           projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
           contact_velocity_damping=None, contact_position_damping=None, encoder_filter=None,
-          com_reference_alpha=1.):
+          com_reference_alpha=1., early_replan_error=None, min_replan_period=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if backend != "tube" and com_reference_alpha != 1.:
@@ -187,8 +187,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if demo.planner is not None:
         demo.reference_manager = CoMReferenceManager(
             demo.planner, periodic_feedback=periodic_feedback, replan_period=replan_period,
-            periodic_velocity_feedback=periodic_velocity_feedback
+            periodic_velocity_feedback=periodic_velocity_feedback, early_replan_error=early_replan_error,
+            min_replan_period=min_replan_period,
         )
+    elif early_replan_error is not None or min_replan_period is not None:
+        raise ValueError("early replanning requires the mpc reference")
     elif periodic_feedback != 1. or periodic_velocity_feedback is not None or replan_period != .1:
         raise ValueError("changing periodic feedback or replan_period requires the mpc reference")
 
@@ -409,6 +412,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    replans=demo.planner.replans if demo.planner is not None else 0,
                    projected_steps=projected)
     if demo.reference_manager is not None:
+        if early_replan_error is not None:
+            results.update(early_replan_error_m=demo.reference_manager.early_replan_error,
+                           min_replan_period_s=demo.reference_manager.min_replan_period,
+                           early_replans=demo.reference_manager.early_replans)
         if periodic_velocity_feedback is not None:
             results["periodic_velocity_feedback"] = demo.reference_manager.periodic_velocity_feedback
         results.update(periodic_feedback=demo.reference_manager.periodic_feedback,

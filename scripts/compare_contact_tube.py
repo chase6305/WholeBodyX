@@ -28,6 +28,7 @@ class Profile:
     position_damping: float | None = None
     fusion: bool = False
     reference_alpha: float = 1.
+    early_error: float | None = None
 
 
 PROFILES = {
@@ -84,6 +85,12 @@ DELAY = {
     "predicted": TRANSFER["fast10"],
     "synchronized": TRANSFER["fast10"],
 }
+ADAPTIVE = {
+    "fast10": TRANSFER["fast10"],
+    "early250": replace(FUSION["fused48"], early_error=.00025),
+    "early500": replace(FUSION["fused48"], early_error=.0005),
+    "early1000": replace(FUSION["fused48"], early_error=.001),
+}
 CASES = 96
 
 
@@ -126,11 +133,11 @@ class _PositionDelay:
 
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
-            delay=None):
+            delay=None, adaptive=False):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
-               transfer, delay is not None)
+               transfer, delay is not None, adaptive)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -140,6 +147,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             raise ValueError("fusion must be 10, 100 or 200 µrad")
         index += 3*CASES
         sensors = fusion
+    if adaptive:
+        index += 6*CASES
+        sensors = 100
     if delay is not None:
         if type(delay) is not int or delay not in (1, 4, 10):
             raise ValueError("delay must be 1, 4 or 10 samples")
@@ -163,6 +173,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             profiles = TRANSFER
         elif delay is not None:
             profiles = DELAY
+        elif adaptive:
+            profiles = ADAPTIVE
         force_seed, position_seed = 243107, 314251
     elif validation:
         profiles, force_seed, position_seed = VALIDATION, 952301, 862057
@@ -201,6 +213,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
+            early_replan_error=config.early_error,
+            min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=.35, posture_rate=8.,
             joint_rates=KNEES, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
@@ -224,6 +238,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if delay is not None:
             row.update(study="encoder_delay", encoder_fusion=config.fusion,
                        position_lag_steps=0 if name == "synchronized" else delay)
+        if adaptive:
+            row.update(study="adaptive_replan", encoder_fusion=True)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
         yield row
@@ -241,6 +257,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--adaptive", action="store_true",
+                         help="compare error-triggered refreshes with 10 ms replanning, case IDs 576..671")
     dataset.add_argument("--delay", type=int, choices=(1, 4, 10),
                          help="delay joint angles by this many 5 ms samples, case IDs 480..575")
     dataset.add_argument("--transfer", action="store_true",
@@ -261,6 +279,6 @@ if __name__ == "__main__":
     for case in range(CASES) if args.all else (args.case,):
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
-                              transfer=args.transfer, delay=args.delay,
+                              transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)
