@@ -108,7 +108,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           com_observer_gain=None, com_kalman_alpha=None, com_tracking_rate=None, jerk_preview=False,
           contact_reserve=None, periodic_feedback=1.,
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
-          joint_velocity_noise=None, joint_position_noise=None, projection_start="active"):
+          joint_velocity_noise=None, joint_position_noise=None, projection_start="active",
+          projection_solver="python", posture_decay_rate=None, com_decay_rate=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if jerk_preview and reference != "mpc":
@@ -196,14 +197,16 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     else:
         kind = {"robust": RobustContactWBC, "priority": PriorityContactWBC,
                 "tube": TubeContactWBC}[backend]
-        extras = dict(com_radius=com_radius, com_rate=com_rate) if backend == "tube" else {}
+        extras = (dict(com_radius=com_radius, com_rate=com_rate, com_decay_rate=com_decay_rate)
+                  if backend == "tube" else {})
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius,
-                          posture_rate=posture_rate, joint_velocity_error=joint_velocity_error,
+                          posture_rate=posture_rate, posture_decay_rate=posture_decay_rate,
+                          joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
                           torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
                           com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                           com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
-                          projection_start=projection_start, **extras)
+                          projection_start=projection_start, projection_solver=projection_solver, **extras)
     if contact_reserve is not None:
         controller.contact_reserve = contact_reserve
     driver = plant
@@ -259,6 +262,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if backend != "weighted" and posture_decay_rate is not None:
+        results["posture_decay_rate_per_s"] = controller.posture_decay_rate
+    if backend == "tube" and com_decay_rate is not None:
+        results["com_decay_rate_per_s"] = controller.com_decay_rate
+    if backend != "weighted" and projection_solver != "python":
+        results["projection_solver"] = controller.projection_solver
     if backend != "weighted" and projection_start != "active":
         results["projection_start"] = controller.projection_start
     if jerk_preview:
@@ -402,6 +411,8 @@ if __name__ == "__main__":
                         help="maximum joint change in rad for all except weighted")
     parser.add_argument("--posture-rate", type=float,
                         help="optional joint limit approach rate in 1/s for all except weighted")
+    parser.add_argument("--posture-decay-rate", type=float,
+                        help="filtered joint error contraction rate in 1/s, requires --posture-rate")
     parser.add_argument("--joint-velocity-error", type=float,
                         help="absolute speed error bound for joint motion limits in rad/s, except weighted")
     parser.add_argument("--joint-rate", dest="joint_rates", nargs=2, action="append",
@@ -414,6 +425,8 @@ if __name__ == "__main__":
                         help="per-axis cap in m/s² on measured acceleration bias compensation, except weighted")
     parser.add_argument("--com-bias-alpha", type=float, default=1.,
                         help="weight of the latest measured residual, requires --com-bias-limit")
+    parser.add_argument("--projection-solver", choices=("python", "native"), default="python",
+                        help="least-squares kernel for fallback projection, except weighted")
     parser.add_argument("--projection-start", choices=("active", "crossed"), default="active",
                         help="initialization for fallback contact projection, except weighted")
     parser.add_argument("--jerk-preview", action="store_true",
@@ -430,6 +443,8 @@ if __name__ == "__main__":
                         help="CoM position radius per axis in m for tube")
     parser.add_argument("--com-rate", type=float, default=8.,
                         help="CoM tracking response rate in 1/s for tube")
+    parser.add_argument("--com-decay-rate", type=float,
+                        help="filtered CoM error contraction rate in 1/s for tube")
     parser.add_argument("--html", type=Path, help="write an offline comparison and pose replay")
     options = vars(parser.parse_args())
     selected = options.pop("backend")

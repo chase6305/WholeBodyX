@@ -79,19 +79,30 @@ def _rate(value, name, count=None):
     return positive(value, name)
 
 
-def _contraction_gains(rate, dt, name):
+def _contraction_gains(rate, dt, name, decay=None):
     """Acceleration gains for a trapezoidal position and filtered error band."""
     if np.any(rate*dt > 2.):
         raise ValueError(f"{name} * dt must not exceed 2")
-    # For z = e + e_dot/rate and rho = (2-b)/b the bound on relative
-    # acceleration -kp*e - kd*e_dot + kp*w gives the convex updates
-    # z_next = rho*z + (1-rho)*w and
-    # e_next = rho*e + (1-rho)*(z + z_next)/2.
+    # With z = e + e_dot/rate and rho(r) = (1-r*dt/2)/(1+r*dt/2),
+    # a = -kp*e - kd*e_dot + kp*w gives two convex updates:
+    # z_next = rho(decay)*z + (1-rho(decay))*w
+    # e_next = rho(rate)*e + (1-rho(rate))*(z + z_next)/2.
     b = 1. + .5*rate*dt
-    kp = (rate/b)*(rate/b)
-    kd = (rate/b)*(1. + 1./b)
-    if not np.all(np.isfinite(kp) & (kp > 0.) & (b > 1.)):
-        raise ValueError(f"{name} cannot be represented at the control interval")
+    if decay is None:
+        kp = (rate/b)*(rate/b)
+        kd = (rate/b)*(1. + 1./b)
+    else:
+        decay_name = name.removesuffix("_rate") + "_decay_rate"
+        if decay*dt > 2.:
+            raise ValueError(f"{decay_name} * dt must not exceed 2")
+        divisor = 1. + .5*decay*dt
+        if divisor == 1.:
+            raise ValueError(f"{decay_name} cannot be represented at the control interval")
+        pole = decay/divisor
+        kp = (rate/b)*pole
+        kd = rate/b + pole/b
+    if not np.all(np.isfinite(kp) & np.isfinite(kd) & (kp > 0.) & (b > 1.)):
+        raise ValueError(f"{name} gains cannot be represented at the control interval")
     return kp, kd
 
 
@@ -159,7 +170,29 @@ def _tight_faces(matrix, room):
     return tight[pivots[:rank]]
 
 
-def _project_contact(scaled, task, target, warm=None):
+def _projection_fit(solver):
+    if not isinstance(solver, str) or solver not in ("python", "native"):
+        raise ValueError("projection_solver must be python or native")
+    if solver == "python":
+        return _fit
+    from .native import _extension
+
+    module = _extension()
+    kernel = getattr(module, "_contact_fit", None)
+    if not callable(kernel):
+        raise ImportError("Rebuild wholebodyx-native with contact projection support")
+
+    def fit(a, b, c, d, *, initial_active=()):
+        result = kernel(a, b, c, d, initial_active)
+        if result is None:
+            # Ambiguous rank or residual. Repeat with the original SVD path.
+            return _fit(a, b, c, d, initial_active=initial_active)
+        return result
+
+    return fit
+
+
+def _project_contact(scaled, task, target, warm=None, *, fit=_fit):
     """Optionally project and lock the CoM request before solving the weighted QP."""
     hessian, gradient, matrix, lower, upper = scaled
     fixed = (lower == upper) & np.isfinite(lower)
@@ -187,13 +220,13 @@ def _project_contact(scaled, task, target, warm=None):
             position = _warm_position(faces, room, guess, active)
     iterations = 0
     if warm is None or np.max(faces @ position-room, initial=0.) > 1.e-12:
-        iterations = _find_feasible(position, faces, room)
+        iterations = _find_feasible(position, faces, room, fit=fit)
     if task is None:
         remaining = np.eye(basis.shape[1])
     else:
         primary = task @ basis
         slack = room-faces @ position
-        step, count, binding = _fit(
+        step, count, binding = fit(
             primary, target-task @ (origin+basis @ position), faces, slack,
             initial_active=() if warm is None else _tight_faces(faces, slack)
         )
@@ -214,7 +247,7 @@ def _project_contact(scaled, task, target, warm=None):
         rhs = np.linalg.solve(factor, -directions.T @ (hessian @ decision + gradient))
         secondary = faces @ remaining
         slack = room-faces @ position
-        step, count, _ = _fit(
+        step, count, _ = fit(
             factor.T, rhs, secondary, slack,
             initial_active=() if warm is None else _tight_faces(secondary, slack)
         )
@@ -278,6 +311,9 @@ class RobustContactWBC(ContactWBC):
     limits excursions around the initial joint positions. Set posture_rate
     in 1/s to damp motion as joints approach these or the physical limits.
     A scalar applies to all actuators. A vector uses model actuator order.
+    posture_decay_rate optionally sets a common contraction rate for the
+    filtered joint errors without changing their velocity envelopes. It
+    defaults to each joint's posture_rate. Both rates require rate*dt <= 2.
     joint_velocity_error bounds the absolute velocity measurement error
     per actuator in rad/s for joint motion constraints only. Dynamics,
     contact reactions and task feedback still use the measured state.
@@ -285,6 +321,9 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight penalizes squared changes in the weighted objective.
     Both use the last successful solve. The first command after reset
     uses initial_torque if supplied and omits both terms otherwise.
+    projection_solver="native" opts into the optional C++ contact fit
+    kernel. The default "python" needs no extension. Both retain the
+    original physical checks and level locks.
     projection_start="active" reuses previous active faces in the fallback
     solver. "crossed" instead repairs currently violated bounds. Both modes
     recheck feasibility and retry cold if the warm projection fails.
@@ -304,21 +343,29 @@ class RobustContactWBC(ContactWBC):
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
-                 posture_radius=None, posture_rate=None, joint_velocity_error=None,
+                 posture_radius=None, posture_rate=None,
+                 posture_decay_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
-                 com_tracking_rate=None, com_kalman_alpha=None, projection_start="active"):
+                 com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
+                 projection_solver="python"):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
         if not isinstance(projection_start, str) or projection_start not in ("active", "crossed"):
             raise ValueError("projection_start must be active or crossed")
         self._projection_start = projection_start
+        self._fit = _projection_fit(projection_solver)
+        self._projection_solver = projection_solver
         self._force_basis = force_basis
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
         self._posture_rate = (None if posture_rate is None else
                               _rate(posture_rate, "posture_rate", dynamics.na))
+        if posture_decay_rate is not None and posture_rate is None:
+            raise ValueError("posture_decay_rate requires posture_rate")
+        self._posture_decay_rate = (None if posture_decay_rate is None else
+                                    _rate(posture_decay_rate, "posture_decay_rate"))
         self._joint_velocity_error = None
         if joint_velocity_error is not None:
             error = _radius(joint_velocity_error, dynamics.na, "joint_velocity_error")
@@ -367,6 +414,7 @@ class RobustContactWBC(ContactWBC):
         self._initial_torque = self._last_torque = initial_torque
         self._last_gradient = None
 
+    projection_solver = property(lambda self: self._projection_solver)
     projection_start = property(lambda self: self._projection_start)
     com_tracking_rate = property(lambda self: self._com_tracking_rate)
     com_kalman_alpha = property(lambda self: self._com_kalman_alpha)
@@ -380,6 +428,7 @@ class RobustContactWBC(ContactWBC):
     posture_radius = property(lambda self: self._posture_radius)
     joint_velocity_error = property(lambda self: self._joint_velocity_error)
     posture_rate = property(lambda self: self._posture_rate)
+    posture_decay_rate = property(lambda self: self._posture_decay_rate)
 
     def reset(self):
         super().reset()
@@ -458,7 +507,8 @@ class RobustContactWBC(ContactWBC):
         lower[joints] = np.maximum(lower[joints], -_braking_acceleration(q-low, -v_min, dt))
         upper[joints] = np.minimum(upper[joints], _braking_acceleration(high-q, v_max, dt))
         if self.posture_rate is not None:
-            kp, kd = _contraction_gains(self.posture_rate, dt, "posture_rate")
+            kp, kd = _contraction_gains(self.posture_rate, dt, "posture_rate",
+                                        self.posture_decay_rate)
             lower[joints] = np.maximum(lower[joints], kp*(low-q)-kd*v_min)
             upper[joints] = np.minimum(upper[joints], kp*(high-q)-kd*v_max)
         if self._last_torque is not None and self.torque_step_limit is not None:
@@ -528,7 +578,7 @@ class RobustContactWBC(ContactWBC):
             for start in starts:
                 try:
                     with np.errstate(invalid="raise", over="raise", divide="raise"):
-                        decision, count = _project_contact(scaled, task, target, start)
+                        decision, count = _project_contact(scaled, task, target, start, fit=self._fit)
                         physical = decision*self._scale
                         violation = constraint_violation(
                             problem.constraint, problem.lower, problem.upper, physical
@@ -591,34 +641,41 @@ class TubeContactWBC(RobustContactWBC):
     """Keep CoM tracking errors in a per-axis tube under bounded forces.
 
     com_radius is a scalar or three world-axis radii in metres. com_rate
-    is the common response rate in 1/s. Under constant relative acceleration,
+    defines the velocity envelope. com_decay_rate controls how fast the
+    filtered error z may move within the tube and defaults to com_rate.
+    Both are in 1/s with rate*dt <= 2. Under constant relative acceleration,
     if both e and z = e + e_dot/com_rate are inside, the next e and z remain
     inside. For initial errors outside, the constraints drive them back.
     This is a one-step local model, re-evaluated at each measurement.
     """
 
-    def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
-                 force_basis=None, posture_radius=None, posture_rate=None, joint_velocity_error=None,
+    def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8., com_decay_rate=None,
+                 force_basis=None, posture_radius=None, posture_rate=None,
+                 posture_decay_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
-                 com_tracking_rate=None, com_kalman_alpha=None, projection_start="active"):
+                 com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
+                 projection_solver="python"):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
-                         joint_velocity_error=joint_velocity_error,
+                         posture_decay_rate=posture_decay_rate, joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                          com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
-                         projection_start=projection_start)
+                         projection_start=projection_start, projection_solver=projection_solver)
         self._com_radius = _radius(com_radius, 3, "com_radius")
         self._com_rate = _rate(com_rate, "com_rate")
+        self._com_decay_rate = (None if com_decay_rate is None else
+                                _rate(com_decay_rate, "com_decay_rate"))
 
     com_radius = property(lambda self: self._com_radius)
     com_rate = property(lambda self: self._com_rate)
+    com_decay_rate = property(lambda self: self._com_decay_rate)
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         position, velocity, acceleration = reference
-        kp, kd = _contraction_gains(self.com_rate, dt, "com_rate")
+        kp, kd = _contraction_gains(self.com_rate, dt, "com_rate", self.com_decay_rate)
         with np.errstate(over="raise", invalid="raise"):
             try:
                 target = (acceleration - terms.com_drift + kp*(position-terms.com)

@@ -120,11 +120,16 @@ def test_force_box_tightening_matches_all_independent_forward_corners(stance, ki
     assert controller.previous is controller._last_dual is None
 
 
-def test_exact_com_and_projected_requests_have_no_feasible_descent(stance, serial_linprog):
+@pytest.mark.parametrize("solver", ["python", "native"])
+def test_exact_com_and_projected_requests_have_no_feasible_descent(stance, serial_linprog, solver):
+    if solver == "native":
+        module = pytest.importorskip("wholebodyx_native")
+        if not hasattr(module, "_contact_fit"):
+            pytest.skip("optional native contact kernel not installed")
     robot, state = stance
     basis = np.zeros((robot.nv, 2))
     basis[0, 0], basis[1, 1] = 1., 5.
-    controller = PriorityContactWBC(robot, state, force_basis=basis)
+    controller = PriorityContactWBC(robot, state, force_basis=basis, projection_solver=solver)
     target = robot.terms(state).com
     for requested in (.1, 5., .1):
         acceleration = np.array([0., requested, 0.])
@@ -164,11 +169,11 @@ def test_contact_projection_rechecks_the_warm_start_and_retries_cold(stance, mon
     def solve(acceleration):
         return controller.solve(state, target, target_acceleration=[0., acceleration, 0.])
 
-    def project(*args):
+    def project(*args, **kwargs):
         attempts.append(args[-1] is not None)
         if attempts == [True]:
             raise ArithmeticError("stale projection")
-        return _project_contact(*args)
+        return _project_contact(*args, **kwargs)
 
     first = solve(5.)
     monkeypatch.setattr(contact, "_project_contact", project)
@@ -235,7 +240,8 @@ def test_posture_radius_intersects_physical_limits_and_survives_reset(stance):
             PriorityContactWBC(robot, state, posture_radius=bad)
 
 
-def test_posture_rate_bounds_trapezoidal_motion_toward_each_limit(stance):
+@pytest.mark.parametrize("decay", [None, 4., 24.])
+def test_posture_rate_bounds_trapezoidal_motion_toward_each_limit(stance, decay):
     robot, initial = stance
     dt, rate, radius = .005, 8., .2
     q, v = initial.q.copy(), initial.v.copy()
@@ -243,18 +249,21 @@ def test_posture_rate_bounds_trapezoidal_motion_toward_each_limit(stance):
     v[6:8] = [.2, -.2]
     state = DynamicsState(q, v)
     target = robot.terms(state).com
-    controller = PriorityContactWBC(robot, initial, posture_radius=radius, posture_rate=rate)
+    controller = PriorityContactWBC(robot, initial, posture_radius=radius, posture_rate=rate,
+                                    posture_decay_rate=decay)
     problem, terms, _ = controller.formulate(state, target, dt)
     start = robot.nv + len(terms.contact_jacobian) + 6
     acc = np.array([problem.upper[start], problem.lower[start+1]])
-    assert acc[0] < 0. and acc[1] > 0.
+    if decay is None:
+        assert acc[0] < 0. and acc[1] > 0.
     # Saturation must give equality in the filtered position bound, even
     # when the current speed would fit the discrete stopping constraint.
     e = q[7:9]-initial.q[7:9]
     z = e+v[6:8]/rate
     next_v = v[6:8]+dt*acc
     next_z = e+.5*dt*(v[6:8]+next_v)+next_v/rate
-    rho = (1.-.5*rate*dt)/(1.+.5*rate*dt)
+    pole = rate if decay is None else decay
+    rho = (1.-.5*pole*dt)/(1.+.5*pole*dt)
     np.testing.assert_allclose(next_z, rho*z+(1.-rho)*np.array([radius, -radius]), atol=1.e-14)
     controller.reset()
     assert controller.posture_rate == rate
@@ -282,7 +291,8 @@ def test_force_basis_validation_and_nonunique_reactions(floating_robot, monkeypa
 
 
 @pytest.mark.parametrize("dt,rate", [(.001, 8.), (.005, 14.), (.02, 100.)])
-def test_tube_invariance_for_every_forward_force_corner(stance, dt, rate):
+@pytest.mark.parametrize("decay", [None, 16.])
+def test_tube_invariance_for_every_forward_force_corner(stance, dt, rate, decay):
     robot, state = stance
     terms = robot.terms(state)
     B = np.zeros((robot.nv, 3))
@@ -301,11 +311,12 @@ def test_tube_invariance_for_every_forward_force_corner(stance, dt, rate):
     v = rate*(z-e)
     feedforward = np.array([.01, -.02, .003])
     controller = TubeContactWBC(robot, state, com_radius=radius, com_rate=rate,
-                                force_basis=basis)
+                                com_decay_rate=decay, force_basis=basis)
     ref = CoMReference(terms.com-e, 0., dt, terms.com_velocity-v, feedforward)
     control = controller.step(state, ref, dt)
     assert visits == [state.stamp]
-    rho = (1.-.5*rate*dt)/(1.+.5*rate*dt)
+    pole = rate if decay is None else decay
+    rho = (1.-.5*pole*dt)/(1.+.5*pole*dt)
     for signs in product((-1., 1.), repeat=3):
         a, _ = robot.forward(state, control.command.torque, control.contact_rhs,
                              terms, external_force=B @ signs)
@@ -1121,3 +1132,33 @@ def test_crossed_projection_repairs_jointly_crossed_bounds_and_rechecks_conflict
         with pytest.raises(ValueError, match="projection_start"):
             RobustContactWBC(*stance, projection_start=invalid)
     assert TubeContactWBC(*stance, com_radius=.01, projection_start="crossed").projection_start == "crossed"
+
+
+def test_independent_tube_rates_validate_at_control_period(stance):
+    robot, state = stance
+    target = robot.terms(state).com
+    with pytest.raises(ValueError, match="requires posture_rate"):
+        RobustContactWBC(robot, state, posture_decay_rate=10.)
+    for key in ("com_decay_rate", "posture_decay_rate"):
+        for bad in (0., -1., True, [4.], np.nan, np.inf, 401., 1.e-30):
+            with pytest.raises(ValueError, match=key):
+                TubeContactWBC(robot, state, com_radius=.004, posture_rate=8.,
+                               **{key: bad}).formulate(state, target, .005)
+
+
+@pytest.mark.parametrize("dt", [.001, .005, .02])
+def test_two_poles_preserve_position_and_filtered_velocity_bands(dt):
+    from wholebodyx.contact_wbc import _contraction_gains
+
+    rate = np.array([3., 8., 2./dt])
+    for decay in (2., 24., 2./dt):
+        kp, kd = _contraction_gains(rate, dt, "posture_rate", decay)
+        rho = (1.-.5*decay*dt)/(1.+.5*decay*dt)
+        for e, z, w in product((-.35, .35), repeat=3):
+            v = rate*(z-e)
+            dv = dt*(kp*(w-e)-kd*v)
+            pos = e+dt*(v+.5*dv)
+            filtered = pos+(v+dv)/rate
+            np.testing.assert_allclose(filtered, rho*z+(1.-rho)*w, atol=1.e-12)
+            assert np.max(np.abs(pos)) <= .35+1.e-12
+            assert np.max(np.abs(filtered)) <= .35+1.e-12

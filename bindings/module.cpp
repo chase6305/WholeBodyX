@@ -9,8 +9,11 @@
 namespace py = pybind11;
 using namespace wholebodyx;
 
+void bind_contact_fit(py::module_& module);
+
 PYBIND11_MODULE(wholebodyx_native, module) {
   module.doc() = "WholeBodyX optional C++ control kernels";
+  bind_contact_fit(module);
   py::class_<RobotState>(module, "RobotState")
       .def(py::init([](Vector position, Vector velocity, double stamp) {
         return RobotState{std::move(position), std::move(velocity), stamp};

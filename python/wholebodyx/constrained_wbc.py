@@ -45,7 +45,7 @@ def _stack(constraints, lo, hi):
     return c / divisor[:, None], low / divisor, high / divisor
 
 
-def _find_feasible(velocity, matrix, bounds):
+def _find_feasible(velocity, matrix, bounds, *, fit=_fit):
     """Minimize the largest violation before considering any soft task."""
     room = bounds - matrix @ velocity
     radius = np.max(-room, initial=0.)
@@ -58,7 +58,7 @@ def _find_feasible(velocity, matrix, bounds):
     objective = np.zeros((1, len(velocity) + 1))
     objective[0, -1] = 1.
     faces = np.vstack((np.column_stack((matrix, -np.ones(len(matrix)))), -objective))
-    shift, count, _ = _fit(
+    shift, count, _ = fit(
         objective, np.array([-radius - 1.]), faces, np.r_[room + radius, radius]
     )
     velocity += shift[:-1]
