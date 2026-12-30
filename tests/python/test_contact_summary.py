@@ -42,3 +42,14 @@ def test_reject_unmatched_duplicate_or_mixed_trials():
             summarize(rows, "x", "y")
     with pytest.raises(ValueError, match="distinct"):
         summarize([a], "x", "x")
+
+
+def test_packet_summaries_preserve_variable_delay_and_check_loss_counts():
+    x = sample("x", 1, max_position_lag_steps=10, dropped_packets=160, rms_torque_curvature_Nm=.2)
+    y = dict(x, profile="y", rms_torque_curvature_Nm=.15)
+    result = summarize([x, y], "x", "y")
+    assert result["position_lag_steps"] is None and result["max_position_lag_steps"] == 10
+    assert result["paired_means"]["rms_torque_curvature_Nm"]["change_percent"] == pytest.approx(-25.)
+    for update in (dict(max_position_lag_steps=20), dict(position_lag_steps=4), dict(dropped_packets=161)):
+        with pytest.raises(ValueError):
+            summarize([x, dict(y, **update)], "x", "y")

@@ -21,7 +21,8 @@ def summarize(rows, baseline, candidate):
         case = row["case"]
         if case in groups[name]:
             raise ValueError(f"duplicate {name} in case {case}")
-        studies.add((row["study"], row["requested_steps"], row["position_sigma_rad"]))
+        studies.add((row["study"], row["requested_steps"], row["position_sigma_rad"],
+                     row.get("max_position_lag_steps")))
         # A synchronized control can be paired with any one delay.
         if row.get("position_lag_steps"):
             lags.add(row["position_lag_steps"])
@@ -36,6 +37,8 @@ def summarize(rows, baseline, candidate):
             if left[case][key] != right[case][key]:
                 raise ValueError(f"mismatched {key} in case {case}")
 
+        if left[case].get("dropped_packets") != right[case].get("dropped_packets"):
+            raise ValueError(f"mismatched packet loss in case {case}")
     common = set(left)
     profiles = {}
     for name, group in groups.items():
@@ -64,9 +67,13 @@ def summarize(rows, baseline, candidate):
         if common and all(key in group[i] for group in groups.values() for i in common):
             a, b = (mean(group[i][key] for i in common) for group in groups.values())
             paired[key] = dict(baseline=a, candidate=b, change_percent=100*(b/a-1) if a else None)
-    study, steps, noise = studies.pop()
+    study, steps, noise, max_lag = studies.pop()
+    if max_lag is not None and lags:
+        raise ValueError("do not mix fixed and variable position lag")
+    timing = (dict(position_lag_steps=max(lags, default=0)) if max_lag is None else
+              dict(position_lag_steps=None, max_position_lag_steps=max_lag))
     return dict(study=study, requested_steps=steps, position_sigma_rad=noise,
-                position_lag_steps=max(lags, default=0), baseline=baseline, candidate=candidate,
+                **timing, baseline=baseline, candidate=candidate,
                 cases=len(left), profiles=profiles, common_completed=sorted(common), paired_means=paired)
 
 
