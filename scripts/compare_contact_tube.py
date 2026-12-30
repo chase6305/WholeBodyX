@@ -55,19 +55,30 @@ SENSORS = {
     "half48": TRACKING["half48"],
     "pose48": replace(TRACKING["half48"], position_damping=.01),
 }
+MARGINS = {
+    "pose36": SENSORS["pose36"],
+    "pose48": SENSORS["pose48"],
+    "wide36": replace(SENSORS["pose36"], reserve=.025),
+    "wide48": replace(SENSORS["pose48"], reserve=.025),
+}
 CASES = 96
 
 
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
-            projection_solver="python", html=None):
+            projection_solver="python", html=None, margins=False):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
-    if sum((validation, clean, tracking, sensors is not None)) > 1:
+    if sum((validation, clean, tracking, sensors is not None, margins)) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
         raise ValueError("sensors must be 10, 25, 50 or 100 µrad")
+    if margins:
+        # Use a separate range of force and sensor seeds for the
+        # single-cycle margin comparison.
+        index += 2*CASES
+        sensors = 100
     if tracking or sensors is not None:
-        profiles = TRACKING if tracking else SENSORS
+        profiles = MARGINS if margins else (TRACKING if tracking else SENSORS)
         force_seed, position_seed = 243107, 314251
     elif validation:
         profiles, force_seed, position_seed = VALIDATION, 952301, 862057
@@ -128,6 +139,8 @@ if __name__ == "__main__":
     dataset = parser.add_mutually_exclusive_group()
     dataset.add_argument("--validation", action="store_true",
                          help="compare a 20 µm inner margin on independent force and noise samples")
+    dataset.add_argument("--margins", action="store_true",
+                         help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
     dataset.add_argument("--sensors", type=int, choices=(10, 25, 50, 100),
                          help="compare anchor-based encoder correction at this position sigma in µrad")
     dataset.add_argument("--tracking", action="store_true",
@@ -141,6 +154,6 @@ if __name__ == "__main__":
         parser.error("select a single --case for --html")
     for case in range(CASES) if args.all else (args.case,):
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
-                              sensors=args.sensors, cycles=args.cycles,
+                              sensors=args.sensors, cycles=args.cycles, margins=args.margins,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

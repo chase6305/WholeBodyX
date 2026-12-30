@@ -1281,6 +1281,12 @@ def test_tube_comparison_pairs_cycles_and_measures_simulated_errors(monkeypatch,
     np.testing.assert_array_equal(pairs[-1][1], 5.*pairs[-5][1])
     with pytest.raises(ValueError, match="sensors"):
         list(study.compare(2, sensors=-1))
+    margins = list(study.compare(2, cycles=2, margins=True))
+    assert [r["profile"] for r in margins] == list(study.MARGINS)
+    assert all(r["case"] == 194 and r["position_sigma_rad"] == pytest.approx(1.e-4) for r in margins)
+    assert [r["contact_reserve"] for r in margins] == [.02, .02, .025, .025]
+    np.testing.assert_array_equal(pairs[-1][1], pairs[-4][1])
+    assert not np.array_equal(pairs[-1][1], pairs[-5][1])
 
 
 def test_position_fit_uses_local_contact_errors_and_preserves_base(stance):

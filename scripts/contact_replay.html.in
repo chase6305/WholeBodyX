@@ -208,6 +208,8 @@ Object.assign(colors,{track32:"#6e7893",track36:"#008675",track44:"#b35c18",trac
   half36:"#963d98",half48:"#1c657d"});
 Object.assign(names,{pose36:"36 · 位姿修正",pose48:"48 · 位姿修正"});
 Object.assign(colors,{pose36:"#008675",pose48:"#2965c8"});
+Object.assign(names,{wide36:"36 · 裕量 2.5%",wide48:"48 · 裕量 2.5%"});
+Object.assign(colors,{wide36:"#b35c18",wide48:"#963d98"});
 const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
 const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
 const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);

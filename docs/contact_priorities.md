@@ -712,3 +712,20 @@ PYTHONPATH=build/native uv run --extra urdf python scripts/benchmark_contact_pro
 相对阈值仍为最大乘子绝对值的 $10^{-9}$。这可避免漏掉小正乘子，
 使次级优化免受理论上已锁定方向的舍入残差干扰。速度级任务的阈值保持原值。
 性能随硬件和活动集变化，以上计时不能作为实时保证。
+
+### 高噪声复核与独立裕量对照
+
+```bash
+uv run --extra urdf python scripts/compare_contact_tube.py --sensors 100 --all
+uv run --extra urdf python scripts/compare_contact_tube.py --margins --all
+```
+
+在 100 µrad 的 96 个场景中，`half36`、`half48` 分别完成 64 和 62 个。
+启用足底位姿修正后，`pose36`、`pose48` 均完成 95 个。两者在第 26 号场景
+仍触发了独立仿真端的足底反力检查。保持同样输入，接触裕量从 2% 提到 2.5%
+使该场景恢复可行。较大裕量会收紧每步可用的接触力范围，可能产生新的约束冲突。
+
+为避免仅围绕该场景调参，`--margins` 固定 100 µrad 噪声和 50 ms 重规划周期，
+单独比较 2% 与 2.5% 两组配置，均使用位置与速度修正。选择器
+`--case 0..95` 映射到独立的 192..287 号场景，报告中的 `case` 为映射后的编号。
+对照中的 `wide36` 和 `wide48` 使用 2.5% 裕量。所有可选修正都不改变默认控制器。
