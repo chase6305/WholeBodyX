@@ -185,3 +185,59 @@ def test_missing_angles_ignore_placeholders_and_require_synchronized_start():
     model.reset()
     with pytest.raises(ValueError, match="first sample"):
         model.update(start, position_available=False)
+
+
+def test_buffered_fusion_matches_each_causal_prefix_with_loss_and_reordering():
+    from wholebodyx import BufferedJointEncoderFilter
+
+    rng = np.random.default_rng(23421)
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.08, innovation_limit=3.)
+    model = BufferedJointEncoderFilter(max_delay_steps=6, **settings)
+    times = np.cumsum(rng.uniform(.002, .008, size=40))
+    positions = rng.normal(0., .0001, (40, 4))
+    positions[::7, 0] += .002
+    positions[0, 0] = 0.
+    samples = [sample(t, q, rng.normal(0., .003, 4)) for t, q in zip(times, positions)]
+    delays = np.resize([0, 6, 0, 4, 2, 2, 9, 1], len(samples))
+    for i, state in enumerate(samples):
+        # Delay 9 denotes a dropped sample. Some ticks deliver three earlier positions.
+        available = delays[i] == 0
+        delayed = [(times[k], positions[k]) for k in reversed(range(i))
+                   if k+delays[k] == i and delays[k] <= 6]
+        current = state if available else sample(state.stamp, [20.]*4, state.v[6:])
+        actual = model.update(current, position_available=available, delayed_positions=delayed)
+        reference = JointEncoderFilter(**settings)
+        for j in range(i+1):
+            expected = reference.update(samples[j], position_available=delays[j] <= 6 and j+delays[j] <= i)
+        np.testing.assert_array_equal(actual.q, expected.q)
+        np.testing.assert_array_equal(actual.v, expected.v)
+        assert model.clipped_innovations == reference.clipped_innovations
+
+
+def test_buffer_rejects_invalid_packets_atomically_and_expires_history():
+    from wholebodyx import BufferedJointEncoderFilter
+
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1)
+    for bad in (0, -1, True, 3.5):
+        with pytest.raises(ValueError, match="max_delay_steps"):
+            BufferedJointEncoderFilter(max_delay_steps=bad, **settings)
+    model = BufferedJointEncoderFilter(max_delay_steps=2, **settings)
+    states = [sample(.005*i, [.001*i], [.2]) for i in range(6)]
+    with pytest.raises(ValueError, match="first"):
+        model.update(states[0], position_available=False)
+    model.update(states[0])
+    model.update(states[1], position_available=False)
+    model.update(states[2])
+    valid = (states[1].stamp, [.001])
+    for bad in (valid, (0., [0.]), (.01, [.002]), (np.nan, [0.]), (.005, [np.inf]),
+                (.005, [[.3]]), (.005, [1., 1.]), (.015, [.003])):
+        with pytest.raises(ValueError):
+            model.update(states[3], delayed_positions=[valid, bad])
+    with pytest.raises(ValueError):
+        model.update(states[2], delayed_positions=[valid])
+    actual = model.update(states[3], delayed_positions=[valid])
+    np.testing.assert_allclose(actual.q, states[3].q)
+    with pytest.raises(ValueError, match="expired"):
+        model.update(states[4], delayed_positions=[valid])
+    model.reset()
+    assert model.update(states[0]) is states[0]

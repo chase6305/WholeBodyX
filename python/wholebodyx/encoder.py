@@ -1,5 +1,6 @@
 """Causal fusion of joint encoders and correlated rate measurements."""
 
+from copy import copy
 from dataclasses import replace
 from math import exp, expm1, isfinite, sqrt
 
@@ -171,3 +172,75 @@ class JointEncoderFilter:
         if not np.isfinite(position).all():
             raise ArithmeticError("unrepresentable joint prediction")
         return position, corrected[-1].copy()
+
+
+class BufferedJointEncoderFilter:
+    """Fuse out-of-order joint angles with strictly ordered rate samples.
+
+    Supply one current DynamicsState per tick. The first tick must have a
+    position. Pass position_available=False when only base and velocities
+    are current. delayed_positions contains (original_stamp, joint_angles)
+    pairs for previously missing measurements, in arbitrary arrival order.
+    Timestamps must exactly match one of the last max_delay_steps ticks.
+    A duplicate, unknown or expired packet rejects the entire update.
+
+    Only the current estimate is returned. Earlier commands and base
+    estimates are never revised. Storage and worst-case work per tick
+    scale with max_delay_steps times the joint count. Reset after a gap
+    in the rate stream. This class does not provide a hard error bound.
+    """
+
+    def __init__(self, *, max_delay_steps, position_sigma, velocity_sigma, correlation_time,
+                 innovation_limit=None):
+        if type(max_delay_steps) is not int or max_delay_steps < 1:
+            raise ValueError("max_delay_steps must be a positive integer")
+        self._capacity = max_delay_steps
+        self._current = JointEncoderFilter(position_sigma=position_sigma, velocity_sigma=velocity_sigma,
+                                           correlation_time=correlation_time, innovation_limit=innovation_limit)
+        self.reset()
+
+    @property
+    def clipped_innovations(self):
+        """Clips in the current chronological reconstruction, excluding superseded passes."""
+        return self._current.clipped_innovations
+
+    def reset(self):
+        self._history = []
+        self._current.reset()
+
+    def update(self, measured, *, position_available=True, delayed_positions=()):
+        """Commit all measurements atomically, replaying from the earliest correction."""
+        history = self._history.copy()
+        first = len(history)
+        for stamp, angles in delayed_positions:
+            raw = np.asarray(stamp)
+            if raw.ndim or raw.dtype.kind not in "iuf" or not isfinite(float(stamp)):
+                raise ValueError("expected a finite delayed position timestamp")
+            index = next((i for i, (state, _, _) in enumerate(history) if state.stamp == stamp), None)
+            if index is None:
+                raise ValueError("unknown or expired delayed position timestamp")
+            state, present, prior = history[index]
+            if present:
+                raise ValueError("duplicate joint position measurement")
+            values = np.asarray(angles)
+            if (values.shape != state.q[7:].shape or values.dtype.kind not in "iuf"
+                    or not np.isfinite(values).all()):
+                raise ValueError("expected one finite angle per joint")
+            q = state.q.copy()
+            q[7:] = values
+            history[index] = replace(state, q=q), True, prior
+            first = min(first, index)
+
+        history.append((measured, position_available, self._current))
+        model = history[first][2]
+        for i in range(first, len(history)):
+            state, available, _ = history[i]
+            history[i] = state, available, model
+            # Updates replace the immutable state, bias and covariance
+            # instead of mutating their contents. A shallow copy therefore
+            # preserves the prior even if a later sample is rejected.
+            model = copy(model)
+            result = model.update(state, position_available=available)
+        self._history = history[-self._capacity:]
+        self._current = model
+        return result
