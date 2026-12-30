@@ -1439,13 +1439,32 @@ def test_vectorized_preview_tracks_scalar_derivatives_and_initial_acceleration(s
     demo = DynamicsDemo(URDF, motion=motion, amplitude=.049, controller="mpc")
     stamps = 7.685+demo.planner.dt*np.arange(1, demo.planner.horizon+1)
     initial = np.array([.02, -.11, .04])
-    positions, velocities, jerks = demo._preview_com(stamps, initial_acceleration=initial)
+    positions, velocities, jerks = demo._preview_com_with_jerk(stamps, initial_acceleration=initial)
     derivatives = [demo.target_derivatives(t) for t in stamps]
     samples = np.vstack([initial]+[a for _, a in derivatives])
     np.testing.assert_allclose(positions, [demo.target(t)[:2] for t in stamps], atol=1.e-14, rtol=0.)
     np.testing.assert_allclose(velocities, [v[:2] for v, _ in derivatives], atol=1.e-14, rtol=0.)
     np.testing.assert_allclose(jerks, np.diff(samples[:, :2], axis=0)/demo.planner.dt, atol=1.e-14, rtol=0.)
     np.testing.assert_array_equal(demo._preview_com(stamps), (positions, velocities))
+
+
+def test_jerk_preview_preserves_custom_target_callbacks():
+    from compare_contact_wbc import DynamicsDemo, URDF
+    demo = DynamicsDemo(URDF, controller="mpc")
+    stamps = demo.planner.dt*np.arange(1, 6)
+    calls = []
+    demo.target = lambda t: np.array([t**3, -t, .9])
+
+    def derivatives(t):
+        calls.append(t)
+        return np.array([3*t*t, -1., 0.]), np.array([6*t, 0., 0.])
+
+    demo.target_derivatives = derivatives
+    pos, vel, jerk = demo._preview_com_with_jerk(stamps, initial_acceleration=np.zeros(3))
+    np.testing.assert_array_equal(calls, stamps)
+    np.testing.assert_allclose(pos, np.column_stack((stamps**3, -stamps)))
+    np.testing.assert_allclose(vel, np.column_stack((3*stamps**2, -np.ones(5))))
+    np.testing.assert_allclose(jerk, np.tile([6., 0.], (5, 1)))
 
 
 def test_delay_study_keeps_fresh_rates_and_paired_noise(monkeypatch):

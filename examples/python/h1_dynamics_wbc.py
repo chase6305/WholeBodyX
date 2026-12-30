@@ -90,6 +90,26 @@ class DynamicsDemo:
         self._manual_push_force = float(force)
         self._manual_push_until = self.state.stamp + duration
 
+    def _preview_com_with_jerk(self, stamps, *, initial_acceleration):
+        """Anchor the first interval jerk at the requested acceleration."""
+        stamps = np.asarray(stamps, dtype=float)
+        accelerations = np.zeros((len(stamps)+1, 2))
+        accelerations[0] = initial_acceleration[:2]
+        if getattr(self.target_derivatives, "__func__", None) is not _DEFAULT_DERIVATIVES:
+            positions = np.array([self.target(t)[:2] for t in stamps])
+            velocities = np.empty_like(accelerations[1:])
+            for k, stamp in enumerate(stamps):
+                velocity, acceleration = self.target_derivatives(stamp)
+                velocities[k] = velocity[:2]
+                accelerations[k+1] = acceleration[:2]
+        else:
+            positions, velocities = self._preview_com(stamps)
+            if self.motion == "shift":
+                omega = 2*np.pi/self.duration
+                sine, cosine = np.sin(omega*stamps), np.cos(omega*stamps)
+                accelerations[1:, 1] = 3*self.amplitude*omega**2*(2*sine*cosine**2-sine**3)
+        return positions, velocities, np.diff(accelerations, axis=0)/self.planner.dt
+
     def _replan_com(self, terms, targets, target_velocities):
         """Explicit refresh retained for diagnostics and application experiments."""
         velocity, acceleration = self.target_derivatives(self.state.stamp)
@@ -103,23 +123,25 @@ class DynamicsDemo:
             raise RuntimeError(f"CoM MPC failed: {update.detail}")
         return self.reference_manager.plan
 
-    def _preview_com(self, stamps, *, initial_acceleration=None):
-        """Sample the lateral shift in one batch, optionally with interval jerks."""
+    def _preview_com(self, stamps):
+        # Preserve application-defined trajectories and derivative callbacks.
+        if (getattr(self.target, "__func__", None) is not _DEFAULT_TARGET or
+                getattr(self.target_derivatives, "__func__", None) is not _DEFAULT_DERIVATIVES):
+            return (np.array([self.target(stamp)[:2] for stamp in stamps]),
+                    np.array([self.target_derivatives(stamp)[0][:2] for stamp in stamps]))
         stamps = np.asarray(stamps, dtype=float)
-        positions = np.broadcast_to(self.initial_com[:2], (len(stamps), 2)).copy()
-        velocities = np.zeros_like(positions)
+        position = np.empty((len(stamps), 2))
+        position[:] = self.initial_com[:2]
+        velocity = np.zeros(position.shape)
         if self.motion == "shift":
-            omega = 2*np.pi/self.duration
-            sine, cosine = np.sin(omega*stamps), np.cos(omega*stamps)
-            positions[:, 1] += self.amplitude*sine**3
-            velocities[:, 1] = 3*self.amplitude*omega*sine**2*cosine
-        if initial_acceleration is None:
-            return positions, velocities
-        accelerations = np.zeros((len(stamps)+1, 2))
-        accelerations[0] = initial_acceleration[:2]
-        if self.motion == "shift":
-            accelerations[1:, 1] = 3*self.amplitude*omega**2*(2*sine*cosine**2-sine**3)
-        return positions, velocities, np.diff(accelerations, axis=0)/self.planner.dt
+            # The preview only uses horizontal position and velocity. Keep
+            # the phase arithmetic of each scalar callback for long runs.
+            position[:, 1] += self.amplitude * np.float_power(
+                np.sin(2 * np.pi * stamps / self.duration), 3)
+            omega = 2 * np.pi / self.duration
+            phase = omega * stamps
+            velocity[:, 1] = 3 * self.amplitude * omega * np.sin(phase)**2 * np.cos(phase)
+        return position, velocity
 
     def step(self):
         try:
@@ -197,6 +219,10 @@ class DynamicsDemo:
         for i, value in enumerate(command["torque"]):
             row[f"tau_{i}_nm"] = float(value)
         return row
+
+
+_DEFAULT_TARGET = DynamicsDemo.target
+_DEFAULT_DERIVATIVES = DynamicsDemo.target_derivatives
 
 
 def run(urdf=DEFAULT_URDF, motion="shift", amplitude=.035, steps=1600, csv_path=None, controller="wbc", push_force=0.):

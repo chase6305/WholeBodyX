@@ -259,7 +259,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     def preview_with_jerk(stamps):
         # Use only the prescribed reference, including its value at the start
         # of the first interval. No simulated or measured acceleration enters.
-        return demo._preview_com(stamps, initial_acceleration=requested.acceleration)
+        return demo._preview_com_with_jerk(stamps, initial_acceleration=requested.acceleration)
 
     def desired(state):
         nonlocal requested, position_jump, velocity_jump
