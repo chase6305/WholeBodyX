@@ -1321,3 +1321,20 @@ def test_position_fit_uses_local_contact_errors_and_preserves_base(stance):
             estimate_fixed_contact_position(robot, state, invalid, damping=damping)
     with pytest.raises(ValueError, match="damping"):
         estimate_fixed_contact_position(robot, state, anchors, damping=0.)
+
+
+def test_measurement_kinematics_match_full_terms_and_own_snapshots(stance):
+    robot, initial = stance
+    rng = np.random.default_rng(1009)
+    q = robot.pin.integrate(robot.model, initial.q, rng.normal(0., .08, robot.nv))
+    state = DynamicsState(q, rng.normal(size=robot.nv), .01)
+    expected = robot.terms(state)
+    robot.terms(initial)
+    jacobian, poses = robot.contact_kinematics(state)
+    robot.contact_kinematics(initial)
+    np.testing.assert_allclose(jacobian, expected.contact_jacobian, atol=1.e-14, rtol=0.)
+    for actual, reference in zip(poses, expected.contact_poses):
+        np.testing.assert_allclose(actual.homogeneous, reference.homogeneous, atol=1.e-14, rtol=0.)
+    jacobian_only, skipped = robot.contact_kinematics(state, poses=False)
+    np.testing.assert_array_equal(jacobian_only, jacobian)
+    assert skipped is None

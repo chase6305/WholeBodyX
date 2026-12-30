@@ -137,6 +137,26 @@ class FloatingBaseDynamics:
             raise ValueError("floating-base quaternion must be normalized")
         return q, v
 
+    def _contact_jacobian(self):
+        return np.vstack([
+            self.pin.getFrameJacobian(self.model, self.data, f, self.pin.LOCAL)
+            for f in self.contacts
+        ])
+
+    def contact_kinematics(self, state, *, poses=True):
+        """Return the local contact Jacobian and optional pose snapshots.
+
+        Measurement correction only needs q. Avoid evaluating mass, bias,
+        acceleration drift and CoM terms for each intermediate estimate.
+        """
+        q, _ = self.validate_state(state)
+        pin, model, data = self.pin, self.model, self.data
+        pin.computeJointJacobians(model, data, q)
+        frames = None
+        if poses:
+            frames = [pin.updateFramePlacement(model, data, f).copy() for f in self.contacts]
+        return self._contact_jacobian(), frames
+
     def terms(self, state):
         pin, model, data = self.pin, self.model, self.data
         q, v = self.validate_state(state)
@@ -148,9 +168,7 @@ class FloatingBaseDynamics:
         pin.computeJointJacobiansTimeVariation(model, data, q, v)
         pin.updateFramePlacements(model, data)
         poses = [data.oMf[f].copy() for f in self.contacts]
-        contact_jacobian = np.vstack(
-            [pin.getFrameJacobian(model, data, f, pin.LOCAL) for f in self.contacts]
-        )
+        contact_jacobian = self._contact_jacobian()
         contact_drift = np.concatenate(
             [
                 pin.getFrameJacobianTimeVariation(model, data, f, pin.LOCAL) @ v

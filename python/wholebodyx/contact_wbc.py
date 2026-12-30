@@ -25,7 +25,7 @@ def estimate_fixed_contact_velocity(dynamics, state, *, damping):
     measured velocity. This estimate supplies no uncertainty bound.
     """
     damping = _rate(damping, "damping")
-    jacobian = dynamics.terms(state).contact_jacobian
+    jacobian, _ = dynamics.contact_kinematics(state, poses=False)
     correction = _joint_correction(jacobian[:, 6:], -jacobian @ state.v, damping)
     velocity = state.v.copy()
     velocity[6:] += correction
@@ -53,11 +53,11 @@ def estimate_fixed_contact_position(dynamics, state, anchors, *, damping):
     velocity fit afterwards so it uses the updated contact Jacobian.
     """
     damping = _rate(damping, "damping")
-    terms = dynamics.terms(state)
-    if len(anchors) != len(terms.contact_poses):
+    jacobian, poses = dynamics.contact_kinematics(state)
+    if len(anchors) != len(poses):
         raise ValueError("expected one anchor per contact")
     residuals = []
-    for pose, anchor in zip(terms.contact_poses, anchors):
+    for pose, anchor in zip(poses, anchors):
         if (not isinstance(anchor, dynamics.pin.SE3) or not np.isfinite(anchor.translation).all()
                 or not np.isfinite(anchor.rotation).all()
                 or np.linalg.norm(anchor.rotation.T @ anchor.rotation - np.eye(3)) > 1.e-8
@@ -68,7 +68,7 @@ def estimate_fixed_contact_position(dynamics, state, anchors, *, damping):
     if not np.isfinite(error).all():
         raise ValueError("invalid contact pose residual")
     q = state.q.copy()
-    q[7:] += _joint_correction(terms.contact_jacobian[:, 6:], error, damping)
+    q[7:] += _joint_correction(jacobian[:, 6:], error, damping)
     return replace(state, q=q)
 
 
