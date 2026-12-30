@@ -1499,3 +1499,29 @@ def test_tube_assessment_separates_completion_from_observed_outer_bounds():
     row.update(peak_filtered_joint_change_rad=.351, max_torque_change_Nm=.501,
                reference_axis_peak_mm=[0., 0., 4.001])
     assert observed_excesses(row) == ["com", "filtered_posture", "torque_step"]
+
+
+def test_joint_correction_agrees_with_svd_and_retains_rank_checks(monkeypatch):
+    import wholebodyx.contact_wbc as mod
+
+    rng = np.random.default_rng(6740)
+    for rows, n in ((6, 1), (12, 19), (18, 6)):
+        joints = rng.normal(size=(rows, n))
+        joints[-1] = joints[0]
+        joints[:, -1] = 0.
+        error = rng.normal(0., .003, rows)
+        before = (joints.copy(), error.copy())
+        damping = .003
+        matrix = np.vstack((joints, damping*np.eye(n)))
+        reference = np.linalg.lstsq(matrix, np.r_[error, np.zeros(n)], rcond=None)[0]
+        actual = mod._joint_correction(joints, error, damping)
+        np.testing.assert_allclose(actual, reference, atol=1.e-12, rtol=0.)
+        np.testing.assert_array_equal(joints, before[0])
+        np.testing.assert_array_equal(error, before[1])
+    with pytest.raises(ArithmeticError, match="nonfinite"):
+        mod._joint_correction(joints, np.full(rows, np.nan), .01)
+    monkeypatch.setattr(mod, "dgelsy", lambda *args, **kw: (None, None, None, 0, 1))
+    with pytest.raises(ArithmeticError, match="QR solve failed"):
+        mod._joint_correction(joints, error, .003)
+    with pytest.raises(ArithmeticError, match="unreliable"):
+        mod._joint_correction(joints, error, 1.e-20)

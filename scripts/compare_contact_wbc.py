@@ -108,6 +108,8 @@ class _JointMeasurements:
         if self.position is not None:
             q[7:] += self.position[self.plant.steps]
         measured = DynamicsState(q, v, state.stamp)
+        if self.encoder_filter is None and self.damping is None and self.position_damping is None:
+            return measured
         if self.encoder_filter is not None:
             measured = self.encoder_filter.update(measured)
         if self.position_damping is not None:

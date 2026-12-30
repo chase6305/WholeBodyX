@@ -5,6 +5,7 @@ from math import sqrt, ulp
 
 import numpy as np
 from scipy.linalg import qr
+from scipy.linalg.lapack import dgelsy
 
 from ._contact_qp import ACTIVE_TOLERANCE, constraint_violation
 from .constrained_wbc import _find_feasible, _Infeasible
@@ -35,9 +36,31 @@ def estimate_fixed_contact_velocity(dynamics, state, *, damping):
 def _joint_correction(joints, error, damping):
     # Solve the augmented problem directly, without squaring its condition
     # number. The regularizer also covers redundant contact constraints.
-    matrix = np.vstack((joints, damping*np.eye(joints.shape[1])))
-    rhs = np.r_[error, np.zeros(joints.shape[1])]
-    correction, _, rank, _ = np.linalg.lstsq(matrix, rhs, rcond=None)
+    rows, count = joints.shape
+    matrix = np.zeros((rows+count, count), order="F")
+    matrix[:rows] = joints
+    matrix[rows:].flat[::count+1] = damping
+    rhs = np.zeros(rows+count)
+    rhs[:rows] = error
+    if not np.isfinite(matrix).all() or not np.isfinite(rhs).all():
+        raise ArithmeticError("nonfinite fixed-contact measurement system")
+
+    # The smallest singular value is at least damping. Use pivoted QR
+    # when this lower bound is well clear of the SVD rank cutoff, even
+    # using the Frobenius upper bound on the largest singular value.
+    cutoff = np.finfo(float).eps*(rows+count)
+    if count and damping > max(1.e-8, 8*cutoff)*np.linalg.norm(matrix):
+        # One RHS, rows+count >= count. DGELSY needs at least 4*n+1
+        # work entries here. Allow room for a blocked factorization.
+        _, solution, _, rank, status = dgelsy(
+            matrix, rhs[:, None], np.zeros(count, dtype=np.int32),
+            cutoff, 64*(count+1), overwrite_a=True, overwrite_b=True,
+        )
+        if status:
+            raise ArithmeticError("fixed-contact QR solve failed")
+        correction = solution[:count, 0]
+    else:
+        correction, _, rank, _ = np.linalg.lstsq(matrix, rhs, rcond=None)
     if rank != joints.shape[1] or not np.isfinite(correction).all():
         raise ArithmeticError("unreliable fixed-contact measurement correction")
     return correction
