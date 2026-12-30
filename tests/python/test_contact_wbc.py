@@ -1287,6 +1287,19 @@ def test_tube_comparison_pairs_cycles_and_measures_simulated_errors(monkeypatch,
     assert [r["contact_reserve"] for r in margins] == [.02, .02, .025, .025]
     np.testing.assert_array_equal(pairs[-1][1], pairs[-4][1])
     assert not np.array_equal(pairs[-1][1], pairs[-5][1])
+    fused = list(study.compare(2, cycles=2, fusion=100))
+    assert [r["profile"] for r in fused] == list(study.FUSION)
+    assert [r["encoder_fusion"] for r in fused] == [False, True, False, True]
+    for row, pair in zip(fused, pairs[-4:], strict=True):
+        assert row["case"] == 290 and row["study"] == "encoder_fusion"
+        assert row["completed_steps"] == 12
+        assert 0. < row["rms_measured_position_error_rad"] <= row["peak_measured_position_error_rad"]
+        assert 0. < row["rms_measured_velocity_error_rad_s"] <= row["peak_measured_velocity_error_rad_s"]
+        for values, last in zip(pair, pairs[-1], strict=True):
+            np.testing.assert_array_equal(values, last)
+    for bad in (dict(fusion=0), dict(fusion=100, margins=True), dict(fusion=10, sensors=10)):
+        with pytest.raises(ValueError):
+            list(study.compare(2, **bad))
 
 
 def test_position_fit_uses_local_contact_errors_and_preserves_base(stance):

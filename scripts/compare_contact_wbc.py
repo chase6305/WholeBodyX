@@ -77,7 +77,7 @@ class _JointMeasurements:
     """Alter only the controller observation, leaving the plant and recorded state intact."""
 
     def __init__(self, plant, noise, steps, na, position_noise=None, *, damping=None,
-                 position_damping=None, anchors=None):
+                 position_damping=None, anchors=None, encoder_filter=None):
         def checked(value, name):
             if value is None:
                 return None
@@ -87,6 +87,9 @@ class _JointMeasurements:
                 raise ValueError(f"{name} must be a finite (steps, na) array")
             return samples
 
+        self.encoder_filter = encoder_filter
+        self.squared_position = self.squared_velocity = 0.
+        self.values = 0
         self.damping = damping
         self.anchors = anchors
         self.position_damping = position_damping
@@ -105,16 +108,21 @@ class _JointMeasurements:
         if self.position is not None:
             q[7:] += self.position[self.plant.steps]
         measured = DynamicsState(q, v, state.stamp)
+        if self.encoder_filter is not None:
+            measured = self.encoder_filter.update(measured)
         if self.position_damping is not None:
             measured = estimate_fixed_contact_position(
                 self.plant.dynamics, measured, self.anchors, damping=self.position_damping
             )
-            error = float(np.max(abs(measured.q[7:]-state.q[7:])))
-            self.peak_position_error = max(self.peak_position_error, error)
         if self.damping is not None:
             measured = estimate_fixed_contact_velocity(self.plant.dynamics, measured, damping=self.damping)
-            # The simulator state is used for reporting only.
-            self.peak_error = max(self.peak_error, float(np.max(abs(measured.v[6:]-state.v[6:]))))
+        # The simulator state is used for reporting only, after all corrections.
+        dq, dv = measured.q[7:]-state.q[7:], measured.v[6:]-state.v[6:]
+        self.peak_position_error = max(self.peak_position_error, float(np.max(abs(dq))))
+        self.peak_error = max(self.peak_error, float(np.max(abs(dv))))
+        self.squared_position += dq @ dq
+        self.squared_velocity += dv @ dv
+        self.values += dq.size
         return measured
 
 
@@ -128,7 +136,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
           joint_velocity_noise=None, joint_position_noise=None, projection_start="active",
           projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
-          contact_velocity_damping=None, contact_position_damping=None):
+          contact_velocity_damping=None, contact_position_damping=None, encoder_filter=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if jerk_preview and reference != "mpc":
@@ -230,10 +238,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         controller.contact_reserve = contact_reserve
     driver = plant
     if any(x is not None for x in (joint_velocity_noise, joint_position_noise,
-                                   contact_velocity_damping, contact_position_damping)):
+                                   contact_velocity_damping, contact_position_damping, encoder_filter)):
         driver = _JointMeasurements(plant, joint_velocity_noise, steps, robot.na, joint_position_noise,
                                     damping=contact_velocity_damping, anchors=controller.anchors,
-                                    position_damping=contact_position_damping)
+                                    position_damping=contact_position_damping, encoder_filter=encoder_filter)
     loop = TorqueControlLoop(driver, robot, controller, dt)
     loop.reset()
     requested = None
@@ -383,6 +391,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     finally:
         if not plant.stops:
             plant.stop()
+    if driver is not plant and driver.values:
+        results["rms_measured_position_error_rad"] = np.sqrt(driver.squared_position/driver.values)
+        results["rms_measured_velocity_error_rad_s"] = np.sqrt(driver.squared_velocity/driver.values)
     if contact_position_damping is not None:
         results["peak_measured_position_error_rad"] = driver.peak_position_error
         results["contact_position_damping"] = contact_position_damping
