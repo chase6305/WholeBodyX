@@ -27,10 +27,11 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push
 ```
 
 脚本每个控制器输出一行 JSON。默认每 5 ms 更新一次，8 s 内完成左右各一次侧移。
-`--amplitude` 为单侧峰值，单位 m。骨盆从 2.0 s 至 2.2 s 承受
+`--amplitude` 为单侧峰值，单位 m。骨盆默认从 2.0 s 至 2.2 s 承受
 `--push` 指定的世界坐标系力，单位 N。`--budget` 是三个方向的绝对值上限，
 默认取 `0 5 0`，控制器在整个试验中只知道范围。加权基线有推力时沿用原示例的
 `contact_reserve=0.5`，其余三个控制器用外力范围计算裕量。
+可用 `--push-start` 指定每个 8 s 周期内推力的起始时刻，取 0 到 7.8 s 的 5 ms 整数倍。
 解析参考提供目标位置、速度和加速度。`--reference mpc` 使用现有质心预览 MPC。
 `com_rms_mm` 和 `com_peak_mm` 对照积分后相同时刻的原始解析位置，统计三维差的范数。
 `reference_axis_peak_mm` 则按本周期的 WBC 参考位置、速度和加速度外推一步，
@@ -94,7 +95,7 @@ controller = PriorityContactWBC(robot, initial, force_basis=force_basis, posture
 
 ## 降低接近关节上限时的力矩突变
 
-可选的 `posture_rate` 会在接近位置边界前进一步限制加速度。它沿用下节的离散收敛公式，
+可选的 `posture_rate` 会在接近位置边界前进一步限制加速度。它沿用质心误差带的离散收敛公式，
 将位置和滤波后的位置约束在每个关节自己的上下界之间。它与原有的制动、力矩及外力约束同时生效。
 单位为每秒，要求与控制周期的乘积不超过 2。默认关闭。
 
@@ -115,6 +116,35 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push
 这个选项没有直接限制力矩差，效果随模型和参考变化。越小的值通常要求越早减速，
 会缩小可行范围。例如保持同样的 4 mm 误差带和侧推，取 0.35 rad 上限与 8 s⁻¹ 时，
 控制器仅完成 325 步即报告无解。
+
+## 直接约束相邻命令的力矩差
+
+`RobustContactWBC`、`PriorityContactWBC` 和 `TubeContactWBC` 支持下面三个可选参数。
+默认不限制相邻力矩，也不为变化量添加代价。`weighted` 基线保持原有目标和约束。
+
+- `torque_step_limit` 给出单次命令变化上限，单位 N·m。可传非负标量或按模型顺序排列的逐关节向量。
+  正无穷表示不限制该关节，零表示沿用上次力矩。若已知每秒变化率上限，先乘以控制周期再传入。
+- `torque_step_weight` 为非负有限标量或逐关节向量。控制器向加权目标增加
+  $\tfrac12\sum_i w_i(\tau_i-\tau_{i,\mathrm{prev}})^2$，质心优先控制器只在第二级加入此项。
+- `initial_torque` 是初始的驱动关节力矩向量。未提供时首次求解只用原有目标和约束。
+  后续以上次成功求解返回的命令为准。`formulate()`、失败的求解均不推进历史。
+  `reset()` 恢复构造时的初值。若执行器拒收或修改了命令，须先核对实际力矩并重新初始化。
+
+上限与模型力矩区间取交集，所有层级在同一个可行域内求解。求解失败时保留停止行为，
+没有事后裁剪。权重可单独用于平滑，但不能保证峰值上限。上限过小可能导致后续周期无解。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --amplitude .05 --push 0 5 0 --posture-radius .5 --posture-rate 16 --torque-step-limit 1 --torque-step-weight 1 --html /tmp/h1-step.html
+```
+
+下表比较同一条 8 s 轨迹在关闭和开启这两个选项时的结果。硬上限降低了三个控制器的峰值，
+但质心优先的变化量均方根反而略有增加。只把该控制器的上限改为 0.5 N·m 时，第 330 步后停止。
+
+| 控制器 | 单步变化峰值 (N·m) | 单步变化 RMS (N·m) | 质心 RMS (mm) |
+| --- | ---: | ---: | ---: |
+| 外力鲁棒 | 5.583 → 1.000 | 0.708 → 0.166 | 9.960 → 9.946 |
+| 4 mm 质心误差带 | 5.119 → 1.000 | 0.544 → 0.202 | 5.662 → 5.665 |
+| 质心优先 | 1.337 → 1.000 | 0.266 → 0.289 | 0.0757 → 0.0757 |
 
 ## 如何设置质心误差带
 

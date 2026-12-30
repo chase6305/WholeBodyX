@@ -186,11 +186,16 @@ class RobustContactWBC(ContactWBC):
     None only tightens the braking bounds. The optional posture_radius
     limits excursions around the initial joint positions. Set posture_rate
     in 1/s to damp motion as joints approach these or the physical limits.
+    torque_step_limit bounds each actuator's change in N m per command.
+    torque_step_weight penalizes squared changes in the weighted objective.
+    Both use the last successful solve. The first command after reset
+    uses initial_torque if supplied and omits both terms otherwise.
     Contacts must remain fixed.
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
-                 posture_radius=None, posture_rate=None):
+                 posture_radius=None, posture_rate=None, torque_step_limit=None,
+                 torque_step_weight=0., initial_torque=None):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
@@ -198,15 +203,44 @@ class RobustContactWBC(ContactWBC):
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
         self._posture_rate = None if posture_rate is None else _rate(posture_rate, "posture_rate")
+        self._torque_step_limit = (None if torque_step_limit is None else
+                                   _radius(torque_step_limit, dynamics.na, "torque_step_limit"))
+        weights = _radius(torque_step_weight, dynamics.na, "torque_step_weight")
+        if not np.isfinite(weights).all():
+            raise ValueError("torque_step_weight must be finite")
+        self._torque_step_weight = weights
+        self._step_indices = np.arange(dynamics.nv, dynamics.nv+dynamics.na) if weights.any() else None
+        if self._step_indices is not None and np.any(
+                weights > np.finfo(float).max/self._scale[self._step_indices]**2):
+            raise ValueError("torque_step_weight overflows the scaled QP")
+        if initial_torque is not None:
+            if np.asarray(initial_torque).dtype.kind not in "iuf":
+                raise ValueError("initial_torque must be a real vector")
+            initial_torque = _real_qp_array(initial_torque, 1, "initial_torque")
+            if initial_torque.size != dynamics.na:
+                raise ValueError("initial_torque must have one entry per actuator")
+            initial_torque = _immutable(initial_torque)
+        self._initial_torque = self._last_torque = initial_torque
         self._last_gradient = None
 
+    initial_torque = property(lambda self: self._initial_torque)
+    torque_step_limit = property(lambda self: self._torque_step_limit)
+    torque_step_weight = property(lambda self: self._torque_step_weight)
     force_basis = property(lambda self: self._force_basis)
     posture_radius = property(lambda self: self._posture_radius)
     posture_rate = property(lambda self: self._posture_rate)
 
     def reset(self):
         super().reset()
+        self._last_torque = self.initial_torque
         self._last_gradient = None
+
+    def _contact_objective(self, hessian, gradient):
+        indices = self._step_indices
+        if self._last_torque is not None and indices is not None:
+            with np.errstate(over="raise", invalid="raise"):
+                hessian[indices, indices] += self.torque_step_weight
+                gradient[indices] -= self.torque_step_weight*self._last_torque
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         robot = self.robot
@@ -223,6 +257,10 @@ class RobustContactWBC(ContactWBC):
             kp, kd = _contraction_gains(self.posture_rate, dt, "posture_rate")
             lower[joints] = np.maximum(lower[joints], kp*(low-q)-kd*v)
             upper[joints] = np.minimum(upper[joints], kp*(high-q)-kd*v)
+        if self._last_torque is not None and self.torque_step_limit is not None:
+            torque = slice(self._bounds_start+nv, self._cone_start)
+            lower[torque] = np.maximum(lower[torque], self._last_torque-self.torque_step_limit)
+            upper[torque] = np.minimum(upper[torque], self._last_torque+self.torque_step_limit)
         basis = self.force_basis
         if callable(basis):
             basis = _force_basis(basis(state), nv)
@@ -251,7 +289,8 @@ class RobustContactWBC(ContactWBC):
 
     def _solve_formulation(self, state, dt, formulation, target=None):
         problem, terms, contact_rhs = formulation
-        exact = scaled = self._scaled_problem(problem)
+        with np.errstate(over="raise", invalid="raise"):
+            exact = scaled = self._scaled_problem(problem)
         task = None
         if target is not None:
             # A checked equality-constrained optimum solves both levels
@@ -305,6 +344,7 @@ class RobustContactWBC(ContactWBC):
             dual[:rows] = np.where(abs(values-scaled.lower) < 1.e-9, -1.,
                                    np.where(abs(values-scaled.upper) < 1.e-9, 1., 0.))
         outcome = self._control_result(state, dt, terms, contact_rhs, result, dual)
+        self._last_torque = outcome.command.torque
         self._last_gradient = scaled.gradient
         return outcome
 
@@ -342,9 +382,12 @@ class TubeContactWBC(RobustContactWBC):
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
-                 force_basis=None, posture_radius=None, posture_rate=None):
+                 force_basis=None, posture_radius=None, posture_rate=None,
+                 torque_step_limit=None, torque_step_weight=0., initial_torque=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
-                         posture_radius=posture_radius, posture_rate=posture_rate)
+                         posture_radius=posture_radius, posture_rate=posture_rate,
+                         torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
+                         initial_torque=initial_torque)
         self._com_radius = _radius(com_radius, 3, "com_radius")
         self._com_rate = _rate(com_rate, "com_rate")
 

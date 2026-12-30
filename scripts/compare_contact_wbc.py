@@ -73,12 +73,17 @@ def write_replay(path, runs):
 
 
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
-          push=(0., 3., 0.), budget=(0., 5., 0.), posture_radius=None,
-          posture_rate=None, com_radius=.004, com_rate=8., frames=None):
+          push=(0., 3., 0.), push_start=2., budget=(0., 5., 0.), posture_radius=None,
+          posture_rate=None, torque_step_limit=None, torque_step_weight=0.,
+          com_radius=.004, com_rate=8., frames=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ValueError("steps must be positive")
+    if torque_step_limit is not None and (not np.isfinite(torque_step_limit) or torque_step_limit < 0.):
+        raise ValueError("torque step limit must be finite and nonnegative")
+    if not np.isfinite(torque_step_weight) or torque_step_weight < 0.:
+        raise ValueError("torque step weight must be finite and nonnegative")
     if posture_radius is not None and (not np.isfinite(posture_radius) or posture_radius < 0.):
         raise ValueError("posture radius must be finite and nonnegative")
     if not np.isfinite(com_radius) or com_radius < 0.:
@@ -89,11 +94,20 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if (budget < 0.).any():
         raise ValueError("force budget must be nonnegative")
 
+    if not np.isfinite(push_start) or not 0. <= push_start <= DynamicsDemo.duration-.2:
+        raise ValueError("push_start must leave 0.2 s within the motion period")
+    start = round(push_start/DynamicsDemo.dt)
+    if abs(start*DynamicsDemo.dt-push_start) > 1.e-10:
+        raise ValueError("push_start must be on the control grid")
+
     demo = DynamicsDemo(urdf, amplitude=amplitude, controller="mpc" if reference == "mpc" else "wbc")
     robot, dt = demo.robot, demo.dt
 
+    stop = start + round(.2/dt)
+    period = round(demo.duration/dt)
+
     def external_force(state):
-        if 2. <= round(state.stamp, 9) % demo.duration < 2.2:
+        if start <= round(state.stamp/dt) % period < stop:
             return _force_map(state) @ push
         return np.zeros(robot.nv)
 
@@ -110,7 +124,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 "tube": TubeContactWBC}[backend]
         extras = dict(com_radius=com_radius, com_rate=com_rate) if backend == "tube" else {}
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius,
-                          posture_rate=posture_rate, **extras)
+                          posture_rate=posture_rate, torque_step_limit=torque_step_limit,
+                          torque_step_weight=torque_step_weight, **extras)
     loop = TorqueControlLoop(plant, robot, controller, dt)
     loop.reset()
     requested = None
@@ -132,9 +147,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         return requested
 
     results = dict(backend=backend, reference=reference, amplitude_m=amplitude,
-                   push_N=push.tolist(), budget_N=budget.tolist() if backend != "weighted" else None,
+                   push_N=push.tolist(), push_start_s=push_start,
+                   budget_N=budget.tolist() if backend != "weighted" else None,
                    posture_radius_rad=posture_radius if backend != "weighted" else None,
                    posture_rate_per_s=posture_rate if backend != "weighted" else None,
+                   torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
+                   torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
     if backend == "tube":
         results.update(com_radius_m=com_radius, com_rate_per_s=com_rate)
@@ -234,13 +252,19 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--amplitude", type=float, default=.035)
     parser.add_argument("--push", nargs=3, type=float, default=(0., 3., 0.),
-                        help="world force in N at the pelvis from 2.0 to 2.2 s")
+                        help="world force in N at the pelvis for 0.2 s")
+    parser.add_argument("--push-start", type=float, default=2.,
+                        help="push onset in seconds on the 5 ms grid of each 8 s period")
     parser.add_argument("--budget", nargs=3, type=float, default=(0., 5., 0.),
                         help="absolute world-axis force bounds in N for all except weighted")
     parser.add_argument("--posture-radius", type=float,
                         help="maximum joint change in rad for all except weighted")
     parser.add_argument("--posture-rate", type=float,
                         help="optional joint limit approach rate in 1/s for all except weighted")
+    parser.add_argument("--torque-step-limit", type=float,
+                        help="maximum change per joint in N m after the first command, except weighted")
+    parser.add_argument("--torque-step-weight", type=float, default=0.,
+                        help="weight on squared torque changes for all except weighted")
     parser.add_argument("--com-radius", type=float, default=.004,
                         help="CoM position radius per axis in m for tube")
     parser.add_argument("--com-rate", type=float, default=8.,

@@ -404,3 +404,114 @@ def test_contact_replay_preserves_measured_frames_and_failure_prefix(tmp_path):
     content = html.split('<script type="application/json" id="data">')[1].split("</script>")[0]
     assert json.loads(content)["runs"] == runs
     assert "__WBX_DATA__" not in html and '<script src=' not in html
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_torque_changes_use_previous_command_and_preserve_effort_limits(stance, kind):
+    robot, state = stance
+    target = robot.terms(state).com
+    kwargs = {"com_radius": .02} if kind is TubeContactWBC else {}
+    limits = np.linspace(.01, .2, robot.na)
+    limits[0], limits[-1] = 0., np.inf
+    weights = np.linspace(0., 2., robot.na)
+    controller = kind(robot, state, torque_step_limit=limits, torque_step_weight=weights, **kwargs)
+    baseline = kind(robot, state, **kwargs)
+    initial = controller.solve(state, target).command.torque
+    np.testing.assert_allclose(initial, baseline.solve(state, target).command.torque)
+    q0 = baseline.formulate(state, target).problem
+    q1 = controller.formulate(state, target).problem
+    rows = slice(controller._bounds_start+robot.nv, controller._cone_start)
+    cols = slice(robot.nv, robot.nv+robot.na)
+    np.testing.assert_allclose(q1.lower[rows], np.maximum(q0.lower[rows], initial-limits))
+    np.testing.assert_allclose(q1.upper[rows], np.minimum(q0.upper[rows], initial+limits))
+    np.testing.assert_allclose((q1.hessian-q0.hessian)[cols, cols], np.diag(weights))
+    np.testing.assert_allclose((q1.gradient-q0.gradient)[cols], -weights*initial)
+    second = controller.solve(state, target+[0., .01, 0.]).command.torque
+    assert np.all(abs(second-initial) <= limits+1e-8)
+    assert np.max(abs(second-initial)) > 1e-5
+    controller.reset()
+    np.testing.assert_allclose(controller.solve(state, target).command.torque, initial)
+
+
+def test_initial_torque_and_failed_solve_do_not_corrupt_history(stance):
+    robot, state = stance
+    target = robot.terms(state).com
+    seed = RobustContactWBC(robot, state).solve(state, target).command.torque.copy()
+    saved = seed.copy()
+    controller = TubeContactWBC(robot, state, com_radius=.001, initial_torque=seed,
+                                torque_step_limit=.05, torque_step_weight=.2)
+    seed.fill(0.)
+    np.testing.assert_array_equal(controller.initial_torque, saved)
+    with pytest.raises(RuntimeError):
+        controller.solve(state, target+[0., 1., 0.])
+    assert controller.previous is None
+    first = controller.solve(state, target).command.torque
+    assert np.max(abs(first-saved)) <= .05+1e-8
+    with pytest.raises(RuntimeError):
+        controller.solve(state, target+[0., 1., 0.])
+    np.testing.assert_array_equal(controller.previous[robot.nv:robot.nv+robot.na], first)
+    controller.reset()
+    np.testing.assert_allclose(controller.solve(state, target).command.torque, first)
+
+
+@pytest.mark.parametrize("name,bad", [
+    ("torque_step_limit", [-1.]), ("torque_step_limit", -1.), ("torque_step_limit", np.nan),
+    ("torque_step_weight", np.inf), ("torque_step_weight", True), ("torque_step_weight", -1.),
+    ("initial_torque", 1.), ("initial_torque", [0.]),
+])
+def test_invalid_torque_step_settings(stance, name, bad):
+    with pytest.raises(ValueError, match=name):
+        RobustContactWBC(*stance, **{name: bad})
+
+
+def test_push_start_uses_exact_control_ticks_in_simulator_and_replay(tmp_path):
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial, write_replay
+
+    runs = []
+    for amplitude in (0., 5.):
+        frames = []
+        report = trial("robust", steps=30, push=(0., amplitude, 0.), push_start=.05,
+                       torque_step_weight=.5, torque_step_limit=1., frames=frames)
+        assert report["completed_steps"] == 30
+        assert report["push_start_s"] == .05
+        assert report["max_torque_change_Nm"] <= 1.+1e-8
+        runs.append(dict(report=report, frames=frames))
+    left, right = (x["frames"] for x in runs)
+    assert left[:11] == right[:11]
+    assert left[11]["normal"] != right[11]["normal"]
+    page = tmp_path / "shift.html"
+    write_replay(page, runs[1:])
+    assert '"push_start_s":0.05' in page.read_text(encoding="utf8")
+    for bad in (-.005, .006, 7.805, np.nan, np.inf):
+        with pytest.raises(ValueError, match="push_start"):
+            trial("tube", steps=1, push_start=bad)
+
+
+def test_torque_history_is_immutable_and_first_step_can_be_infeasible(stance):
+    robot, state = stance
+    target = robot.terms(state).com
+    seed = robot.model.effortLimit[6:]+1.
+    controller = RobustContactWBC(robot, state, torque_step_limit=.1, initial_torque=seed)
+    with pytest.raises(RuntimeError, match="inconsistent"):
+        controller.solve(state, target)
+    assert controller.previous is None
+    for value in (controller.initial_torque, controller.torque_step_limit, controller.torque_step_weight):
+        with pytest.raises(ValueError):
+            value.setflags(write=True)
+    for bad in (np.zeros(robot.na, dtype=bool), np.full(robot.na, np.nan),
+                np.ones(robot.na, dtype=complex)):
+        with pytest.raises(ValueError, match="initial_torque"):
+            RobustContactWBC(robot, state, initial_torque=bad)
+    with pytest.raises(ValueError, match="torque_step_weight"):
+        RobustContactWBC(robot, state, torque_step_weight=np.finfo(float).max)
+
+
+@pytest.mark.parametrize("key", ["torque_step_weight", "torque_step_limit"])
+@pytest.mark.parametrize("value", [-.1, np.nan, np.inf])
+def test_invalid_contact_trial_torque_options(key, value):
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    with pytest.raises(ValueError, match="torque step"):
+        trial("robust", steps=1, **{key: value})

@@ -191,18 +191,19 @@ const names = {weighted:"加权基线", robust:"外力鲁棒", priority:"质心�
 const colors = {weighted:"#6e7893", robust:"#2965c8", priority:"#008675", tube:"#b35c18"};
 const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
 const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
-const magnitude = Math.hypot(...push), pushStep = Math.round(2/dt), pushEnd = Math.round(2.2/dt);
+const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);
+const pushEnd = pushStep + Math.round(.2/dt);
 const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
 let selected = runs.find(r=>r.report.backend==="priority") || longest;
-let step = end>=pushStep && magnitude ? Math.min(end,Math.round(2.1/dt)) : Math.floor(end/4);
+let step = end>=pushStep && magnitude ? Math.min(end,pushStep+Math.round(.1/dt)) : Math.floor(end/4);
 let angle = -17, key = "error", playing = false, last, cursor;
 $("model").textContent = "固定接触仿真 · " + 1/dt + " Hz";
 $("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC" : "解析参考") +
   "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
-$("note").textContent = magnitude ? "骨盆推力 ["+push.join(", ")+"] N　·　每 "+duration+" s 的 2.0–2.2 s" : "无外力";
+$("note").textContent = magnitude ? "骨盆推力 ["+push.join(", ")+"] N　·　每 "+duration+" s 的 "+seconds(pushStep)+"–"+seconds(pushEnd)+" s" : "无外力";
 $("time").max = end;
 $("cue").hidden = !magnitude || end < pushStep;
 $("time").disabled = $("play").disabled = !end;
@@ -447,6 +448,8 @@ function draw() {
   const extra=[];
   if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
   if (r.posture_rate_per_s!=null) extra.push(r.posture_rate_per_s+" s⁻¹");
+  if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
+  if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
   if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
   $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :
       (extra.join(" · ") || "拖动旋转视角");
