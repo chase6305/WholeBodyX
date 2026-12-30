@@ -105,7 +105,15 @@ DELAY_VALIDATION = {
 LAG_WEIGHTS = {
     "adaptive35": DELAY_VALIDATION["adaptive35"],
     "step1": replace(DELAY_VALIDATION["adaptive35"], torque_step_weight=1.),
+    "step45": replace(DELAY_VALIDATION["adaptive35"], torque_step_weight=1., reserve=.045),
     "knee2": replace(DELAY_VALIDATION["adaptive35"], joint_rates=tuple((name, 2.) for name, _ in KNEES)),
+}
+# Each pair of seeds covers all force-box corners on cases 2, 14, ..., 86.
+# Use separate streams to avoid reusing later cycles of velocity noise.
+LAG_DATASETS = {
+    "repeat": (7, 243107, 314251),
+    "fresh": (10, 536480, 711271),
+    "confirm": (11, 811874, 623590),
 }
 SPIKES = {
     "early500": ADAPTIVE["early500"],
@@ -228,14 +236,10 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
     if lag_weights is not None:
-        if lag_weights not in ("repeat", "fresh"):
-            raise ValueError("lag_weights must be repeat or fresh")
+        if lag_weights not in LAG_DATASETS:
+            raise ValueError("lag_weights must be repeat, fresh or confirm")
         delay, profiles, sensors, study = 10, LAG_WEIGHTS, 100, "lag_weights_"+lag_weights
-        block = 7
-        if lag_weights == "fresh":
-            # Independent seeds even for the later velocity noise cycles.
-            # Cases 2, 14, ..., 86 span all eight force-box corners.
-            block, force_seed, position_seed = 10, 536480, 711271
+        block, force_seed, position_seed = LAG_DATASETS[lag_weights]
     elif multirate:
         block, profiles, sensors, study = 9, MULTIRATE, 100, "multirate"
     elif spikes:
@@ -355,8 +359,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
-    dataset.add_argument("--lag-weights", choices=("repeat", "fresh"),
-                         help="compare WBC settings at 50 ms angle lag on cases 672..767 or 960..1055")
+    dataset.add_argument("--lag-weights", choices=tuple(LAG_DATASETS),
+                         help="compare WBC settings at 50 ms angle lag on the original or independent inputs")
     dataset.add_argument("--multirate", action="store_true",
                          help="sample angles at 20, 50 or 200 Hz with 200 Hz rates, case IDs 864..959")
     dataset.add_argument("--spikes", action="store_true",

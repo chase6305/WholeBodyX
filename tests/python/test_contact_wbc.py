@@ -1606,24 +1606,25 @@ def test_long_lag_weights_pair_distinct_noise_sets_and_cover_force_corners(monke
     monkeypatch.setattr(study, "trial", record)
     list(study.compare(2, delay_validation=True, selected=["adaptive35"]))
     reference = trials.pop()
-    corners = set()
-    for dataset in ("repeat", "fresh"):
+    for dataset, start in (("repeat", 672), ("fresh", 960), ("confirm", 1056)):
+        corners = set()
         for i in range(2, 96, 12):
             trials.clear()
             rows = list(study.compare(i, lag_weights=dataset))
-            assert [r["profile"] for r in rows] == ["adaptive35", "step1", "knee2"]
-            assert [k["torque_step_weight"] for k in trials] == [3., 1., 3.]
-            assert [k["joint_rates"][0][1] for k in trials] == [3., 3., 2.]
+            assert [r["profile"] for r in rows] == ["adaptive35", "step1", "step45", "knee2"]
+            assert [k["torque_step_weight"] for k in trials] == [3., 1., 1., 3.]
+            assert [k["contact_reserve"] for k in trials] == [.035, .035, .045, .035]
+            assert [k["joint_rates"][0][1] for k in trials] == [3., 3., 3., 2.]
             assert all(k["torque_step_limit"] == .5 for k in trials)
             assert all(r["position_lag_steps"] == 10 for r in rows)
             for key in ("joint_position_noise", "joint_velocity_noise"):
-                np.testing.assert_array_equal(trials[0][key], trials[1][key])
-                np.testing.assert_array_equal(trials[0][key], trials[2][key])
+                for other in trials[1:]:
+                    np.testing.assert_array_equal(trials[0][key], other[key])
                 if i == 2:
                     assert np.array_equal(reference[key], trials[0][key]) == (dataset == "repeat")
-            if dataset == "fresh":
-                assert rows[0]["case"] == 960+i
-                corners.add(tuple(trials[0]["push"]))
-    assert len(corners) == 8
+            assert rows[0]["case"] == start+i
+            corners.add(tuple(trials[0]["push"]))
+        if dataset != "repeat":
+            assert len(corners) == 8
     with pytest.raises(ValueError, match="lag_weights"):
         list(study.compare(0, lag_weights="invalid"))
