@@ -59,13 +59,17 @@ class CoMReferenceManager:
 
     Set early_replan_error (metres, max horizontal component) together
     with min_replan_period (seconds) to request an earlier scheduled
-    refresh. Its feedback gains account for the elapsed interval. Forced
+    refresh. With early_replan_mode="drift", trigger on the change in
+    signed tracking error since the plan was accepted. This avoids repeated
+    refreshes for a steady residual left by partial position feedback.
+    Tracking tolerance and reported errors always use absolute error.
+    Feedback gains account for the elapsed interval. Forced
     refreshes, expired plans and tracking failures bypass this schedule.
     """
 
     def __init__(self, planner, *, replan_period=0.1, tracking_tolerance=0.03,
                  periodic_feedback=1., periodic_velocity_feedback=None,
-                 early_replan_error=None, min_replan_period=None):
+                 early_replan_error=None, min_replan_period=None, early_replan_mode="absolute"):
         if not all(
             callable(getattr(planner, name, None)) for name in ("plan", "reset", "validate_plan")
         ):
@@ -80,6 +84,11 @@ class CoMReferenceManager:
         self._horizon, self._dt = int(planner.horizon), positive(planner.dt, "planner dt")
         self.replan_period = positive(replan_period, "replan period")
         self.tracking_tolerance = positive(tracking_tolerance, "tracking tolerance")
+        if not isinstance(early_replan_mode, str) or early_replan_mode not in ("absolute", "drift"):
+            raise ValueError("early_replan_mode must be absolute or drift")
+        if early_replan_mode == "drift" and early_replan_error is None:
+            raise ValueError("drift mode requires early_replan_error")
+        self._early_replan_mode = early_replan_mode
         if (early_replan_error is None) != (min_replan_period is None):
             raise ValueError("set both early_replan_error and min_replan_period")
         if early_replan_error is not None:
@@ -98,12 +107,26 @@ class CoMReferenceManager:
         self._clear()
 
     @property
+    def early_replan_mode(self):
+        return self._early_replan_mode
+
+    @property
     def periodic_feedback(self):
         return self._periodic_feedback
 
     @property
     def periodic_velocity_feedback(self):
         return self._periodic_velocity_feedback
+
+    def _early_due(self, stamp, control_dt, error, residual):
+        if self.early_replan_error is None:
+            return False
+        start = self.plan.stamp
+        if not _deadline_reached(stamp, start+self.min_replan_period, start, control_dt):
+            return False
+        if self.early_replan_mode == "drift":
+            error = np.max(np.abs(residual-self._initial_residual))
+        return error >= self.early_replan_error
 
     def _periodic_origin(self, measured, sample, fraction=1.):
         if self.periodic_feedback == self.periodic_velocity_feedback == 1.:
@@ -125,12 +148,14 @@ class CoMReferenceManager:
         self._last_stamp = self._next_replan = None
         self._clock_invalid = False
         self._pending_reason = "initial"
+        self._initial_residual = None
         self.continuity_fallbacks = 0
         self.early_replans = 0
 
     def invalidate(self, reason="forced"):
         self.plan = None
         self._next_replan = None
+        self._initial_residual = None
         self._pending_reason = reason
 
     def reset(self):
@@ -176,7 +201,8 @@ class CoMReferenceManager:
         error = None
         if previous is not None and previous.stamp <= stamp < previous.valid_until:
             previous_sample = previous.sample(stamp)
-            error = float(np.max(np.abs(measured.position[:2] - previous_sample[0])))
+            residual = measured.position[:2] - previous_sample[0]
+            error = float(np.max(np.abs(residual)))
         if force:
             reason = "forced"
         elif previous is None:
@@ -189,9 +215,7 @@ class CoMReferenceManager:
             reason = "tracking_error"
         elif _deadline_reached(stamp, self._next_replan, previous.stamp, control_dt):
             reason = "periodic"
-        elif (self.early_replan_error is not None and error >= self.early_replan_error
-              and _deadline_reached(stamp, previous.stamp+self.min_replan_period,
-                                    previous.stamp, control_dt)):
+        elif self._early_due(stamp, control_dt, error, residual):
             reason = "early"
         else:
             reason = "reused"
@@ -267,6 +291,8 @@ class CoMReferenceManager:
                     None, reason, (perf_counter() - started) * 1000, error, fallback, str(exc)
                 )
             self.plan, self._next_replan = plan, next_replan
+            if self.early_replan_mode == "drift":
+                self._initial_residual = measured.position[:2]-plan.states[0, 0]
             if reason == "early":
                 self.early_replans += 1
             solve_ms = (perf_counter() - started) * 1000

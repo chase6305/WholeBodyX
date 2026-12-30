@@ -323,3 +323,33 @@ def test_early_refresh_never_delays_tracking_recovery_or_masks_divergence():
 def test_invalid_early_schedule(threshold, period):
     with pytest.raises(ValueError, match="early_replan_error|min_replan_period"):
         CoMReferenceManager(planner(), early_replan_error=threshold, min_replan_period=period)
+
+
+def test_drift_trigger_uses_signed_change_since_acceptance_and_absolute_recovery():
+    manager = CoMReferenceManager(planner(), periodic_feedback=0., early_replan_error=.001,
+                                  min_replan_period=.01, early_replan_mode="drift")
+    assert manager.update(measured(), desired(0.), .005).replanned
+
+    def update(t, offset):
+        p, v, _ = manager.plan.sample(t)
+        state = measured(t, np.r_[p+[offset, 0.], .95], np.r_[v, 0.])
+        return manager.update(state, desired(t), .005)
+
+    assert update(.01, .002).reason == "early"
+    steady = update(.02, .0021)
+    assert steady.reason == "reused" and steady.tracking_error == pytest.approx(.0021)
+    assert update(.03, .0028).reason == "reused"
+    assert update(.04, .0032).reason == "early"
+    assert update(.05, -.0032).reason == "early"
+    assert update(.15, -.0032).reason == "periodic"
+    assert update(.16, -.0032).reason == "reused"
+    assert update(.165, -.031).reason == "tracking_error"
+    manager.reset()
+    assert manager.update(measured(), desired(0.), .005).replanned
+    assert update(.01, 0.).reason == "reused"
+
+
+@pytest.mark.parametrize("mode", [None, True, [], "unknown", "drift"])
+def test_invalid_or_incomplete_drift_schedule(mode):
+    with pytest.raises(ValueError, match="early_replan"):
+        CoMReferenceManager(planner(), early_replan_mode=mode)
