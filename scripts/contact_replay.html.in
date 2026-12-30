@@ -447,7 +447,9 @@ function draw() {
   for (const b of $("signals").children) pressed(b,key===b.dataset.key);
   const extra=[];
   if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
-  if (r.posture_rate_per_s!=null) extra.push(r.posture_rate_per_s+" s⁻¹");
+  const rate=r.posture_rate_per_s;
+  if (Array.isArray(rate)) extra.push("分关节 "+Math.min(...rate)+"–"+Math.max(...rate)+" s⁻¹");
+  else if (rate!=null) extra.push(rate+" s⁻¹");
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
   if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");

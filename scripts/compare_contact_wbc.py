@@ -74,7 +74,7 @@ def write_replay(path, runs):
 
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), push_start=2., budget=(0., 5., 0.), posture_radius=None,
-          posture_rate=None, torque_step_limit=None, torque_step_weight=0.,
+          posture_rate=None, joint_rates=(), torque_step_limit=None, torque_step_weight=0.,
           com_radius=.004, com_rate=8., periodic_feedback=1., frames=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
@@ -94,11 +94,16 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if (budget < 0.).any():
         raise ValueError("force budget must be nonnegative")
 
-    if not np.isfinite(push_start) or not 0. <= push_start <= DynamicsDemo.duration-.2:
-        raise ValueError("push_start must leave 0.2 s within the motion period")
+    if not np.isfinite(push_start) or not 0. <= push_start <= DynamicsDemo.duration:
+        raise ValueError("push_start must be within the motion period")
     start = round(push_start/DynamicsDemo.dt)
     if abs(start*DynamicsDemo.dt-push_start) > 1.e-10:
         raise ValueError("push_start must be on the control grid")
+
+    stop = start + round(.2/DynamicsDemo.dt)
+    period = round(DynamicsDemo.duration/DynamicsDemo.dt)
+    if stop > period:
+        raise ValueError("push_start must leave 0.2 s within the motion period")
 
     demo = DynamicsDemo(urdf, amplitude=amplitude, controller="mpc" if reference == "mpc" else "wbc")
     robot, dt = demo.robot, demo.dt
@@ -107,8 +112,24 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     elif periodic_feedback != 1.:
         raise ValueError("periodic_feedback requires the mpc reference")
 
-    stop = start + round(.2/dt)
-    period = round(demo.duration/dt)
+    joint_names = [None]*robot.na
+    for name, joint in zip(robot.model.names, robot.model.joints):
+        if joint.idx_v >= 6:
+            joint_names[joint.idx_v-6] = name
+    if joint_rates:
+        if posture_rate is None or np.ndim(posture_rate):
+            raise ValueError("joint_rates requires a scalar posture_rate")
+        if (np.asarray(posture_rate).dtype.kind not in "iuf" or
+                not np.isfinite(posture_rate) or posture_rate <= 0.):
+            raise ValueError("posture_rate must be positive and finite")
+        rates = np.full(robot.na, float(posture_rate))
+        seen = set()
+        for name, rate in joint_rates:
+            if name not in joint_names or name in seen:
+                raise ValueError(f"unknown or repeated actuated joint: {name}")
+            rates[joint_names.index(name)] = float(rate)
+            seen.add(name)
+        posture_rate = rates
 
     def external_force(state):
         if start <= round(state.stamp/dt) % period < stop:
@@ -156,27 +177,30 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             velocity_jump = max(velocity_jump, float(np.max(abs(requested.velocity[:2]-vel))))
         return requested
 
+    rates = None
+    if backend != "weighted" and controller.posture_rate is not None:
+        rates = np.asarray(controller.posture_rate).tolist()
     results = dict(backend=backend, reference=reference, amplitude_m=amplitude,
                    push_N=push.tolist(), push_start_s=push_start,
                    budget_N=budget.tolist() if backend != "weighted" else None,
                    posture_radius_rad=posture_radius if backend != "weighted" else None,
-                   posture_rate_per_s=posture_rate if backend != "weighted" else None,
+                   posture_rate_per_s=rates,
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if isinstance(results["posture_rate_per_s"], list):
+        results.update(joint_names=joint_names)
     if backend == "tube":
         results.update(com_radius_m=com_radius, com_rate_per_s=com_rate)
     peak_error = squared = torque = contact = violation = motion = shift = 0.
+    cycle_squared = 0.
+    cycle_rms = []
     last_torque = None
     max_change = change_squared = 0.
     peak_reference = np.zeros(3)
     projected = 0
     stride = (steps+3199)//3200
     peak_steps, peak_frames = {}, {}
-    joint_names = [None]*robot.na
-    for name, joint in zip(robot.model.names, robot.model.joints):
-        if joint.idx_v >= 6:
-            joint_names[joint.idx_v-6] = name
     try:
         if frames is not None:
             frames.append(_frame(demo, plant, robot.terms(plant.read())))
@@ -189,6 +213,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             local = requested.position + dt*(requested.velocity + .5*dt*requested.acceleration)
             peak_reference = np.maximum(peak_reference, np.abs(com-local))
             squared += error**2
+            if steps > period:
+                cycle_squared += error**2
+                if plant.steps % period == 0:
+                    cycle_rms.append(1000.*np.sqrt(cycle_squared/period))
+                    cycle_squared = 0.
             efforts = abs(result.command.torque)
             excursions = abs(state.q[7:]-demo.state.q[7:])
             effort = float(efforts.max())
@@ -237,6 +266,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                        max_replan_position_jump_mm=1000.*position_jump,
                        max_replan_velocity_jump_mm_s=1000.*velocity_jump,
                        continuity_fallbacks=demo.reference_manager.continuity_fallbacks)
+    if steps > period:
+        results.update(cycle_com_rms_mm=cycle_rms)
     if plant.steps >= 2:
         results.update(max_torque_change_Nm=max_change,
                        rms_torque_change_Nm=np.sqrt(change_squared/(plant.steps-1)))
@@ -278,6 +309,8 @@ if __name__ == "__main__":
                         help="maximum joint change in rad for all except weighted")
     parser.add_argument("--posture-rate", type=float,
                         help="optional joint limit approach rate in 1/s for all except weighted")
+    parser.add_argument("--joint-rate", dest="joint_rates", nargs=2, action="append",
+                        metavar=("JOINT", "RATE"), help="override --posture-rate by joint name, repeatable")
     parser.add_argument("--torque-step-limit", type=float,
                         help="maximum change per joint in N m after the first command, except weighted")
     parser.add_argument("--torque-step-weight", type=float, default=0.,

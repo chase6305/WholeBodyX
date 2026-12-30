@@ -529,3 +529,72 @@ def test_contact_trial_reports_periodic_mpc_reference_jumps():
             assert result[key] > 0. if gain else result[key] == 0.
     with pytest.raises(ValueError, match="requires the mpc reference"):
         trial("robust", steps=1, periodic_feedback=.5)
+
+
+def test_joint_specific_approach_rates_match_scalar_bounds(stance):
+    robot, state = stance
+    target = robot.terms(state).com
+    rates = np.where(np.arange(robot.na) % 2, 3., 8.)
+    vector = PriorityContactWBC(robot, state, posture_rate=rates, posture_radius=.05)
+    rates.fill(0.)
+    with pytest.raises(ValueError):
+        vector.posture_rate.setflags(write=True)
+    vector.reset()
+    problem = vector.formulate(state, target).problem
+    start = vector._bounds_start+6
+    for rate in (3., 8.):
+        fixed = PriorityContactWBC(robot, state, posture_rate=rate, posture_radius=.05)
+        other = fixed.formulate(state, target).problem
+        indices = start+np.flatnonzero(vector.posture_rate == rate)
+        assert indices.size
+        np.testing.assert_array_equal(problem.lower[indices], other.lower[indices])
+        np.testing.assert_array_equal(problem.upper[indices], other.upper[indices])
+    assert problem.upper[start] > problem.upper[start+1]
+    result = vector.solve(state, target)
+    assert result.violation <= 1e-7
+    assert result.command.torque.shape == (robot.na,)
+
+
+def test_invalid_joint_rate_vectors(stance):
+    robot, state = stance
+    target = robot.terms(state).com
+    for value in (0., -1., np.nan, np.inf, 401., 1.e-300):
+        rates = np.full(robot.na, 4.)
+        rates[-1] = value
+        with pytest.raises(ValueError, match="posture_rate"):
+            RobustContactWBC(robot, state, posture_rate=rates).formulate(state, target)
+    for rates in (np.ones(robot.na, dtype=bool), np.ones((robot.na, 1)),
+                  np.ones(robot.na, dtype=complex), np.ones(robot.na-1)):
+        with pytest.raises(ValueError, match="posture_rate"):
+            RobustContactWBC(robot, state, posture_rate=rates)
+
+
+def test_contact_trial_maps_rate_overrides_by_name_and_reports_model_order():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    overrides = [("right_knee_joint", 3.), ("left_knee_joint", "4")]
+    row = trial("priority", steps=6, posture_rate=8., joint_rates=overrides)
+    assert row["completed_steps"] == 6
+    rates = dict(zip(row["joint_names"], row["posture_rate_per_s"], strict=True))
+    assert rates.pop("right_knee_joint") == 3. and rates.pop("left_knee_joint") == 4.
+    assert len(rates) == 17 and set(rates.values()) == {8.}
+    json.dumps(row, allow_nan=False)
+    for bad in (overrides*2, [("root_joint", 4.)], [("unknown", 4.)]):
+        with pytest.raises(ValueError, match="actuated joint"):
+            trial("priority", steps=1, posture_rate=8., joint_rates=bad)
+    with pytest.raises(ValueError, match="scalar posture_rate"):
+        trial("priority", steps=1, joint_rates=overrides)
+
+
+def test_contact_trial_reports_only_complete_motion_cycles(monkeypatch):
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import DynamicsDemo, trial
+
+    monkeypatch.setattr(DynamicsDemo, "duration", .25)
+    frames = []
+    report = trial("robust", amplitude=0., steps=105, push_start=.05, frames=frames)
+    assert report["completed_steps"] == 105
+    errors = np.array([frame["error"] for frame in frames[1:101]]).reshape(2, 50)
+    np.testing.assert_allclose(report["cycle_com_rms_mm"],
+                               np.sqrt((errors**2).mean(axis=1)), atol=1.e-5)

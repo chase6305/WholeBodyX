@@ -117,6 +117,36 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push
 会缩小可行范围。例如保持同样的 4 mm 误差带和侧推，取 0.35 rad 上限与 8 s⁻¹ 时，
 控制器仅完成 325 步即报告无解。
 
+### 分关节设置姿态收敛率
+
+`posture_rate` 也接受长度为 `robot.na` 的向量，按模型驱动关节顺序排列。每项须为正有限数，
+并且乘以控制周期后不超过 2。较小的值通常让关节更早减速。可以只调整双膝，
+给其他关节保留纠正质心误差的空间。
+
+```python
+import numpy as np
+from wholebodyx import PriorityContactWBC
+
+rates = np.full(robot.na, 8.)
+for name in ("left_knee_joint", "right_knee_joint"):
+    joint = robot.model.joints[robot.model.getJointId(name)]
+    rates[joint.idx_v - 6] = 3.
+controller = PriorityContactWBC(robot, initial, force_basis=force_basis,
+                                posture_radius=.5, posture_rate=rates,
+                                torque_step_limit=.5, torque_step_weight=.1)
+```
+
+脚本中 `--posture-rate` 设置通用值，重复使用 `--joint-rate 关节名 数值` 覆盖指定关节。
+向量会与 `joint_names` 一起写入 JSON。下面的命令连续运行 12 个 8 s 周期，期间保留控制器历史。
+`cycle_com_rms_mm` 逐个列出完整周期的质心误差，末尾不足一周期的样本只计入总体指标。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_wbc.py --backend priority --reference mpc \
+  --amplitude .05 --push 0 -5 0 --push-start .635 --posture-radius .5 --posture-rate 8 \
+  --joint-rate left_knee_joint 3 --joint-rate right_knee_joint 3 --periodic-feedback .1 \
+  --torque-step-limit .5 --torque-step-weight .1 --steps 19200 --html /tmp/h1-knees.html
+```
+
 ## 直接约束相邻命令的力矩差
 
 `RobustContactWBC`、`PriorityContactWBC` 和 `TubeContactWBC` 支持下面三个可选参数。

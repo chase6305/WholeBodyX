@@ -56,15 +56,23 @@ def _braking_acceleration(distance, speed, dt):
     return (u-speed)/dt
 
 
-def _rate(value, name):
-    if np.ndim(value) or np.asarray(value).dtype.kind not in "iuf":
+def _rate(value, name, count=None):
+    values = np.asarray(value)
+    if count is not None and values.ndim:
+        if values.shape != (count,) or values.dtype.kind not in "iuf":
+            raise ValueError(f"{name} must be a scalar or a vector of length {count}")
+        rates = _immutable(values)
+        if not np.isfinite(rates).all() or (rates <= 0.).any():
+            raise ValueError(f"{name} must be positive and finite")
+        return rates
+    if values.ndim or values.dtype.kind not in "iuf":
         raise ValueError(f"{name} must be a real scalar")
     return positive(value, name)
 
 
 def _contraction_gains(rate, dt, name):
     """Acceleration gains for a trapezoidal position and filtered error band."""
-    if rate*dt > 2.:
+    if np.any(rate*dt > 2.):
         raise ValueError(f"{name} * dt must not exceed 2")
     # For z = e + e_dot/rate and rho = (2-b)/b the bound on relative
     # acceleration -kp*e - kd*e_dot + kp*w gives the convex updates
@@ -73,7 +81,7 @@ def _contraction_gains(rate, dt, name):
     b = 1. + .5*rate*dt
     kp = (rate/b)*(rate/b)
     kd = (rate/b)*(1. + 1./b)
-    if not np.isfinite(kp) or kp == 0. or b == 1.:
+    if not np.all(np.isfinite(kp) & (kp > 0.) & (b > 1.)):
         raise ValueError(f"{name} cannot be represented at the control interval")
     return kp, kd
 
@@ -186,6 +194,7 @@ class RobustContactWBC(ContactWBC):
     None only tightens the braking bounds. The optional posture_radius
     limits excursions around the initial joint positions. Set posture_rate
     in 1/s to damp motion as joints approach these or the physical limits.
+    A scalar applies to all actuators. A vector uses model actuator order.
     torque_step_limit bounds each actuator's change in N m per command.
     torque_step_weight penalizes squared changes in the weighted objective.
     Both use the last successful solve. The first command after reset
@@ -202,7 +211,8 @@ class RobustContactWBC(ContactWBC):
         self._force_basis = force_basis
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
-        self._posture_rate = None if posture_rate is None else _rate(posture_rate, "posture_rate")
+        self._posture_rate = (None if posture_rate is None else
+                              _rate(posture_rate, "posture_rate", dynamics.na))
         self._torque_step_limit = (None if torque_step_limit is None else
                                    _radius(torque_step_limit, dynamics.na, "torque_step_limit"))
         weights = _radius(torque_step_weight, dynamics.na, "torque_step_weight")
