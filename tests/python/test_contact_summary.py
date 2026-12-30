@@ -1,0 +1,44 @@
+"""Check pairing, censored trajectories and sensor budgets independently."""
+
+import pytest
+
+from summarize_contact_tube import summarize
+
+
+def sample(profile, case, **changes):
+    row = dict(study="example", case=case, profile=profile, requested_steps=1600, completed_steps=1600,
+               status="completed", position_sigma_rad=.0001, amplitude_m=.05, push_N=[1., 5., -3.],
+               push_start_s=0., push_duration_s=8., peak_velocity_noise_rad_s=.01,
+               reference_axis_peak_mm=[1.], filtered_reference_axis_peak_mm=[3.],
+               peak_joint_change_rad=.3, peak_filtered_joint_change_rad=.34, posture_radius_rad=.35,
+               torque_step_limit_Nm=.5, max_torque_change_Nm=.4, replans=800, com_rms_mm=0.)
+    return dict(row, **changes)
+
+
+def test_matched_means_keep_completed_excesses_and_exclude_partial_runs():
+    rows = [sample("x", 1), sample("x", 2, replans=900),
+            sample("y", 2, status="stopped", completed_steps=100, replans=20),
+            sample("y", 1, replans=400, peak_filtered_joint_change_rad=.36,
+                   peak_measured_velocity_error_rad_s=.019, joint_velocity_error_rad_s=.018)]
+    result = summarize(rows, "x", "y")
+    assert result["common_completed"] == [1]
+    assert result["profiles"]["x"]["rate_budget_checked"] == 0
+    y = result["profiles"]["y"]
+    assert y["completed"] == 1 and y["within_bounds"] == 0
+    assert y["stopped"] == [dict(case=2, steps=100, detail="")]
+    assert y["excesses"] == [dict(case=1, metrics=["filtered_posture"])]
+    assert y["rate_budget_exceeded"] == [1]
+    assert result["paired_means"]["replans"] == dict(baseline=800, candidate=400, change_percent=-50.)
+    assert result["paired_means"]["com_rms_mm"]["change_percent"] is None
+    assert summarize(rows[1:3], "x", "y")["paired_means"] == {}
+
+
+def test_reject_unmatched_duplicate_or_mixed_trials():
+    a, b = sample("x", 1, position_lag_steps=4), sample("y", 1, position_lag_steps=0)
+    assert summarize([a, b], "x", "y")["position_lag_steps"] == 4
+    for rows in ([], [a], [a, b, a], [a, dict(b, case=2)], [a, dict(b, push_duration_s=1.)],
+                 [a, dict(b, position_sigma_rad=.0002)], [a, dict(b, position_lag_steps=10)]):
+        with pytest.raises(ValueError):
+            summarize(rows, "x", "y")
+    with pytest.raises(ValueError, match="distinct"):
+        summarize([a], "x", "x")

@@ -1,0 +1,90 @@
+"""Summarize two matched profiles from compare_contact_tube.py JSON lines."""
+
+import argparse
+import json
+from statistics import mean
+import sys
+
+from compare_contact_tube import observed_excesses
+
+
+def summarize(rows, baseline, candidate):
+    """Report all stops and excesses, averaging metrics only on common completions."""
+    if baseline == candidate:
+        raise ValueError("choose two distinct profiles")
+    groups = {baseline: {}, candidate: {}}
+    studies, lags = set(), set()
+    for row in rows:
+        name = row["profile"]
+        if name not in groups:
+            continue
+        case = row["case"]
+        if case in groups[name]:
+            raise ValueError(f"duplicate {name} in case {case}")
+        studies.add((row["study"], row["requested_steps"], row["position_sigma_rad"]))
+        # A synchronized control can be paired with any one delay.
+        if row.get("position_lag_steps"):
+            lags.add(row["position_lag_steps"])
+        groups[name][case] = row
+    left, right = groups.values()
+    if not left or left.keys() != right.keys():
+        raise ValueError("both profiles must cover the same nonempty set of cases")
+    if len(studies) != 1 or len(lags) > 1:
+        raise ValueError("use one study, duration, noise level and delay")
+    for case in left:
+        for key in ("amplitude_m", "push_N", "push_start_s", "push_duration_s", "peak_velocity_noise_rad_s"):
+            if left[case][key] != right[case][key]:
+                raise ValueError(f"mismatched {key} in case {case}")
+
+    common = set(left)
+    profiles = {}
+    for name, group in groups.items():
+        stopped, excesses, over = [], [], []
+        checked = 0
+        for case, row in sorted(group.items()):
+            excess = observed_excesses(row)
+            if excess is None:
+                stopped.append(dict(case=case, steps=row["completed_steps"], detail=row.get("detail", "")))
+                common.discard(case)
+                continue
+            if excess:
+                excesses.append(dict(case=case, metrics=excess))
+            if "peak_measured_velocity_error_rad_s" in row and row.get("joint_velocity_error_rad_s") is not None:
+                checked += 1
+                if row["peak_measured_velocity_error_rad_s"] > row["joint_velocity_error_rad_s"]:
+                    over.append(case)
+        completed = len(group)-len(stopped)
+        profiles[name] = dict(completed=completed, within_bounds=completed-len(excesses),
+                              stopped=stopped, excesses=excesses,
+                              rate_budget_checked=checked, rate_budget_exceeded=over)
+
+    paired = {}
+    for key in ("replans", "com_rms_mm", "rms_torque_change_Nm",
+                "rms_measured_position_error_rad", "rms_measured_velocity_error_rad_s"):
+        if common and all(key in group[i] for group in groups.values() for i in common):
+            a, b = (mean(group[i][key] for i in common) for group in groups.values())
+            paired[key] = dict(baseline=a, candidate=b, change_percent=100*(b/a-1) if a else None)
+    study, steps, noise = studies.pop()
+    return dict(study=study, requested_steps=steps, position_sigma_rad=noise,
+                position_lag_steps=max(lags, default=0), baseline=baseline, candidate=candidate,
+                cases=len(left), profiles=profiles, common_completed=sorted(common), paired_means=paired)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline")
+    parser.add_argument("candidate")
+    parser.add_argument("inputs", nargs="*", help="JSONL files from one study (default stdin)")
+    args = parser.parse_args()
+
+    def records():
+        if not args.inputs:
+            yield from (json.loads(line) for line in sys.stdin if line.strip())
+        for path in args.inputs:
+            with open(path, encoding="utf-8") as stream:
+                yield from (json.loads(line) for line in stream if line.strip())
+
+    try:
+        print(json.dumps(summarize(records(), args.baseline, args.candidate), allow_nan=False, indent=2))
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        parser.error(str(exc))
