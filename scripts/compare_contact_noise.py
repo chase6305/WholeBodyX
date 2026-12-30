@@ -9,8 +9,8 @@ from compare_contact_rates import KNEES
 from compare_contact_wbc import trial
 
 
-def scenario(index):
-    rng = np.random.default_rng(982314+index)
+def scenario(index, *, seed=982314):
+    rng = np.random.default_rng(seed+index)
     amplitude = .05 if index % 2 == 0 else float(rng.uniform(.035, .05))
     duration = (.2, 1., 8.)[index % 3]
     direction = rng.choice([-1., 1.], 3) if (index//2) % 2 else rng.uniform(-1., 1., 3)

@@ -72,22 +72,32 @@ def write_replay(path, runs):
     path.write_text(template.replace("__WBX_DATA__", payload), encoding="utf8")
 
 
-class _VelocityMeasurements:
+class _JointMeasurements:
     """Alter only the controller observation, leaving the plant and recorded state intact."""
 
-    def __init__(self, plant, noise, steps, na):
-        samples = np.asarray(noise)
-        if (samples.shape != (steps, na) or samples.dtype.kind not in "iuf"
-                or not np.isfinite(samples).all()):
-            raise ValueError("joint_velocity_noise must be a finite (steps, na) array")
-        self.plant, self.samples = plant, samples
+    def __init__(self, plant, noise, steps, na, position_noise=None):
+        def checked(value, name):
+            if value is None:
+                return None
+            samples = np.asarray(value)
+            if (samples.shape != (steps, na) or samples.dtype.kind not in "iuf"
+                    or not np.isfinite(samples).all()):
+                raise ValueError(f"{name} must be a finite (steps, na) array")
+            return samples
+
+        self.plant = plant
+        self.velocity = checked(noise, "joint_velocity_noise")
+        self.position = checked(position_noise, "joint_position_noise")
         self.write, self.stop = plant.write, plant.stop
 
     def read(self):
         state = self.plant.read()
-        v = state.v.copy()
-        v[6:] += self.samples[self.plant.steps]
-        return DynamicsState(state.q, v, state.stamp)
+        q, v = state.q.copy(), state.v.copy()
+        if self.velocity is not None:
+            v[6:] += self.velocity[self.plant.steps]
+        if self.position is not None:
+            q[7:] += self.position[self.plant.steps]
+        return DynamicsState(q, v, state.stamp)
 
 
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
@@ -95,8 +105,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
           torque_step_limit=None, torque_step_weight=0.,
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
-          contact_reserve=None, periodic_feedback=1.,
-          replan_period=.1, frames=None, joint_velocity_noise=None):
+          com_observer_gain=None, contact_reserve=None, periodic_feedback=1.,
+          periodic_velocity_feedback=None, replan_period=.1, frames=None,
+          joint_velocity_noise=None, joint_position_noise=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -141,10 +152,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     robot, dt = demo.robot, demo.dt
     if demo.planner is not None:
         demo.reference_manager = CoMReferenceManager(
-            demo.planner, periodic_feedback=periodic_feedback, replan_period=replan_period
+            demo.planner, periodic_feedback=periodic_feedback, replan_period=replan_period,
+            periodic_velocity_feedback=periodic_velocity_feedback
         )
-    elif periodic_feedback != 1. or replan_period != .1:
-        raise ValueError("changing periodic_feedback or replan_period requires the mpc reference")
+    elif periodic_feedback != 1. or periodic_velocity_feedback is not None or replan_period != .1:
+        raise ValueError("changing periodic feedback or replan_period requires the mpc reference")
 
     joint_names = [None]*robot.na
     for name, joint in zip(robot.model.names, robot.model.joints):
@@ -186,12 +198,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                           posture_rate=posture_rate, joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
                           torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
-                          com_bias_alpha=com_bias_alpha, **extras)
+                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain, **extras)
     if contact_reserve is not None:
         controller.contact_reserve = contact_reserve
     driver = plant
-    if joint_velocity_noise is not None:
-        driver = _VelocityMeasurements(plant, joint_velocity_noise, steps, robot.na)
+    if joint_velocity_noise is not None or joint_position_noise is not None:
+        driver = _JointMeasurements(plant, joint_velocity_noise, steps, robot.na, joint_position_noise)
     loop = TorqueControlLoop(driver, robot, controller, dt)
     loop.reset()
     requested = None
@@ -232,6 +244,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if backend != "weighted" and com_observer_gain is not None:
+        results["com_observer_gain"] = controller.com_observer_gain
     if backend != "weighted" and joint_velocity_error is not None:
         results["joint_velocity_error_rad_s"] = np.asarray(joint_velocity_error).tolist()
     if isinstance(results["posture_rate_per_s"], list) or isinstance(
@@ -309,6 +323,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    replans=demo.planner.replans if demo.planner is not None else 0,
                    projected_steps=projected)
     if demo.reference_manager is not None:
+        if periodic_velocity_feedback is not None:
+            results["periodic_velocity_feedback"] = demo.reference_manager.periodic_velocity_feedback
         results.update(periodic_feedback=demo.reference_manager.periodic_feedback,
                        replan_period_s=demo.reference_manager.replan_period,
                        max_replan_position_jump_mm=1000.*position_jump,
@@ -345,6 +361,8 @@ if __name__ == "__main__":
     parser.add_argument("--urdf", type=Path, default=URDF)
     parser.add_argument("--replan-period", type=float, default=.1,
                         help="time in seconds between scheduled MPC updates")
+    parser.add_argument("--periodic-velocity-feedback", type=float,
+                        help="override the velocity fraction at scheduled MPC replans")
     parser.add_argument("--periodic-feedback", type=float, default=1.,
                         help="fraction of measured position and velocity error at periodic MPC updates")
     parser.add_argument("--steps", type=int, default=1600)
@@ -373,6 +391,8 @@ if __name__ == "__main__":
                         help="per-axis cap in m/s² on measured acceleration bias compensation, except weighted")
     parser.add_argument("--com-bias-alpha", type=float, default=1.,
                         help="weight of the latest measured residual, requires --com-bias-limit")
+    parser.add_argument("--com-observer-gain", type=float,
+                        help="position observer in (0,1], requires --com-bias-limit and default alpha")
     parser.add_argument("--contact-reserve", type=float, help="shrink contact cones by a fraction in [0, .75]")
     parser.add_argument("--com-radius", type=float, default=.004,
                         help="CoM position radius per axis in m for tube")

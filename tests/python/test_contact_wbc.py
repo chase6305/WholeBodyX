@@ -849,20 +849,25 @@ def test_joint_velocity_error_validation_and_reset(stance):
 
 
 def test_contact_velocity_noise_changes_observations_only(stance):
-    from compare_contact_wbc import _VelocityMeasurements, trial
+    from compare_contact_wbc import _JointMeasurements, trial
 
     robot, initial = stance
     plant = FixedContactSimulator(robot, initial, .005)
     noise = np.full((2, robot.na), .003)
-    sensor = _VelocityMeasurements(plant, noise, 2, robot.na)
+    positions = np.full_like(noise, 1e-6)
+    sensor = _JointMeasurements(plant, noise, 2, robot.na, positions)
     measured = sensor.read()
-    np.testing.assert_array_equal(measured.q, initial.q)
+    np.testing.assert_array_equal(measured.q[:7], initial.q[:7])
+    np.testing.assert_array_equal(measured.q[7:], initial.q[7:]+positions[0])
+    np.testing.assert_array_equal(plant.read().q, initial.q)
     np.testing.assert_array_equal(measured.v[:6], initial.v[:6])
     np.testing.assert_array_equal(measured.v[6:], initial.v[6:]+noise[0])
     np.testing.assert_array_equal(plant.read().v, initial.v)
     for bad in (noise[:, :-1], noise[:1], noise*float("inf"), noise.astype(complex)):
         with pytest.raises(ValueError, match="joint_velocity_noise"):
-            _VelocityMeasurements(plant, bad, 2, robot.na)
+            _JointMeasurements(plant, bad, 2, robot.na)
+        with pytest.raises(ValueError, match="joint_position_noise"):
+            _JointMeasurements(plant, None, 2, robot.na, bad)
     kwargs = dict(steps=2, posture_radius=.5, posture_rate=8.)
     base = trial("priority", **kwargs)
     zero = trial("priority", **kwargs, joint_velocity_noise=noise*0., joint_velocity_error=0.)
@@ -887,3 +892,116 @@ def test_noise_comparison_pairs_the_same_sensor_samples(monkeypatch):
     assert all(np.array_equal(x, samples[0]) for x in samples)
     assert np.array_equal(samples[0], script.scenario(2)["joint_velocity_noise"])
     assert not np.array_equal(samples[0], script.scenario(3)["joint_velocity_noise"])
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_position_observer_updates_only_the_nominal_com_task(stance, kind):
+    robot, state = stance
+    dt, gain = .005, .4
+    options = dict(posture_radius=.5, posture_rate=8., joint_velocity_error=.015,
+                   force_basis=np.eye(robot.nv, 3)*.1)
+    if kind is TubeContactWBC:
+        options["com_radius"] = .01
+    caps = np.array([0., .03, .2])
+    plain = kind(robot, state, **options)
+    observed = kind(robot, state, com_bias_limit=caps, com_observer_gain=gain, **options)
+    target = robot.terms(state).com
+    first = observed.solve(state, target, dt)
+    raw = plain.solve(state, target, dt)
+    np.testing.assert_array_equal(first.command.torque, raw.command.torque)
+    # Force a position innovation and a separate velocity measurement error.
+    following = robot.integrate(state, first.acceleration, dt)
+    q, v = following.q.copy(), following.v.copy()
+    q[:3] += [1.e-5, 5.e-5, -3.e-6]
+    v[6:] += .003
+    measured = DynamicsState(q, v, dt)
+    terms = robot.terms(measured)
+    prev = first.terms
+    acc = prev.com_jacobian @ first.acceleration + prev.com_drift
+    delta = terms.com - (prev.com + dt*prev.com_velocity + .5*dt**2*acc)
+    est_v = prev.com_velocity + dt*acc + 1.5*gain**2*(2-gain)*delta/dt
+    bias = np.clip(gain**3*delta/dt**2, -caps, caps)
+    correction = np.clip(bias+16*(est_v-terms.com_velocity), -caps, caps)
+    assert correction[0] == 0. and correction[1] == caps[1]
+    assert 0. < abs(correction[2]) < caps[2]
+    p = plain.formulate(measured, target, .008).problem
+    for _ in range(2):
+        r = observed.formulate(measured, target, .008).problem
+        for field in ("hessian", "constraint", "lower", "upper"):
+            np.testing.assert_array_equal(getattr(p, field), getattr(r, field))
+        diff = np.zeros_like(p.gradient)
+        diff[:robot.nv] = 1000.*terms.com_jacobian.T @ correction
+        np.testing.assert_allclose(r.gradient-p.gradient, diff, atol=2.e-10)
+    if kind is PriorityContactWBC:
+        _, nominal = plain.formulate_levels(measured, target)
+        _, adjusted = observed.formulate_levels(measured, target)
+        np.testing.assert_allclose(adjusted, nominal-correction, atol=1.e-11)
+    if kind is TubeContactWBC:
+        with pytest.raises(RuntimeError):
+            observed.solve(measured, target+[0., 1., 0.])
+        np.testing.assert_array_equal(observed.formulate(measured, target, .008).problem.gradient,
+                                      r.gradient)
+    late = DynamicsState(q, v, 2*dt)
+    np.testing.assert_array_equal(observed.formulate(late, target, .008).problem.gradient, p.gradient)
+    observed.reset()
+    np.testing.assert_array_equal(observed.formulate(measured, target, .008).problem.gradient, p.gradient)
+
+
+def test_position_observer_tracks_constant_unmodelled_acceleration(stance):
+    robot, initial = stance
+    gain, h = .4, .005
+    controller = PriorityContactWBC(robot, initial, com_bias_limit=.2, com_observer_gain=gain)
+    target = robot.terms(initial).com
+    state = initial
+    for _ in range(40):
+        outcome = controller.solve(state, target, h)
+        # An independent unmodelled acceleration in the free flyer's lateral direction.
+        a = outcome.acceleration.copy()
+        a[1] += .06
+        state = robot.integrate(state, a, h)
+    _, v, bias = controller._observer_state(state, robot.terms(state))
+    assert bias[1] == pytest.approx(.06, abs=1.e-3)
+    np.testing.assert_allclose(v, robot.terms(state).com_velocity, atol=2.e-5)
+
+
+def test_position_observer_requires_a_cap_and_excludes_velocity_differencing(stance):
+    for invalid in (True, -1., 0., [1.], np.inf, np.nan, 1.01):
+        with pytest.raises(ValueError, match="com_observer_gain"):
+            RobustContactWBC(*stance, com_observer_gain=invalid, com_bias_limit=.1)
+    with pytest.raises(ValueError, match="com_bias_limit"):
+        PriorityContactWBC(*stance, com_observer_gain=.2)
+    with pytest.raises(ValueError, match="com_bias_alpha"):
+        TubeContactWBC(*stance, com_radius=.01, com_bias_limit=.2, com_bias_alpha=.5,
+                       com_observer_gain=.25)
+
+
+def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypatch):
+    pytest.importorskip("pinocchio")
+    import compare_contact_observer as sweep
+
+    samples = []
+    original = sweep.trial
+
+    def short(backend, **options):
+        samples.append((options["joint_velocity_noise"], options["joint_position_noise"]))
+        for key in ("joint_velocity_noise", "joint_position_noise"):
+            options[key] = options[key][:22]
+        return original(backend, **options, steps=22)
+
+    monkeypatch.setattr(sweep, "trial", short)
+    rows = list(sweep.compare(2, 1.e-6))
+    assert [r["profile"] for r in rows] == list(sweep.PROFILES)
+    for row, (velocity, position) in zip(rows, samples, strict=True):
+        np.testing.assert_array_equal(velocity, samples[0][0])
+        np.testing.assert_array_equal(position, samples[0][1])
+        assert row["completed_steps"] == 22 and row["replans"] == 2
+        assert row["posture_excess_rad"] == 0.
+        assert 0. < row["peak_position_noise_rad"] < 1.e-5
+        gain, fraction = sweep.PROFILES[row["profile"]]
+        assert row.get("com_observer_gain") == gain
+        assert row["periodic_velocity_feedback"] == fraction
+        if not fraction:
+            assert row["max_replan_velocity_jump_mm_s"] == pytest.approx(0., abs=1.e-9)
+        json.dumps(row, allow_nan=False)
+    with pytest.raises(ValueError, match="requires the mpc reference"):
+        original("priority", steps=2, periodic_velocity_feedback=.1)

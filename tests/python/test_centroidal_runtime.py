@@ -211,3 +211,30 @@ def test_periodic_feedback_retries_with_full_measurement_and_checks_origin(monke
 def test_invalid_periodic_feedback(gain):
     with pytest.raises(ValueError, match="periodic_feedback"):
         CoMReferenceManager(planner(), periodic_feedback=gain)
+
+
+@pytest.mark.parametrize("gp,gv", [(1., 0.), (0., 1.), (.5, .2)])
+def test_periodic_velocity_feedback_can_be_tuned_separately(gp, gv):
+    manager = CoMReferenceManager(planner(), periodic_feedback=gp, periodic_velocity_feedback=gv)
+    assert manager.update(measured(), desired(0.), .005).success
+    p, v, a = manager.plan.sample(.1)
+    dp, dv = np.array([.002, -.003]), np.array([-.01, .02])
+    state = measured(.1, np.r_[p+dp, .96], np.r_[v+dv, .01])
+    updated = manager.update(state, desired(.1), .005)
+    assert updated.reason == "periodic" and updated.replanned
+    np.testing.assert_allclose(manager.plan.states[0], [p+gp*dp, v+gv*dv, a], atol=1e-12)
+    # Divergence is checked against the full measured velocity before blending.
+    p, v, _ = manager.plan.sample(.2)
+    state = measured(.2, np.r_[p+[0., .029], .95], np.r_[v+[0., .02], 0.])
+    updated = manager.update(state, desired(.2), .005)
+    assert updated.reason == "periodic" and updated.replanned
+    np.testing.assert_allclose(updated.reference.position[:2], state.position[:2])
+    np.testing.assert_allclose(updated.reference.velocity[:2], state.velocity[:2])
+
+
+def test_periodic_velocity_feedback_defaults_to_position_fraction():
+    manager = CoMReferenceManager(planner(), periodic_feedback=.125)
+    assert manager.periodic_velocity_feedback == .125
+    for value in (-.01, 1.01, True, np.nan, np.inf, "1", [0.], 1j):
+        with pytest.raises(ValueError, match="periodic_velocity_feedback"):
+            CoMReferenceManager(planner(), periodic_velocity_feedback=value)

@@ -1,6 +1,6 @@
 """Fixed-contact inverse dynamics with force uncertainty and CoM priorities."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import ulp
 
 import numpy as np
@@ -8,8 +8,8 @@ from scipy.linalg import qr
 
 from ._contact_qp import ACTIVE_TOLERANCE, constraint_violation
 from .constrained_wbc import _find_feasible, _Infeasible
-from .dynamics import (ContactWBC, _forward_full_rank_solution, _forward_system,
-                       _FORWARD_RANK_CUTOFF)
+from .dynamics import (ContactWBC, _COM_VELOCITY_GAIN, _forward_full_rank_solution,
+                       _forward_system, _FORWARD_RANK_CUTOFF)
 from .qp import QPResult, _immutable, _real_qp_array
 from .task_wbc import _fit
 from .types import _braking_speed, positive
@@ -193,6 +193,25 @@ def _project_contact(scaled, task, target, warm=None):
     return decision, iterations
 
 
+@dataclass(frozen=True)
+class _CoMPrediction:
+    end: float
+    dt: float
+    position: np.ndarray
+    velocity: np.ndarray
+    bias: np.ndarray
+
+    def correct(self, measured_position, gain, limit):
+        # Triple observer pole at 1 - gain for a fixed interval, constant
+        # acceleration bias and no clipping. The innovation is in metres.
+        error = measured_position - self.position
+        k = gain
+        position = self.position + (1. - (1. - k)**3)*error
+        velocity = self.velocity + (1.5*k*k*(2. - k))*error/self.dt
+        bias = self.bias + k**3*error/self.dt/self.dt
+        return position, velocity, np.clip(bias, -limit, limit)
+
+
 class RobustContactWBC(ContactWBC):
     """Weighted inverse dynamics with discrete braking and bounded external forces.
 
@@ -213,7 +232,10 @@ class RobustContactWBC(ContactWBC):
     uses initial_torque if supplied and omits both terms otherwise.
     com_bias_limit enables one-step CoM acceleration bias compensation,
     clipped per world axis in m/s². com_bias_alpha sets the fraction of
-    the latest residual used in each update. Requires synchronized samples
+    the latest residual used in each update. Alternatively, com_observer_gain
+    in (0, 1] uses a position-based alpha-beta-gamma observer. The same
+    limit then caps the combined velocity and bias correction to the task.
+    Both modes require synchronized samples
     and the previous torque to have been applied for its full interval.
     Contacts must remain fixed.
     """
@@ -221,7 +243,7 @@ class RobustContactWBC(ContactWBC):
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
                  posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
-                 com_bias_limit=None, com_bias_alpha=1.):
+                 com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
@@ -263,10 +285,20 @@ class RobustContactWBC(ContactWBC):
             self._com_bias_limit = _radius(com_bias_limit, 3, "com_bias_limit")
             if not np.isfinite(self._com_bias_limit).all():
                 raise ValueError("com_bias_limit must be finite")
+        self._com_observer_gain = None
+        if com_observer_gain is not None:
+            gain = _rate(com_observer_gain, "com_observer_gain")
+            if gain > 1.:
+                raise ValueError("com_observer_gain must be in (0, 1]")
+            if self._com_bias_limit is None or self._com_bias_alpha != 1.:
+                raise ValueError("com_observer_gain requires com_bias_limit and com_bias_alpha=1")
+            self._com_observer_gain = gain
+        self._com_prediction = None
         self._motion_sample = None
         self._initial_torque = self._last_torque = initial_torque
         self._last_gradient = None
 
+    com_observer_gain = property(lambda self: self._com_observer_gain)
     com_bias_alpha = property(lambda self: self._com_bias_alpha)
     com_bias_limit = property(lambda self: self._com_bias_limit)
     initial_torque = property(lambda self: self._initial_torque)
@@ -279,11 +311,32 @@ class RobustContactWBC(ContactWBC):
 
     def reset(self):
         super().reset()
+        self._com_prediction = None
         self._motion_sample = None
         self._last_torque = self.initial_torque
         self._last_gradient = None
 
+    def _observer_state(self, state, terms):
+        prior = self._com_prediction
+        if prior is None or abs(state.stamp-prior.end) > min(4*ulp(prior.end), 1.e-6*prior.dt):
+            return terms.com, terms.com_velocity, np.zeros(3)
+        return prior.correct(terms.com, self.com_observer_gain, self.com_bias_limit)
+
+    def _predict_com(self, state, terms, dt, acceleration):
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            position, velocity, bias = self._observer_state(state, terms)
+            actual = terms.com_jacobian @ acceleration + terms.com_drift + bias
+            return _CoMPrediction(
+                float(state.stamp) + float(dt), float(dt),
+                position + dt*(velocity + .5*dt*actual), velocity + dt*actual, bias
+            )
+
     def _com_task_target(self, state, terms, target):
+        if self.com_observer_gain is not None:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                _, velocity, bias = self._observer_state(state, terms)
+                correction = bias + _COM_VELOCITY_GAIN*(velocity-terms.com_velocity)
+                return target - np.clip(correction, -self.com_bias_limit, self.com_bias_limit)
         if self._motion_sample is None:
             return target
         return target - self._estimate_com_bias(state, terms)
@@ -419,10 +472,14 @@ class RobustContactWBC(ContactWBC):
                                    np.where(abs(values-scaled.upper) < 1.e-9, 1., 0.))
         # Keep formulation side-effect free. Commit the filter only alongside
         # a command that passed all solution checks.
-        if self.com_bias_limit is not None:
+        if self.com_observer_gain is not None:
+            prediction = self._predict_com(state, terms, dt, result.x[:self.robot.nv])
+        elif self.com_bias_limit is not None:
             bias = self._estimate_com_bias(state, terms)
         outcome = self._control_result(state, dt, terms, contact_rhs, result, dual)
-        if self.com_bias_limit is not None:
+        if self.com_observer_gain is not None:
+            self._com_prediction = prediction
+        elif self.com_bias_limit is not None:
             self._motion_sample = (outcome.command.valid_until, float(dt), _immutable(state.v),
                                    outcome.acceleration, bias)
         self._last_torque = outcome.command.torque
@@ -465,13 +522,13 @@ class TubeContactWBC(RobustContactWBC):
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
                  force_basis=None, posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
-                 com_bias_limit=None, com_bias_alpha=1.):
+                 com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
-                         com_bias_alpha=com_bias_alpha)
+                         com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain)
         self._com_radius = _radius(com_radius, 3, "com_radius")
         self._com_rate = _rate(com_rate, "com_rate")
 

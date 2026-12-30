@@ -29,6 +29,13 @@ class CoMReferenceUpdate:
         return self.success and self.solve_ms is not None
 
 
+def _feedback(value, name):
+    gain = np.asarray(value)
+    if gain.ndim or gain.dtype.kind not in "iuf" or not 0. <= gain <= 1.:
+        raise ValueError(f"{name} must be a scalar in [0, 1]")
+    return float(gain)
+
+
 class CoMReferenceManager:
     """Accept fixed-height preview plans and retain acceleration continuity.
 
@@ -37,12 +44,13 @@ class CoMReferenceManager:
     preview(stamps) optionally returns horizon-by-2 positions and velocities;
     it is called only when planning. Vertical reference components pass through.
     periodic_feedback controls the fraction of measured horizontal position
-    and velocity error applied at a scheduled replan. Other refreshes always
+    and velocity error applied at a scheduled replan. periodic_velocity_feedback
+    optionally overrides only the velocity fraction. Other refreshes always
     use measured position and velocity. The default is full feedback.
     """
 
     def __init__(self, planner, *, replan_period=0.1, tracking_tolerance=0.03,
-                 periodic_feedback=1.):
+                 periodic_feedback=1., periodic_velocity_feedback=None):
         if not all(
             callable(getattr(planner, name, None)) for name in ("plan", "reset", "validate_plan")
         ):
@@ -57,18 +65,23 @@ class CoMReferenceManager:
         self._horizon, self._dt = int(planner.horizon), positive(planner.dt, "planner dt")
         self.replan_period = positive(replan_period, "replan period")
         self.tracking_tolerance = positive(tracking_tolerance, "tracking tolerance")
-        gain = np.asarray(periodic_feedback)
-        if gain.ndim or gain.dtype.kind not in "iuf" or not 0. <= gain <= 1.:
-            raise ValueError("periodic_feedback must be a scalar in [0, 1]")
-        self._periodic_feedback = float(gain)
+        self._periodic_feedback = _feedback(periodic_feedback, "periodic_feedback")
+        self._periodic_velocity_feedback = (
+            self._periodic_feedback if periodic_velocity_feedback is None
+            else _feedback(periodic_velocity_feedback, "periodic_velocity_feedback")
+        )
         self._clear()
 
     @property
     def periodic_feedback(self):
         return self._periodic_feedback
 
+    @property
+    def periodic_velocity_feedback(self):
+        return self._periodic_velocity_feedback
+
     def _periodic_origin(self, measured, sample):
-        if self.periodic_feedback == 1.:
+        if self.periodic_feedback == self.periodic_velocity_feedback == 1.:
             return measured
         position, velocity, _ = sample
         dp = measured.position[:2] - position
@@ -78,7 +91,7 @@ class CoMReferenceManager:
             return measured
         return CoMState(
             np.r_[position + self.periodic_feedback * dp, measured.position[2]],
-            np.r_[velocity + self.periodic_feedback * dv, measured.velocity[2]],
+            np.r_[velocity + self.periodic_velocity_feedback * dv, measured.velocity[2]],
             measured.acceleration, measured.stamp,
         )
 

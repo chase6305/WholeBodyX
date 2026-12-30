@@ -370,14 +370,18 @@ uv run --extra urdf python examples/python/torque_control.py --csv /tmp/torque.c
 ### 质心预览的周期反馈
 
 `CoMReferenceManager(planner, periodic_feedback=1.)` 默认按测量值重规划。
-若要减小定时刷新时的参考跳变，可设置 $g$ 为 0 到 1 的标量。设旧计划在当前时刻的位置和速度为
+若要减小定时刷新时的参考跳变，可将位置反馈比例 $g_p$ 设为 0 到 1 的标量。
+速度反馈比例 $g_v$ 默认为相同的值，可用 `periodic_velocity_feedback` 单独设置为 0 到 1 的标量。
+设旧计划在当前时刻的位置和速度为
 $p_r,v_r$，测量值减去它们得到 $e_p,e_v$。定时刷新时改用下列水平起点
 
 $$
-p_0=p_r+g e_p,\qquad v_0=v_r+g e_v .
+p_0=p_r+g_p e_p,\qquad v_0=v_r+g_v e_v .
 $$
 
-$g=0$ 延续名义轨迹，$g=1$ 完整反馈测量值。跟踪误差始终按原始测量值计算。
+比例为 0 时延续该分量的名义轨迹，比例为 1 时完整反馈测量值。
+例如 `periodic_feedback=.1, periodic_velocity_feedback=0.` 在正常定时刷新时修正 10% 的水平位置误差，
+并延续旧计划的水平速度。跟踪误差和下述外推检查始终使用原始测量值。
 若当前任一轴位置误差超出 `tracking_tolerance`，按跟踪误差触发重规划。
 若定时刷新时按当前相对速度外推一个重规划周期 $T$，有
 $\|e_p+T e_v\|_\infty$ 超过同一阈值，也使用测量位置和速度。

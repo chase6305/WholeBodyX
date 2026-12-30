@@ -31,6 +31,7 @@ from .dynamics_types import (
 from .types import positive
 
 
+_COM_VELOCITY_GAIN = 16.0
 _PHYSICAL_TOLERANCE = 1e-5
 _OSQP_MAX_ITERATIONS = 30000
 _OSQP_WORKING_SET_ITERATIONS = 600
@@ -378,7 +379,7 @@ class ContactWBC:
         desired_com_acceleration = (
             target_acceleration
             + 60 * (target_com - com)
-            + 16 * (target_velocity - com_velocity)
+            + _COM_VELOCITY_GAIN * (target_velocity - com_velocity)
             - com_drift
         )
         desired_com_acceleration = self._com_task_target(state, terms, desired_com_acceleration)
