@@ -8,7 +8,7 @@ import sys
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from wholebodyx import (CoMReference, CoMReferenceManager, CoMState, FixedContactSimulator,
+from wholebodyx import (CoMReference, CoMReferenceManager, CoMState, DynamicsState, FixedContactSimulator,
                         PriorityContactWBC, RobustContactWBC, TorqueControlLoop, TubeContactWBC)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,13 +72,31 @@ def write_replay(path, runs):
     path.write_text(template.replace("__WBX_DATA__", payload), encoding="utf8")
 
 
+class _VelocityMeasurements:
+    """Alter only the controller observation, leaving the plant and recorded state intact."""
+
+    def __init__(self, plant, noise, steps, na):
+        samples = np.asarray(noise)
+        if (samples.shape != (steps, na) or samples.dtype.kind not in "iuf"
+                or not np.isfinite(samples).all()):
+            raise ValueError("joint_velocity_noise must be a finite (steps, na) array")
+        self.plant, self.samples = plant, samples
+        self.write, self.stop = plant.write, plant.stop
+
+    def read(self):
+        state = self.plant.read()
+        v = state.v.copy()
+        v[6:] += self.samples[self.plant.steps]
+        return DynamicsState(state.q, v, state.stamp)
+
+
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), push_start=2., push_duration=.2, budget=(0., 5., 0.),
-          posture_radius=None, posture_rate=None, joint_rates=(),
+          posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
           torque_step_limit=None, torque_step_weight=0.,
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
           contact_reserve=None, periodic_feedback=1.,
-          replan_period=.1, frames=None):
+          replan_period=.1, frames=None, joint_velocity_noise=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -165,12 +183,16 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 "tube": TubeContactWBC}[backend]
         extras = dict(com_radius=com_radius, com_rate=com_rate) if backend == "tube" else {}
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius,
-                          posture_rate=posture_rate, torque_step_limit=torque_step_limit,
+                          posture_rate=posture_rate, joint_velocity_error=joint_velocity_error,
+                          torque_step_limit=torque_step_limit,
                           torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
                           com_bias_alpha=com_bias_alpha, **extras)
     if contact_reserve is not None:
         controller.contact_reserve = contact_reserve
-    loop = TorqueControlLoop(plant, robot, controller, dt)
+    driver = plant
+    if joint_velocity_noise is not None:
+        driver = _VelocityMeasurements(plant, joint_velocity_noise, steps, robot.na)
+    loop = TorqueControlLoop(driver, robot, controller, dt)
     loop.reset()
     requested = None
     position_jump = velocity_jump = 0.
@@ -210,7 +232,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
-    if isinstance(results["posture_rate_per_s"], list):
+    if backend != "weighted" and joint_velocity_error is not None:
+        results["joint_velocity_error_rad_s"] = np.asarray(joint_velocity_error).tolist()
+    if isinstance(results["posture_rate_per_s"], list) or isinstance(
+            results.get("joint_velocity_error_rad_s"), list):
         results.update(joint_names=joint_names)
     if backend == "tube":
         results.update(com_radius_m=com_radius, com_rate_per_s=com_rate)
@@ -336,6 +361,8 @@ if __name__ == "__main__":
                         help="maximum joint change in rad for all except weighted")
     parser.add_argument("--posture-rate", type=float,
                         help="optional joint limit approach rate in 1/s for all except weighted")
+    parser.add_argument("--joint-velocity-error", type=float,
+                        help="absolute speed error bound for joint motion limits in rad/s, except weighted")
     parser.add_argument("--joint-rate", dest="joint_rates", nargs=2, action="append",
                         metavar=("JOINT", "RATE"), help="override --posture-rate by joint name, repeatable")
     parser.add_argument("--torque-step-limit", type=float,

@@ -414,16 +414,17 @@ class ContactWBC:
         lower[:nv] = upper[:nv] = -bias
         lower[nv : nv + nc] = upper[nv : nv + nc] = contact_rhs
         acceleration_lower, acceleration_upper = np.full(nv, -40.0), np.full(nv, 40.0)
+        v_min, v_max = self._joint_velocity_bounds(state)
         velocity = np.minimum(robot.model.velocityLimit[6:], 2.0)
-        acceleration_lower[6:] = np.maximum(acceleration_lower[6:], (-velocity - state.v[6:]) / dt)
-        acceleration_upper[6:] = np.minimum(acceleration_upper[6:], (velocity - state.v[6:]) / dt)
+        acceleration_lower[6:] = np.maximum(acceleration_lower[6:], (-velocity - v_min) / dt)
+        acceleration_upper[6:] = np.minimum(acceleration_upper[6:], (velocity - v_max) / dt)
         acceleration_lower[6:] = np.maximum(
             acceleration_lower[6:],
-            2 * (robot.model.lowerPositionLimit[7:] - state.q[7:] - dt * state.v[6:]) / dt**2,
+            2 * (robot.model.lowerPositionLimit[7:] - state.q[7:] - dt * v_min) / dt**2,
         )
         acceleration_upper[6:] = np.minimum(
             acceleration_upper[6:],
-            2 * (robot.model.upperPositionLimit[7:] - state.q[7:] - dt * state.v[6:]) / dt**2,
+            2 * (robot.model.upperPositionLimit[7:] - state.q[7:] - dt * v_max) / dt**2,
         )
         # Reserve travel for braking with an assumed deceleration of 20.
         lower_speed = np.minimum(
@@ -435,10 +436,10 @@ class ContactWBC:
             np.sqrt(2 * 20.0 * np.maximum(robot.model.upperPositionLimit[7:] - state.q[7:], 0.0)),
         )
         acceleration_lower[6:] = np.maximum(
-            acceleration_lower[6:], (-lower_speed - state.v[6:]) / dt
+            acceleration_lower[6:], (-lower_speed - v_min) / dt
         )
         acceleration_upper[6:] = np.minimum(
-            acceleration_upper[6:], (upper_speed - state.v[6:]) / dt
+            acceleration_upper[6:], (upper_speed - v_max) / dt
         )
         lower[self._bounds_start : self._bounds_start + nv] = acceleration_lower
         upper[self._bounds_start : self._bounds_start + nv] = acceleration_upper
@@ -453,6 +454,10 @@ class ContactWBC:
         if np.any(problem.lower > problem.upper):
             raise RuntimeError("dynamics WBC has inconsistent state/limit bounds")
         return ContactFormulation(problem, terms, contact_rhs), desired_com_acceleration
+
+    def _joint_velocity_bounds(self, state):
+        v = state.v[6:]
+        return v, v
 
     def _com_task_target(self, state, terms, target):
         """Adjust the nominal task only, preserving the physical reference for hard bounds."""

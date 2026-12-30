@@ -782,3 +782,108 @@ def test_invalid_acceleration_filter(stance, alpha):
 def test_bias_filter_requires_explicit_cap(stance):
     with pytest.raises(ValueError, match="com_bias_limit"):
         TubeContactWBC(*stance, com_radius=.01, com_bias_alpha=.2)
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+@pytest.mark.parametrize("rate", [None, 8.])
+def test_joint_velocity_error_intersects_both_endpoints_without_changing_dynamics(stance, kind, rate):
+    robot, initial = stance
+    options = dict(posture_radius=.05, posture_rate=rate)
+    if kind is TubeContactWBC:
+        options["com_radius"] = .04
+    nominal = kind(robot, initial, **options)
+    error = np.linspace(.001, .015, robot.na)
+    guarded = kind(robot, initial, joint_velocity_error=error.copy(), **options)
+    q = initial.q.copy()
+    q[7:9] += [.0499, -.0499]
+    v = initial.v.copy()
+    v[6:8] = [.011, -.012]
+    state = DynamicsState(q, v)
+    target = robot.terms(state).com
+    base = nominal.formulate(state, target).problem
+    bounded = guarded.formulate(state, target).problem
+    start = guarded._bounds_start + 6
+    joints = slice(start, start+robot.na)
+    outside = np.r_[:start, start+robot.na:len(base.lower)]
+    for field in ("constraint", "hessian", "gradient"):
+        np.testing.assert_array_equal(getattr(base, field), getattr(bounded, field))
+    for sign, field in ((-1, "lower"), (1, "upper")):
+        endpoint = v.copy()
+        endpoint[6:] += sign*error
+        exact = nominal.formulate(DynamicsState(q, endpoint), target).problem
+        limits = getattr(bounded, field)
+        np.testing.assert_array_equal(limits[joints], getattr(exact, field)[joints])
+        np.testing.assert_array_equal(limits[outside], getattr(base, field)[outside])
+        assert np.any(limits[joints] != getattr(base, field)[joints])
+
+
+def test_joint_velocity_error_reserves_next_speed_and_can_be_infeasible(stance):
+    robot, initial = stance
+    v = initial.v.copy()
+    v[6:8] = [1.99, -1.99]
+    state = DynamicsState(initial.q, v)
+    target = robot.terms(state).com
+    controller = PriorityContactWBC(robot, initial, joint_velocity_error=.015)
+    problem = controller.formulate(state, target, .005).problem
+    start = controller._bounds_start + 6
+    assert problem.upper[start] == pytest.approx(-1.)
+    assert problem.lower[start+1] == pytest.approx(1.)
+    tight = PriorityContactWBC(robot, initial, posture_radius=.00001, joint_velocity_error=.015)
+    with pytest.raises(RuntimeError, match="inconsistent"):
+        tight.solve(initial, target)
+    assert tight.previous is None
+
+
+def test_joint_velocity_error_validation_and_reset(stance):
+    robot, initial = stance
+    for value in (np.inf, np.nan, -1., False, 1j, np.ones(robot.na+1)):
+        with pytest.raises(ValueError, match="joint_velocity_error"):
+            RobustContactWBC(robot, initial, joint_velocity_error=value)
+    error = np.full(robot.na, .01)
+    ctl = RobustContactWBC(robot, initial, joint_velocity_error=error)
+    error.fill(0.)
+    ctl.reset()
+    np.testing.assert_array_equal(ctl.joint_velocity_error, .01)
+    with pytest.raises(ValueError):
+        ctl.joint_velocity_error.setflags(write=True)
+
+
+def test_contact_velocity_noise_changes_observations_only(stance):
+    from compare_contact_wbc import _VelocityMeasurements, trial
+
+    robot, initial = stance
+    plant = FixedContactSimulator(robot, initial, .005)
+    noise = np.full((2, robot.na), .003)
+    sensor = _VelocityMeasurements(plant, noise, 2, robot.na)
+    measured = sensor.read()
+    np.testing.assert_array_equal(measured.q, initial.q)
+    np.testing.assert_array_equal(measured.v[:6], initial.v[:6])
+    np.testing.assert_array_equal(measured.v[6:], initial.v[6:]+noise[0])
+    np.testing.assert_array_equal(plant.read().v, initial.v)
+    for bad in (noise[:, :-1], noise[:1], noise*float("inf"), noise.astype(complex)):
+        with pytest.raises(ValueError, match="joint_velocity_noise"):
+            _VelocityMeasurements(plant, bad, 2, robot.na)
+    kwargs = dict(steps=2, posture_radius=.5, posture_rate=8.)
+    base = trial("priority", **kwargs)
+    zero = trial("priority", **kwargs, joint_velocity_noise=noise*0., joint_velocity_error=0.)
+    assert zero.pop("joint_velocity_error_rad_s") == 0.
+    assert base == zero
+
+
+def test_noise_comparison_pairs_the_same_sensor_samples(monkeypatch):
+    pytest.importorskip("pinocchio")
+    import compare_contact_noise as script
+
+    samples = []
+
+    def record(backend, **kwargs):
+        samples.append(kwargs["joint_velocity_noise"].copy())
+        return dict(completed_steps=1, peak_joint_change_rad=.50001)
+
+    monkeypatch.setattr(script, "trial", record)
+    rows = list(script.compare(2))
+    assert [x["joint_velocity_error_rad_s"] for x in rows] == [None, .015]*3
+    assert all(x["posture_excess_rad"] == pytest.approx(.00001) for x in rows)
+    assert all(np.array_equal(x, samples[0]) for x in samples)
+    assert np.array_equal(samples[0], script.scenario(2)["joint_velocity_noise"])
+    assert not np.array_equal(samples[0], script.scenario(3)["joint_velocity_noise"])

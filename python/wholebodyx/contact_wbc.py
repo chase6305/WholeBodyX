@@ -204,6 +204,9 @@ class RobustContactWBC(ContactWBC):
     limits excursions around the initial joint positions. Set posture_rate
     in 1/s to damp motion as joints approach these or the physical limits.
     A scalar applies to all actuators. A vector uses model actuator order.
+    joint_velocity_error bounds the absolute velocity measurement error
+    per actuator in rad/s for joint motion constraints only. Dynamics,
+    contact reactions and task feedback still use the measured state.
     torque_step_limit bounds each actuator's change in N m per command.
     torque_step_weight penalizes squared changes in the weighted objective.
     Both use the last successful solve. The first command after reset
@@ -216,8 +219,9 @@ class RobustContactWBC(ContactWBC):
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
-                 posture_radius=None, posture_rate=None, torque_step_limit=None,
-                 torque_step_weight=0., initial_torque=None, com_bias_limit=None, com_bias_alpha=1.):
+                 posture_radius=None, posture_rate=None, joint_velocity_error=None,
+                 torque_step_limit=None, torque_step_weight=0., initial_torque=None,
+                 com_bias_limit=None, com_bias_alpha=1.):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
@@ -226,6 +230,12 @@ class RobustContactWBC(ContactWBC):
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
         self._posture_rate = (None if posture_rate is None else
                               _rate(posture_rate, "posture_rate", dynamics.na))
+        self._joint_velocity_error = None
+        if joint_velocity_error is not None:
+            error = _radius(joint_velocity_error, dynamics.na, "joint_velocity_error")
+            if not np.isfinite(error).all():
+                raise ValueError("joint_velocity_error must be finite")
+            self._joint_velocity_error = error
         self._torque_step_limit = (None if torque_step_limit is None else
                                    _radius(torque_step_limit, dynamics.na, "torque_step_limit"))
         weights = _radius(torque_step_weight, dynamics.na, "torque_step_weight")
@@ -264,6 +274,7 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight = property(lambda self: self._torque_step_weight)
     force_basis = property(lambda self: self._force_basis)
     posture_radius = property(lambda self: self._posture_radius)
+    joint_velocity_error = property(lambda self: self._joint_velocity_error)
     posture_rate = property(lambda self: self._posture_rate)
 
     def reset(self):
@@ -292,6 +303,11 @@ class RobustContactWBC(ContactWBC):
             bias = (1.-alpha)*previous + alpha*(terms.com_jacobian @ residual)
             return np.clip(bias, -self.com_bias_limit, self.com_bias_limit)
 
+    def _joint_velocity_bounds(self, state):
+        v = state.v[6:]
+        error = self._joint_velocity_error
+        return (v, v) if error is None else (v-error, v+error)
+
     def _contact_objective(self, hessian, gradient):
         indices = self._step_indices
         if self._last_torque is not None and indices is not None:
@@ -302,18 +318,19 @@ class RobustContactWBC(ContactWBC):
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         robot = self.robot
         model, nv = robot.model, robot.nv
-        q, v = state.q[7:], state.v[6:]
+        q = state.q[7:]
+        v_min, v_max = self._joint_velocity_bounds(state)
         low, high = model.lowerPositionLimit[7:], model.upperPositionLimit[7:]
         if self.posture_radius is not None:
             low = np.maximum(low, self.nominal[7:]-self.posture_radius)
             high = np.minimum(high, self.nominal[7:]+self.posture_radius)
         joints = slice(self._bounds_start+6, self._bounds_start+nv)
-        lower[joints] = np.maximum(lower[joints], -_braking_acceleration(q-low, -v, dt))
-        upper[joints] = np.minimum(upper[joints], _braking_acceleration(high-q, v, dt))
+        lower[joints] = np.maximum(lower[joints], -_braking_acceleration(q-low, -v_min, dt))
+        upper[joints] = np.minimum(upper[joints], _braking_acceleration(high-q, v_max, dt))
         if self.posture_rate is not None:
             kp, kd = _contraction_gains(self.posture_rate, dt, "posture_rate")
-            lower[joints] = np.maximum(lower[joints], kp*(low-q)-kd*v)
-            upper[joints] = np.minimum(upper[joints], kp*(high-q)-kd*v)
+            lower[joints] = np.maximum(lower[joints], kp*(low-q)-kd*v_min)
+            upper[joints] = np.minimum(upper[joints], kp*(high-q)-kd*v_max)
         if self._last_torque is not None and self.torque_step_limit is not None:
             torque = slice(self._bounds_start+nv, self._cone_start)
             lower[torque] = np.maximum(lower[torque], self._last_torque-self.torque_step_limit)
@@ -446,11 +463,12 @@ class TubeContactWBC(RobustContactWBC):
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
-                 force_basis=None, posture_radius=None, posture_rate=None,
+                 force_basis=None, posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1.):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
+                         joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
                          com_bias_alpha=com_bias_alpha)
