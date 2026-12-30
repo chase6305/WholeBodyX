@@ -1470,8 +1470,32 @@ def test_delay_study_keeps_fresh_rates_and_paired_noise(monkeypatch):
     for invalid in ([], ["fused48"], ["held", "unknown"]):
         with pytest.raises(ValueError, match="profiles"):
             list(study.compare(8, delay=4, selected=invalid))
+    trials.clear()
+    validation = list(study.compare(8, delay_validation=True))
+    assert [row["profile"] for row in validation] == list(study.DELAY_VALIDATION)
+    assert all(row["case"] == 680 and row["position_lag_steps"] == 10 for row in validation)
+    assert [row["filter_position_sigma_rad"] for row in validation] == pytest.approx([1.e-4]*2+[2.e-4]*2)
+    assert [opts["contact_reserve"] for opts in trials] == [.025, .035, .035, .035]
+    assert trials[-1]["early_replan_error"] == .0005
+    for options in trials[1:]:
+        np.testing.assert_array_equal(options["joint_position_noise"], trials[0]["joint_position_noise"])
     for value in (True, -1, 0, 1.5, 9):
         with pytest.raises(ValueError, match="delay"):
             list(study.compare(8, delay=value))
     with pytest.raises(ValueError, match="only one"):
         list(study.compare(8, delay=1, transfer=True))
+
+
+def test_tube_assessment_separates_completion_from_observed_outer_bounds():
+    from compare_contact_tube import observed_excesses
+
+    row = dict(status="completed", completed_steps=1600, requested_steps=1600,
+               reference_axis_peak_mm=[0., 4., 0.], filtered_reference_axis_peak_mm=[3.99, 0., 0.],
+               peak_joint_change_rad=.35, peak_filtered_joint_change_rad=.35, posture_radius_rad=.35,
+               max_torque_change_Nm=.5+1.e-12, torque_step_limit_Nm=.5)
+    assert observed_excesses(row) == []
+    assert observed_excesses(dict(row, completed_steps=1500)) is None
+    assert observed_excesses(dict(status="stopped")) is None
+    row.update(peak_filtered_joint_change_rad=.351, max_torque_change_Nm=.501,
+               reference_axis_peak_mm=[0., 0., 4.001])
+    assert observed_excesses(row) == ["com", "filtered_posture", "torque_step"]

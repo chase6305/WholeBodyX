@@ -29,6 +29,7 @@ class Profile:
     fusion: bool = False
     reference_alpha: float = 1.
     early_error: float | None = None
+    sigma_scale: float = 1.
 
 
 PROFILES = {
@@ -91,6 +92,12 @@ ADAPTIVE = {
     "early500": replace(FUSION["fused48"], early_error=.0005),
     "early1000": replace(FUSION["fused48"], early_error=.001),
 }
+DELAY_VALIDATION = {
+    "predicted": TRANSFER["fast10"],
+    "reserve35": replace(TRANSFER["fast10"], reserve=.035),
+    "smooth35": replace(TRANSFER["fast10"], reserve=.035, sigma_scale=2.),
+    "adaptive35": replace(ADAPTIVE["early500"], reserve=.035, sigma_scale=2.),
+}
 CASES = 96
 
 
@@ -131,13 +138,31 @@ class _PositionDelay:
         return replace(state, q=pose, v=velocity)
 
 
+def observed_excesses(row):
+    """Check actual trajectories against the study's outer bounds, after simulation.
+
+    None means the run stopped before a full assessment. The 4 mm outer
+    band is common to every profile, including those planning at 3.98 mm.
+    """
+    if row.get("status") != "completed" or row["completed_steps"] != row["requested_steps"]:
+        return None
+    checks = (
+        ("com", max(row["reference_axis_peak_mm"]), 4.),
+        ("filtered_com", max(row["filtered_reference_axis_peak_mm"]), 4.),
+        ("posture", row["peak_joint_change_rad"], row["posture_radius_rad"]),
+        ("filtered_posture", row["peak_filtered_joint_change_rad"], row["posture_radius_rad"]),
+        ("torque_step", row.get("max_torque_change_Nm", 0.), row["torque_step_limit_Nm"]),
+    )
+    return [name for name, peak, limit in checks if not peak <= limit+1.e-9]
+
+
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
-            delay=None, adaptive=False, selected=None):
+            delay=None, adaptive=False, delay_validation=False, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
-               transfer, delay is not None, adaptive)
+               transfer, delay is not None, adaptive, delay_validation)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -151,7 +176,10 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if adaptive:
+    if delay_validation:
+        block, profiles, sensors, study = 7, DELAY_VALIDATION, 100, "delay_validation"
+        delay = 10
+    elif adaptive:
         block, profiles, sensors, study = 6, ADAPTIVE, 100, "adaptive_replan"
     elif delay is not None:
         block, profiles, sensors, study = 5, DELAY, 100, "encoder_delay"
@@ -197,8 +225,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         feedback = .1 if config.period == .1 else 1.-.9**(config.period/.1)
         encoder = None
         if config.fusion:
-            # Match the stationary rate noise and one-step correlation in scenario().
-            encoder = JointEncoderFilter(position_sigma=sigma, velocity_sigma=.003,
+            # Only the delay validation varies the assumed position noise.
+            # Match the stationary rate noise and correlation in scenario().
+            encoder = JointEncoderFilter(position_sigma=sigma*config.sigma_scale, velocity_sigma=.003,
                                          correlation_time=-.005/np.log(.95))
         if delay is not None and name != "synchronized":
             encoder = _PositionDelay(delay, name, encoder)
@@ -223,8 +252,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
                    peak_velocity_noise_rad_s=0. if clean else float(np.max(abs(velocity))))
         if fusion is not None or transfer or delay is not None or adaptive:
             row["encoder_fusion"] = config.fusion
+        if delay_validation:
+            row["filter_position_sigma_rad"] = sigma*config.sigma_scale
         if delay is not None:
             row["position_lag_steps"] = 0 if name == "synchronized" else delay
+        row["observed_excesses"] = observed_excesses(row)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
         yield row
@@ -242,6 +274,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--delay-validation", action="store_true",
+                         help="check 50 ms position lag on independent case IDs 672..767")
     dataset.add_argument("--adaptive", action="store_true",
                          help="compare error-triggered refreshes with 10 ms replanning, case IDs 576..671")
     dataset.add_argument("--delay", type=int, choices=(1, 4, 10),
@@ -266,5 +300,6 @@ if __name__ == "__main__":
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
                               transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
-                              selected=args.profile, projection_solver=args.projection_solver, html=args.html):
+                              delay_validation=args.delay_validation, selected=args.profile,
+                              projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

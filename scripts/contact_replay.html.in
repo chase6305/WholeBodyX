@@ -210,6 +210,18 @@ Object.assign(names,{pose36:"36 · 位姿修正",pose48:"48 · 位姿修正"});
 Object.assign(colors,{pose36:"#008675",pose48:"#2965c8"});
 Object.assign(names,{wide36:"36 · 裕量 2.5%",wide48:"48 · 裕量 2.5%"});
 Object.assign(colors,{wide36:"#b35c18",wide48:"#963d98"});
+Object.assign(names,{
+  fused36:"36 · 融合",fused48:"48 · 融合",blend20:"平滑 0.2",blend40:"平滑 0.4",fast10:"固定 10 ms",
+  held:"沿用旧角度",integrated:"速度积分",predicted:"延迟预测",synchronized:"同步采样",
+  reserve35:"裕量 3.5%",smooth35:"加大滤波方差",adaptive35:"提前重规划",
+  early250:"触发 0.25 mm",early500:"触发 0.5 mm",early1000:"触发 1 mm"
+});
+Object.assign(colors,{
+  fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
+  held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
+  reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
+  early250:"#b35c18",early500:"#008675",early1000:"#963d98"
+});
 const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
 const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
 const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);
@@ -219,7 +231,10 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
-let selected = runs.find(r=>r.report.profile==="pose48") ||
+let selected = runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="predicted" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="fused48" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="pose48") ||
                runs.find(r=>r.report.profile==="track36") ||
                runs.find(r=>r.report.profile==="buffered") ||
                runs.find(r=>r.report.profile==="split_fit") ||
@@ -234,11 +249,11 @@ $("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC ·
   (parameters.replan_period_s && parameters.replan_period_s!==.1 ? " · "+1000*parameters.replan_period_s+" ms" : "") +
   "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
 if (parameters.profile) {
-  if (parameters.study==="tube_tracking") {
+  if (parameters.study==="tube_tracking" || parameters.encoder_fusion!=null) {
     $("scenario").textContent="质心预览 MPC · 单侧幅度 "+ +(parameters.amplitude_m*1000).toFixed(3)+" mm";
     names.buffered="原测速界";
   }
-  $("scenario").textContent+=(parameters.study?.startsWith("tube") ? "　·　质心误差带 #" : "　·　质心优先 #")+parameters.case;
+  $("scenario").textContent+=(parameters.backend==="tube" ? "　·　质心误差带 #" : "　·　质心优先 #")+parameters.case;
   document.querySelector(".summary .head p").classList.add("legend");
   document.querySelector(".summary .head p").textContent=parameters.study ?
     "位置噪声 σ = "+ +(parameters.position_sigma_rad*1e6).toPrecision(4)+" µrad" :
@@ -262,10 +277,15 @@ function label(parent, value, className="") {
 for (const run of runs) {
   const r = run.report, button = document.createElement("button");
   const series=r.profile || r.backend;
-  run.color = colors[series]; run.name = names[series];
+  run.color = colors[series]; run.name = names[series] ?? series;
   button.className = "row"; button.id = "choose-"+series;
   button.style.setProperty("--color",run.color);
   const title = label(button,run.name);
+  if (r.observed_excesses?.length) {
+    title.textContent = "⚠ "+title.textContent;
+    title.style.color = "#a84a23";
+    button.title = "仿真实测超限 · "+r.observed_excesses.join(", ");
+  }
   const dot = document.createElement("i"); dot.className = "dot"; title.prepend(dot);
   if (r.status==="stopped") label(button,seconds(r.completed_steps)+" s 停止", "failure");
   else {
@@ -498,6 +518,10 @@ function draw() {
   for (const b of $("camera").children) pressed(b,angle===+b.dataset.angle);
   for (const b of $("signals").children) pressed(b,key===b.dataset.key);
   const extra=[];
+  if (r.observed_excesses?.length) {
+    const labels={com:"质心",filtered_com:"滤波质心",posture:"关节",filtered_posture:"滤波关节",torque_step:"力矩变化"};
+    extra.push("实测超限 · "+r.observed_excesses.map(x=>labels[x] ?? x).join("、"));
+  }
   if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
   const rate=r.posture_rate_per_s;
   if (r.profile && Array.isArray(rate)) extra.push("双膝 3 · 其余 8 s⁻¹");
@@ -511,8 +535,14 @@ function draw() {
   if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
   if (r.com_tracking_rate_per_s!=null) extra.push("质心响应 "+r.com_tracking_rate_per_s+" s⁻¹");
   if (r.projection_start==="crossed") extra.push("按越界约束初始化");
-  if (r.study==="tube_tracking") extra.push("周期 "+r.replan_period_s*1000+" ms · 位置反馈 "+
+  if (r.study==="tube_tracking" || r.encoder_fusion!=null) extra.push("周期 "+r.replan_period_s*1000+" ms · 位置反馈 "+
     +r.periodic_feedback.toFixed(4)+" · 测速界 "+r.joint_velocity_error_rad_s+" rad/s");
+  if (r.encoder_fusion!=null) extra.push((r.encoder_fusion ? "编码器融合" : "未融合")+" · 重规划 "+r.replans+" 次");
+  if (r.early_replan_error_m!=null) extra.push("偏差 "+r.early_replan_error_m*1000+" mm · 最短 "+
+    r.min_replan_period_s*1000+" ms · 提前 "+r.early_replans+" 次");
+  if (r.com_reference_alpha<1) extra.push("软位置比例 "+r.com_reference_alpha);
+  if (r.position_lag_steps!=null) extra.push("角度延迟 "+Math.round(r.position_lag_steps*dt*1000)+" ms");
+  if (r.filter_position_sigma_rad!=null) extra.push("滤波 σ "+Math.round(r.filter_position_sigma_rad*1e6)+" µrad");
   if (r.contact_position_damping) extra.push("编码器修正 λ "+r.contact_position_damping);
   if (r.contact_velocity_damping) extra.push("测速修正 λ "+r.contact_velocity_damping);
   if (r.projection_solver==="native") extra.push("C++ 投影");
