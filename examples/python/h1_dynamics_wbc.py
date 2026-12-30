@@ -103,9 +103,23 @@ class DynamicsDemo:
             raise RuntimeError(f"CoM MPC failed: {update.detail}")
         return self.reference_manager.plan
 
-    def _preview_com(self, stamps):
-        return (np.array([self.target(stamp)[:2] for stamp in stamps]),
-                np.array([self.target_derivatives(stamp)[0][:2] for stamp in stamps]))
+    def _preview_com(self, stamps, *, initial_acceleration=None):
+        """Sample the lateral shift in one batch, optionally with interval jerks."""
+        stamps = np.asarray(stamps, dtype=float)
+        positions = np.broadcast_to(self.initial_com[:2], (len(stamps), 2)).copy()
+        velocities = np.zeros_like(positions)
+        if self.motion == "shift":
+            omega = 2*np.pi/self.duration
+            sine, cosine = np.sin(omega*stamps), np.cos(omega*stamps)
+            positions[:, 1] += self.amplitude*sine**3
+            velocities[:, 1] = 3*self.amplitude*omega*sine**2*cosine
+        if initial_acceleration is None:
+            return positions, velocities
+        accelerations = np.zeros((len(stamps)+1, 2))
+        accelerations[0] = initial_acceleration[:2]
+        if self.motion == "shift":
+            accelerations[1:, 1] = 3*self.amplitude*omega**2*(2*sine*cosine**2-sine**3)
+        return positions, velocities, np.diff(accelerations, axis=0)/self.planner.dt
 
     def step(self):
         try:

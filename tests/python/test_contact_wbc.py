@@ -1406,3 +1406,37 @@ def test_soft_position_transfer_preserves_tube_and_commits_only_after_success(st
     for bad in (True, 0., [-1.], 1.001, np.nan, np.inf):
         with pytest.raises(ValueError, match="com_reference_alpha"):
             TubeContactWBC(robot, state, com_reference_alpha=bad, **options)
+
+
+def test_direct_com_measurement_matches_dynamics_and_owns_storage(stance):
+    robot, initial = stance
+    rng = np.random.default_rng(5567)
+    q = robot.pin.integrate(robot.model, initial.q, rng.normal(0., .1, robot.nv))
+    state = DynamicsState(q, rng.normal(size=robot.nv), .005)
+    acceleration = rng.normal(size=robot.nv)
+    actual = robot.com_state(state, acceleration)
+    robot.terms(initial)
+    reference = robot.terms(state)
+    assert actual.stamp == state.stamp
+    np.testing.assert_allclose(actual.position, reference.com, atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(actual.velocity, reference.com_velocity, atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(actual.acceleration, reference.com_jacobian @ acceleration+reference.com_drift,
+                               atol=1.e-13, rtol=0.)
+    for bad in (acceleration[:-1], acceleration[:, None], np.full(robot.nv, np.nan)):
+        with pytest.raises(ValueError, match="acceleration"):
+            robot.com_state(state, bad)
+
+
+@pytest.mark.parametrize("motion", ["stand", "shift"])
+def test_vectorized_preview_tracks_scalar_derivatives_and_initial_acceleration(stance, motion):
+    from compare_contact_wbc import DynamicsDemo, URDF
+    demo = DynamicsDemo(URDF, motion=motion, amplitude=.049, controller="mpc")
+    stamps = 7.685+demo.planner.dt*np.arange(1, demo.planner.horizon+1)
+    initial = np.array([.02, -.11, .04])
+    positions, velocities, jerks = demo._preview_com(stamps, initial_acceleration=initial)
+    derivatives = [demo.target_derivatives(t) for t in stamps]
+    samples = np.vstack([initial]+[a for _, a in derivatives])
+    np.testing.assert_allclose(positions, [demo.target(t)[:2] for t in stamps], atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(velocities, [v[:2] for v, _ in derivatives], atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(jerks, np.diff(samples[:, :2], axis=0)/demo.planner.dt, atol=1.e-14, rtol=0.)
+    np.testing.assert_array_equal(demo._preview_com(stamps), (positions, velocities))

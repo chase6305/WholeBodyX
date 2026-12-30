@@ -22,6 +22,7 @@ from .contact import ContactSpec
 from .qp import QPResult, QuadraticProgram
 from .dynamics_types import (
     CoMReference,
+    CoMState,
     ContactFormulation,
     DynamicsControlResult,
     DynamicsState,
@@ -156,6 +157,19 @@ class FloatingBaseDynamics:
         if poses:
             frames = [pin.updateFramePlacement(model, data, f).copy() for f in self.contacts]
         return self._contact_jacobian(), frames
+
+    def com_state(self, state, acceleration):
+        """Evaluate world CoM position, velocity and acceleration for MPC.
+
+        Supply generalized acceleration in model tangent order at this
+        sample. No mass matrix or contact Jacobians are needed.
+        """
+        q, v = self.validate_state(state)
+        a = np.asarray(acceleration, dtype=float)
+        if a.shape != (self.nv,) or not np.isfinite(a).all():
+            raise ValueError("invalid generalized acceleration")
+        com = self.pin.centerOfMass(self.model, self.data, q, v, a)
+        return CoMState(com, self.data.vcom[0], self.data.acom[0], state.stamp)
 
     def terms(self, state):
         pin, model, data = self.pin, self.model, self.data

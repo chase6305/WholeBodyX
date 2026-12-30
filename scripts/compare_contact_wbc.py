@@ -254,11 +254,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     def preview_with_jerk(stamps):
         # Use only the prescribed reference, including its value at the start
         # of the first interval. No simulated or measured acceleration enters.
-        derivatives = [demo.target_derivatives(t) for t in stamps]
-        positions = np.array([demo.target(t)[:2] for t in stamps])
-        velocities = np.array([v[:2] for v, _ in derivatives])
-        accelerations = np.array([requested.acceleration[:2]] + [a[:2] for _, a in derivatives])
-        return positions, velocities, np.diff(accelerations, axis=0)/demo.planner.dt
+        return demo._preview_com(stamps, initial_acceleration=requested.acceleration)
 
     def desired(state):
         nonlocal requested, position_jump, velocity_jump
@@ -266,10 +262,13 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         requested = CoMReference(demo.target(state.stamp), state.stamp, state.stamp+dt, v, a)
         if demo.reference_manager is None:
             return requested
-        terms = robot.terms(state)
-        acc = (np.zeros(3) if plant.acceleration is None else
-               terms.com_jacobian @ plant.acceleration + terms.com_drift)
-        measured = CoMState(terms.com, terms.com_velocity, acc, state.stamp)
+        # The demo initializes CoM acceleration to zero, then uses the
+        # previous plant acceleration as a proxy for continuity fallback.
+        if plant.acceleration is None:
+            terms = robot.terms(state)
+            measured = CoMState(terms.com, terms.com_velocity, np.zeros(3), state.stamp)
+        else:
+            measured = robot.com_state(state, plant.acceleration)
         previous = demo.reference_manager.plan
         preview = preview_with_jerk if jerk_preview else demo._preview_com
         update = demo.reference_manager.update(measured, requested, dt, preview=preview)
