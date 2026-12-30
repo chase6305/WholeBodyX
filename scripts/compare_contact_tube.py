@@ -33,6 +33,7 @@ class Profile:
     innovation_limit: float | None = None
     torque_step_weight: float = 3.
     joint_rates: tuple = KNEES
+    position_stride: int = 1
 
 
 PROFILES = {
@@ -112,22 +113,23 @@ SPIKES = {
     "lag20": ADAPTIVE["early500"],
     "lag20clip": replace(ADAPTIVE["early500"], innovation_limit=4.),
 }
+SPARSE20 = replace(ADAPTIVE["early500"], position_stride=10)
 MULTIRATE = {
-    "held20": replace(ADAPTIVE["early500"], fusion=False),
-    "integrate20": replace(ADAPTIVE["early500"], fusion=False),
-    "fuse20": ADAPTIVE["early500"],
-    "fuse50": ADAPTIVE["early500"],
+    "held20": replace(SPARSE20, fusion=False),
+    "integrate20": replace(SPARSE20, fusion=False),
+    "fuse20": SPARSE20,
+    "reserve20": replace(SPARSE20, reserve=.035),
+    "fuse50": replace(ADAPTIVE["early500"], position_stride=4),
     "full200": ADAPTIVE["early500"],
 }
-POSITION_STRIDE = {"held20": 10, "integrate20": 10, "fuse20": 10, "fuse50": 4, "full200": 1}
 CASES = 96
 
 
 class _SparsePosition:
     """Only sample position at ticks divisible by stride, starting at zero."""
 
-    def __init__(self, mode, encoder):
-        self.stride = POSITION_STRIDE[mode]
+    def __init__(self, mode, stride, encoder):
+        self.stride = stride
         self.integrate = mode == "integrate20"
         self.encoder = encoder
         self.previous = None
@@ -304,7 +306,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             lag = 4 if name in ("lag20", "lag20clip") else 0
         sensor = _PositionDelay(lag, name, encoder) if lag else encoder
         if multirate:
-            sensor = _SparsePosition(name, encoder)
+            sensor = _SparsePosition(name, config.position_stride, encoder)
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
@@ -327,7 +329,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if fusion is not None or transfer or delay is not None or adaptive or spikes or multirate:
             row["encoder_fusion"] = config.fusion
         if multirate:
-            row["position_stride"] = POSITION_STRIDE[name]
+            row["position_stride"] = config.position_stride
         if delay_validation or lag_weights is not None:
             row["filter_position_sigma_rad"] = sigma*config.sigma_scale
         if lag is not None:

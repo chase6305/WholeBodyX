@@ -1587,7 +1587,8 @@ def test_multirate_study_ignores_angles_between_encoder_ticks(monkeypatch):
     monkeypatch.setattr(study, "trial", record)
     rows = list(study.compare(2, multirate=True))
     assert [r["profile"] for r in rows] == list(study.MULTIRATE)
-    assert [r["position_stride"] for r in rows] == [10, 10, 10, 4, 1]
+    assert [r["position_stride"] for r in rows] == [10, 10, 10, 10, 4, 1]
+    assert study.MULTIRATE["reserve20"].reserve == .035
     assert all(r["case"] == 866 for r in rows)
     np.testing.assert_allclose(outputs[0], [0.]*10+[.05])
     for trace in outputs[1:]:
