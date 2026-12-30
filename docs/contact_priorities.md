@@ -416,6 +416,52 @@ done
 uv run --extra urdf python scripts/compare_contact_observer.py --preview --case 2 --position-sigma 1e-5 --html build/observer.html
 ```
 
+### 用稳态卡尔曼增益控制噪声放大
+
+在上述三种 WBC 上，`com_kalman_alpha` 可替代 `com_observer_gain`，直接指定位置修正
+比例 $0<\alpha<1$。二者互斥。仍需指定 `com_bias_limit` 并保持 `com_bias_alpha=1`。
+预测、限幅、时间戳检查、复位和硬约束处理完全相同。只有位置残差的分配方式发生变化。
+令 $s=\sqrt{1-\alpha}$，$d=\alpha/(1+s)$，则位置、速度和偏差更新分别加上
+
+$$
+\alpha e,\qquad 2d^2 e/h,\qquad \frac{2d^3}{1+s} e/h^2.
+$$
+
+这些是等间隔、未限幅模型的稳态增益。用 $[p,hv,h^2 b]$ 表示单轴状态，位置测量有白噪声，
+偏差按随机游走变化，过程噪声只加在第三个状态。归一化后，过程噪声方差与位置噪声方差之比为
+$[2d^3/(s(1+s))]^2$。测试通过独立求解离散 Riccati 方程核对了这三个增益。
+运行时只在构造控制器时计算一次系数，无需在线更新协方差。改变采样间隔、偏差限幅、
+有色噪声或编码器量化都会影响这种模型的适用性。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_observer.py --kalman --case 2 --position-sigma 1e-5 --html build/kalman.html
+for sigma in 1e-6 1e-5; do
+  uv run --extra urdf python scripts/compare_contact_observer.py --all --kalman --position-sigma "$sigma" > "kalman-$sigma.jsonl"
+done
+```
+
+此组使用另外 96 个场景，包含三组重新运行的对照。四组卡尔曼方案均启用加加速度前馈、
+32 s⁻¹ 质心响应率、0.1 周期位置反馈和零周期速度反馈。每格依次为质心 RMS 均值（mm）
+和力矩变化 RMS 均值（N·m）。
+
+| 方案 | 观测参数 | 力矩变化权重 | 1 µrad | 10 µrad |
+| --- | --- | ---: | ---: | ---: |
+| difference | 速度差分 α=0.1 | 0.1 | 0.04612 / 0.13981 | 0.04612 / 0.13984 |
+| smooth | 重复极点 k=0.4 | 8 | 0.00724 / 0.13701 | 0.00729 / 0.22261 |
+| quiet | 重复极点 k=0.22 | 16 | 0.00987 / 0.13513 | 0.00989 / 0.14195 |
+| kalman34 | 卡尔曼 α=0.34 | 16 | 0.01011 / 0.13577 | 0.01013 / 0.13896 |
+| kalman41 | 卡尔曼 α=0.41 | 16 | 0.00857 / 0.13573 | 0.00860 / 0.14197 |
+| kalman50 | 卡尔曼 α=0.5 | 16 | 0.00754 / 0.13588 | 0.00759 / 0.15220 |
+| kalman55 | 卡尔曼 α=0.55 | 8 | 0.00725 / 0.13716 | 0.00730 / 0.17126 |
+
+两档各 672 条轨迹均完成。位置噪声为 10 µrad 时，`kalman41` 相对速度差分基线
+的质心 RMS 均值降低 81.35%，力矩变化 RMS 均值上升 1.52%。96 个场景的质心误差
+均降低，只有 22 个场景的力矩变化 RMS 同时降低。相同权重下，与 `quiet` 相比，
+`kalman41` 将质心 RMS 均值从 0.00989 mm 降至 0.00860 mm，力矩变化 RMS 均值接近。
+在这组测量模型下继续增大位置增益能改善跟踪，同时也会放大力矩波动。
+
+这里的 5 ms 是模型的采样周期。Python 仿真未验证实时调度、传感器延迟和硬件执行时间。
+
 ## 如何设置质心误差带
 
 `TubeContactWBC` 的 `com_radius` 单位为 m，可以是标量，也可以是三个世界坐标轴的独立半径。
