@@ -49,19 +49,21 @@ def _forward_system(mass, contact_jacobian):
 
 
 def _forward_full_rank_solution(system, rhs):
+    """Solve one or several force columns with a shared rank and error check."""
     if (
         system.dtype != np.dtype(float) or rhs.dtype != np.dtype(float)
         or not np.isfinite(system).all() or not np.isfinite(rhs).all()
     ):
         return None
-    dimension = rhs.size
-    # Use one LU factorization for the physical RHS and the inverse estimate.
-    inputs = np.eye(dimension, dimension + 1, k=1, order="F")
-    inputs[:, 0] = rhs
+    dimension = len(rhs)
+    count = 1 if rhs.ndim == 1 else rhs.shape[1]
+    # Solve the physical columns and the identity with one LU factorization.
+    inputs = np.eye(dimension, dimension + count, k=count, order="F")
+    inputs[:, :count] = rhs.reshape(dimension, count)
     _, _, answer, status = dgesv(system, inputs, overwrite_b=True)
     if status or not np.isfinite(answer).all():
         return None
-    solution, inverse = answer[:, 0], answer[:, 1:]
+    solution, inverse = answer[:, :count].reshape(rhs.shape), answer[:, count:]
     with np.errstate(over="ignore", invalid="ignore"):
         defect = system @ inverse
         defect.flat[::dimension + 1] -= 1.0

@@ -598,3 +598,42 @@ def test_contact_trial_reports_only_complete_motion_cycles(monkeypatch):
     errors = np.array([frame["error"] for frame in frames[1:101]]).reshape(2, 50)
     np.testing.assert_allclose(report["cycle_com_rms_mm"],
                                np.sqrt((errors**2).mean(axis=1)), atol=1.e-5)
+
+
+@pytest.mark.parametrize("epsilon, fallback", [(1., False), (1.5e-4, True), (1.e-5, True)])
+def test_force_response_uses_rank_aware_fallback_near_dependent_contacts(monkeypatch, epsilon, fallback):
+    from types import SimpleNamespace
+    from wholebodyx.contact_wbc import _response
+
+    jacobian = np.array([[0., 1., 0.], [0., 1., epsilon]])
+    terms = SimpleNamespace(mass=np.eye(3), contact_jacobian=jacobian)
+    system = np.block([[terms.mass, -jacobian.T], [jacobian, np.zeros((2, 2))]])
+    expected, _, rank, _ = np.linalg.lstsq(system, np.eye(5, 3), rcond=1e-10)
+    original = np.linalg.lstsq
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["rcond"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(np.linalg, "lstsq", record)
+    if rank == 5:
+        np.testing.assert_allclose(_response(terms, np.eye(3)), expected, atol=1.e-10)
+    else:
+        with pytest.raises(RuntimeError, match="unique"):
+            _response(terms, np.eye(3))
+    assert calls == ([1e-10] if fallback else [])
+
+
+def test_force_response_checks_sum_of_residuals_across_all_directions(monkeypatch):
+    from types import SimpleNamespace
+    from wholebodyx import contact_wbc
+
+    terms = SimpleNamespace(mass=np.eye(3), contact_jacobian=np.zeros((0, 3)))
+    basis = np.eye(3)
+    inaccurate = basis + .6e-8
+    monkeypatch.setattr(contact_wbc, "_forward_full_rank_solution", lambda *_: inaccurate)
+    np.testing.assert_array_equal(contact_wbc._response(terms, basis), basis)
+    monkeypatch.setattr(np.linalg, "lstsq", lambda *args, **kwargs: (inaccurate, None, 3, None))
+    with pytest.raises(RuntimeError, match="unreliable"):
+        contact_wbc._response(terms, basis)

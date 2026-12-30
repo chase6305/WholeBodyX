@@ -7,7 +7,8 @@ from scipy.linalg import qr
 
 from ._contact_qp import ACTIVE_TOLERANCE, constraint_violation
 from .constrained_wbc import _find_feasible, _Infeasible
-from .dynamics import ContactWBC, _forward_system, _FORWARD_RANK_CUTOFF
+from .dynamics import (ContactWBC, _forward_full_rank_solution, _forward_system,
+                       _FORWARD_RANK_CUTOFF)
 from .qp import QPResult, _immutable, _real_qp_array
 from .task_wbc import _fit
 from .types import _braking_speed, positive
@@ -30,18 +31,25 @@ def _radius(value, count, name):
     return radius
 
 
+def _response_residual(system, response, rhs):
+    # The columns can contribute simultaneously anywhere in the force box.
+    return np.max(np.abs(system @ response-rhs).sum(axis=1))
+
+
 def _response(terms, basis):
     """Change of acceleration and wrench at fixed torque and contact acceleration."""
     system = _forward_system(terms.mass, terms.contact_jacobian)
     rhs = np.zeros((len(system), basis.shape[1]))
     rhs[:len(basis)] = basis
+    response = _forward_full_rank_solution(system, rhs)
+    if response is not None and _response_residual(system, response, rhs) <= ACTIVE_TOLERANCE:
+        return response
     response, _, rank, _ = np.linalg.lstsq(system, rhs, rcond=_FORWARD_RANK_CUTOFF)
     if rank != len(system):
         # Even the nominal QP can choose an internal force different from
         # the minimum-norm reaction of the forward simulator in this case.
         raise RuntimeError("force bounds require unique fixed-contact reactions")
-    residual = np.abs(system @ response-rhs).sum(axis=1)
-    if not np.max(residual) <= ACTIVE_TOLERANCE:
+    if not _response_residual(system, response, rhs) <= ACTIVE_TOLERANCE:
         raise RuntimeError("unreliable fixed-contact force response")
     return response
 
