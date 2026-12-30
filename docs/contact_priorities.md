@@ -31,7 +31,7 @@ uv run --extra urdf python scripts/compare_contact_wbc.py --amplitude .05 --push
 `--push` 指定的世界坐标系力，单位 N。`--budget` 是三个方向的绝对值上限，
 默认取 `0 5 0`，控制器在整个试验中只知道范围。加权基线有推力时沿用原示例的
 `contact_reserve=0.5`，其余三个控制器用外力范围计算裕量。
-可用 `--push-start` 指定每个 8 s 周期内推力的起始时刻，取 0 到 7.8 s 的 5 ms 整数倍。
+可用 `--push-start` 指定每个 8 s 周期内推力的起始时刻，默认持续时间下可取 0 到 7.8 s 的 5 ms 整数倍。
 解析参考提供目标位置、速度和加速度。`--reference mpc` 使用现有质心预览 MPC。
 `com_rms_mm` 和 `com_peak_mm` 对照积分后相同时刻的原始解析位置，统计三维差的范数。
 `reference_axis_peak_mm` 则按本周期的 WBC 参考位置、速度和加速度外推一步，
@@ -230,6 +230,40 @@ JSON 中的 `max_replan_position_jump_mm` 和 `max_replan_velocity_jump_mm_s` �
 
 这组仿真中，质心优先控制仍触及力矩变化上限。降低反馈比例会让规划起点与实际状态产生偏差，
 应同时检查跟踪误差、重试与停止情况。上述取值仅用于这组固定接触试验。
+
+### 从上一步速度估计未建模加速度
+
+`com_bias_limit` 默认关闭。启用时，对每个世界轴给出非负有限的补偿上限，单位 m/s²。
+可用标量或三维向量。设 $h$ 是上一条命令的控制周期，$a_{k-1}$ 为上一周期求解的名义广义加速度。
+用收到的速度估计各轴质心加速度偏差，更新带限幅的一阶滤波器
+
+$$
+d_k=J_{\mathrm{com}}(q_k)\left((v_k-v_{k-1})/h-a_{k-1}\right),\qquad
+b_k=\operatorname{clip}((1-\alpha)b_{k-1}+\alpha d_k,-b_{\max},b_{\max}).
+$$
+
+名义质心跟踪目标减去 $b_k$，包括质心优先控制器的一级目标。姿态、接触、力矩、
+外力裕量和质心误差带的硬约束保持不变。首周期、复位和采样时刻不连续时使用零偏差。
+只有成功求解会更新历史。该估计假设执行器在整个上一周期施加了给定的力矩。
+
+`com_bias_alpha` 取值在 (0, 1]，默认 1 直接采用最新样本。速度差分会放大测量噪声。
+减小该值能够抑制突变，同时会延缓对外力变化的响应。`--contact-reserve` 可额外收紧规划使用的
+接触锥，允许范围为 0 到 0.75。它不能保证在任意测量误差下足底反力都满足物理约束。
+
+下例从第一个周期起持续侧推 8 s。去掉最后两个补偿参数，即可对照相同接触裕量下的原始控制器。
+`--push-duration` 和 `--push-start` 都按 5 ms 的控制周期对齐，推力必须完整落在同一段 8 s 运动内。
+
+```bash
+uv run --extra urdf python scripts/compare_contact_wbc.py --backend priority --reference mpc \
+  --amplitude .05 --push 0 5 0 --push-start 0 --push-duration 8 --posture-radius .5 --posture-rate 8 \
+  --joint-rate left_knee_joint 3 --joint-rate right_knee_joint 3 --periodic-feedback .1 \
+  --torque-step-limit .25 --torque-step-weight .1 --contact-reserve .02 \
+  --com-bias-limit .2 --com-bias-alpha .1
+```
+
+在这条无测量噪声的仿真轨迹上，启用补偿后质心 RMS 由 0.4780 mm 降至 0.0200 mm。
+两组都完成 1,600 步，单步力矩变化峰值均为 0.25 N·m，最大关节偏移均接近 0.5 rad。
+这项对照没有给测量误差预留可证明的安全裕量。
 
 ## 如何设置质心误差带
 

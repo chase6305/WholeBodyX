@@ -195,14 +195,15 @@ Object.assign(colors,{uniform5:"#6e7893",uniform8:"#b35c18",knees:"#2965c8",tigh
 const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
 const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
 const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);
-const pushEnd = pushStep + Math.round(.2/dt);
+const pushEnd = pushStep + Math.round((parameters.push_duration_s ?? .2)/dt);
+const pushMid = Math.ceil((pushStep+pushEnd)/2);
 const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
 let selected = runs.find(r=>r.report.profile==="knees") ||
                runs.find(r=>r.report.backend==="priority") || longest;
-let step = end>=pushStep && magnitude ? Math.min(end,pushStep+Math.round(.1/dt)) : Math.floor(end/4);
+let step = end>pushStep && magnitude ? Math.min(end,pushMid) : Math.floor(end/4);
 let angle = -17, key = "error", playing = false, last, cursor;
 $("model").textContent = "固定接触仿真 · " + 1/dt + " Hz";
 $("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC · 周期反馈 "+parameters.periodic_feedback : "解析参考") +
@@ -219,7 +220,7 @@ if (parameters.profile) {
 }
 $("note").textContent = magnitude ? "骨盆推力 ["+push.map(v=>+v.toFixed(3)).join(", ")+"] N　·　每 "+duration+" s 的 "+seconds(pushStep)+"–"+seconds(pushEnd)+" s" : "无外力";
 $("time").max = end;
-$("cue").hidden = !magnitude || end < pushStep;
+$("cue").hidden = !magnitude || end <= pushStep;
 $("time").disabled = $("play").disabled = !end;
 function pressed(el, on) {el.setAttribute("aria-pressed",String(on))}
 function label(parent, value, className="") {
@@ -474,6 +475,8 @@ function draw() {
   else if (rate!=null) extra.push(rate+" s⁻¹");
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
+  if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
+  if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · α "+r.com_bias_alpha);
   if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
   $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :
       (extra.join(" · ") || "拖动旋转视角");
@@ -513,7 +516,7 @@ function start() {
 $("play").onclick=()=>playing?pause():start();
 $("speed").onchange=()=>{if(playing){pause();start()}};
 $("time").oninput=e=>seek(+e.target.value);
-$("cue").onclick=()=>seek(Math.min(end,pushStep+Math.round(.1/dt)));
+$("cue").onclick=()=>seek(Math.min(end,pushMid));
 $("peak").onclick=()=>seek(selected.report.peak_steps[key]);
 for (const b of $("camera").children) b.onclick=()=>{angle=+b.dataset.angle;draw()};
 for (const b of $("signals").children) b.onclick=()=>{key=b.dataset.key;rescale();draw()};

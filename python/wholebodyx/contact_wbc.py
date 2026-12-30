@@ -1,6 +1,7 @@
 """Fixed-contact inverse dynamics with force uncertainty and CoM priorities."""
 
 from dataclasses import replace
+from math import ulp
 
 import numpy as np
 from scipy.linalg import qr
@@ -207,12 +208,16 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight penalizes squared changes in the weighted objective.
     Both use the last successful solve. The first command after reset
     uses initial_torque if supplied and omits both terms otherwise.
+    com_bias_limit enables one-step CoM acceleration bias compensation,
+    clipped per world axis in m/s². com_bias_alpha sets the fraction of
+    the latest residual used in each update. Requires synchronized samples
+    and the previous torque to have been applied for its full interval.
     Contacts must remain fixed.
     """
 
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
                  posture_radius=None, posture_rate=None, torque_step_limit=None,
-                 torque_step_weight=0., initial_torque=None):
+                 torque_step_weight=0., initial_torque=None, com_bias_limit=None, com_bias_alpha=1.):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
@@ -238,9 +243,22 @@ class RobustContactWBC(ContactWBC):
             if initial_torque.size != dynamics.na:
                 raise ValueError("initial_torque must have one entry per actuator")
             initial_torque = _immutable(initial_torque)
+        self._com_bias_alpha = _rate(com_bias_alpha, "com_bias_alpha")
+        if self._com_bias_alpha > 1.:
+            raise ValueError("com_bias_alpha must be in (0, 1]")
+        if self._com_bias_alpha != 1. and com_bias_limit is None:
+            raise ValueError("com_bias_alpha requires com_bias_limit")
+        self._com_bias_limit = None
+        if com_bias_limit is not None:
+            self._com_bias_limit = _radius(com_bias_limit, 3, "com_bias_limit")
+            if not np.isfinite(self._com_bias_limit).all():
+                raise ValueError("com_bias_limit must be finite")
+        self._motion_sample = None
         self._initial_torque = self._last_torque = initial_torque
         self._last_gradient = None
 
+    com_bias_alpha = property(lambda self: self._com_bias_alpha)
+    com_bias_limit = property(lambda self: self._com_bias_limit)
     initial_torque = property(lambda self: self._initial_torque)
     torque_step_limit = property(lambda self: self._torque_step_limit)
     torque_step_weight = property(lambda self: self._torque_step_weight)
@@ -250,8 +268,29 @@ class RobustContactWBC(ContactWBC):
 
     def reset(self):
         super().reset()
+        self._motion_sample = None
         self._last_torque = self.initial_torque
         self._last_gradient = None
+
+    def _com_task_target(self, state, terms, target):
+        if self._motion_sample is None:
+            return target
+        return target - self._estimate_com_bias(state, terms)
+
+    def _estimate_com_bias(self, state, terms):
+        if self._motion_sample is None:
+            return np.zeros(3)
+        end, dt, velocity, acceleration, previous = self._motion_sample
+        if abs(state.stamp-end) > min(4*ulp(end), 1.e-6*dt):
+            return np.zeros(3)
+        # The previous command was optimized for nominal dynamics. Estimate
+        # the unmodeled acceleration from the next measured velocity. Only
+        # the nominal task is corrected, never the original robust bounds.
+        with np.errstate(over="raise", invalid="raise"):
+            residual = (state.v-velocity)/dt-acceleration
+            alpha = self.com_bias_alpha
+            bias = (1.-alpha)*previous + alpha*(terms.com_jacobian @ residual)
+            return np.clip(bias, -self.com_bias_limit, self.com_bias_limit)
 
     def _contact_objective(self, hessian, gradient):
         indices = self._step_indices
@@ -361,7 +400,14 @@ class RobustContactWBC(ContactWBC):
             dual = np.zeros_like(exact.lower)
             dual[:rows] = np.where(abs(values-scaled.lower) < 1.e-9, -1.,
                                    np.where(abs(values-scaled.upper) < 1.e-9, 1., 0.))
+        # Keep formulation side-effect free. Commit the filter only alongside
+        # a command that passed all solution checks.
+        if self.com_bias_limit is not None:
+            bias = self._estimate_com_bias(state, terms)
         outcome = self._control_result(state, dt, terms, contact_rhs, result, dual)
+        if self.com_bias_limit is not None:
+            self._motion_sample = (outcome.command.valid_until, float(dt), _immutable(state.v),
+                                   outcome.acceleration, bias)
         self._last_torque = outcome.command.torque
         self._last_gradient = scaled.gradient
         return outcome
@@ -401,11 +447,13 @@ class TubeContactWBC(RobustContactWBC):
 
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8.,
                  force_basis=None, posture_radius=None, posture_rate=None,
-                 torque_step_limit=None, torque_step_weight=0., initial_torque=None):
+                 torque_step_limit=None, torque_step_weight=0., initial_torque=None,
+                 com_bias_limit=None, com_bias_alpha=1.):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
-                         initial_torque=initial_torque)
+                         initial_torque=initial_torque, com_bias_limit=com_bias_limit,
+                         com_bias_alpha=com_bias_alpha)
         self._com_radius = _radius(com_radius, 3, "com_radius")
         self._com_rate = _rate(com_rate, "com_rate")
 

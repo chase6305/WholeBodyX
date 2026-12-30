@@ -381,6 +381,7 @@ class ContactWBC:
             + 16 * (target_velocity - com_velocity)
             - com_drift
         )
+        desired_com_acceleration = self._com_task_target(state, terms, desired_com_acceleration)
         hessian[:nv, :nv] += 1000.0 * com_jacobian.T @ com_jacobian
         gradient[:nv] -= 1000.0 * com_jacobian.T @ desired_com_acceleration
         posture = robot.pin.difference(robot.model, state.q, self.nominal)
@@ -452,6 +453,10 @@ class ContactWBC:
         if np.any(problem.lower > problem.upper):
             raise RuntimeError("dynamics WBC has inconsistent state/limit bounds")
         return ContactFormulation(problem, terms, contact_rhs), desired_com_acceleration
+
+    def _com_task_target(self, state, terms, target):
+        """Adjust the nominal task only, preserving the physical reference for hard bounds."""
+        return target
 
     def _contact_objective(self, hessian, gradient):
         """Let specialized controllers add costs before freezing the QP."""

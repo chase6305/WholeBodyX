@@ -674,3 +674,111 @@ def test_contact_trial_mpc_interval_and_guard():
         trial("robust", steps=2, reference="mpc", replan_period=0.)
     with pytest.raises(ValueError, match="requires the mpc reference"):
         trial("robust", steps=2, replan_period=.05)
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_acceleration_bias_corrects_only_the_nominal_task(stance, kind):
+    robot, initial = stance
+    dt = .005
+    target = robot.terms(initial).com
+    caps = np.array([.02, .03, 0.])
+    options = {"com_radius": .01} if kind is TubeContactWBC else {}
+    directions = np.eye(robot.nv, 3)*.1
+    options.update(force_basis=directions, posture_rate=8., posture_radius=.5)
+    plain = kind(robot, initial, **options)
+    controller = kind(robot, initial, com_bias_limit=caps, **options)
+    caps.fill(0.)
+    first = controller.solve(initial, target, dt)
+    np.testing.assert_allclose(first.command.torque, plain.solve(initial, target, dt).command.torque)
+    disturbance = np.r_[.35, -.25, .1, np.zeros(robot.nv-3)]
+    measured = robot.integrate(initial, first.acceleration+disturbance, dt)
+    regular = plain.formulate(measured, target, .01)
+    expected = np.clip(regular.terms.com_jacobian @ disturbance, [-.02, -.03, 0.], [.02, .03, 0.])
+    np.testing.assert_allclose(expected, [.02, -.03, 0.])
+    corrected = controller.formulate(measured, target, .01)
+    p, q = regular.problem, corrected.problem
+    for field in ("constraint", "lower", "upper", "hessian"):
+        np.testing.assert_array_equal(getattr(p, field), getattr(q, field))
+    diff = np.zeros(len(p.gradient))
+    diff[:robot.nv] = 1000.*regular.terms.com_jacobian.T @ expected
+    np.testing.assert_allclose(q.gradient-p.gradient, diff, atol=1e-12)
+    if kind is PriorityContactWBC:
+        _, original = plain.formulate_levels(measured, target, .01)
+        _, shifted = controller.formulate_levels(measured, target, .01)
+        np.testing.assert_allclose(shifted, original-expected, atol=1e-12)
+    # A missed tick must not be interpreted as an acceleration measurement.
+    late = DynamicsState(measured.q, measured.v, measured.stamp+dt)
+    np.testing.assert_allclose(controller.formulate(late, target, .01).problem.gradient, p.gradient)
+    if kind is TubeContactWBC:
+        with pytest.raises(RuntimeError):
+            controller.solve(measured, target+[0., 1., 0.], .01)
+    # Neither inspecting another time nor an unsuccessful solve advances history.
+    near = DynamicsState(measured.q, measured.v, np.nextafter(dt, 1.))
+    np.testing.assert_allclose(controller.formulate(near, target, .01).problem.gradient, q.gradient)
+    controller.reset()
+    np.testing.assert_allclose(controller.formulate(measured, target, .01).problem.gradient, p.gradient)
+
+
+@pytest.mark.parametrize("bad", [-1., True, np.nan, np.inf, [1., 2.], [1., 2., -1.]])
+def test_invalid_bias_caps(stance, bad):
+    with pytest.raises(ValueError, match="com_bias_limit"):
+        RobustContactWBC(*stance, com_bias_limit=bad)
+
+
+def test_push_duration_and_bias_compensation_in_closed_loop():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    for value in (0., -.1, .006, 1.e-15, 9., np.inf, np.nan):
+        with pytest.raises(ValueError, match="push_duration"):
+            trial("priority", steps=1, push_duration=value)
+    with pytest.raises(ValueError, match="push_duration"):
+        trial("priority", steps=1, push_start=7.95, push_duration=.1)
+    rows = [trial("priority", reference="mpc", amplitude=.05, steps=160, push=(0., 5., 0.),
+                  push_start=0., push_duration=8., com_bias_limit=cap, periodic_feedback=.1,
+                  torque_step_limit=.25, torque_step_weight=.1) for cap in (None, .2)]
+    for row in rows:
+        assert row["completed_steps"] == 160 and row["push_duration_s"] == 8.
+        assert row["max_torque_change_Nm"] <= .25+1e-8
+        assert row["max_forward_cone_violation"] < 1e-7
+    assert rows[1]["com_bias_limit_m_s2"] == .2
+    assert rows[1]["com_rms_mm"] < rows[0]["com_rms_mm"]*.2
+
+
+def test_filtered_acceleration_bias_tracks_only_successful_intervals(stance):
+    robot, state = stance
+    target = robot.terms(state).com
+    plain = PriorityContactWBC(robot, state)
+    feedback = PriorityContactWBC(robot, state, com_bias_limit=.1, com_bias_alpha=.25)
+    estimate = np.zeros(3)
+    for i, step in enumerate((.005, .007, .005)):
+        _, original = plain.formulate_levels(state, target, step)
+        for _ in range(2):
+            _, corrected = feedback.formulate_levels(state, target, step)
+            np.testing.assert_allclose(original-corrected, estimate, atol=1e-12)
+        command = feedback.solve(state, target, step)
+        residual = np.zeros(robot.nv)
+        residual[1] = .08 if i == 0 else 0.
+        state = robot.integrate(state, command.acceleration+residual, step)
+        estimate = .75*estimate + .25*robot.terms(state).com_jacobian @ residual
+        assert estimate[1] > .01
+    late = DynamicsState(state.q, state.v, state.stamp+.01)
+    _, original = plain.formulate_levels(late, target)
+    _, corrected = feedback.formulate_levels(late, target)
+    np.testing.assert_array_equal(original, corrected)
+    command = feedback.solve(late, target)
+    next_state = robot.integrate(late, command.acceleration, .005)
+    _, original = plain.formulate_levels(next_state, target)
+    _, corrected = feedback.formulate_levels(next_state, target)
+    np.testing.assert_allclose(original, corrected, atol=1e-12)
+
+
+@pytest.mark.parametrize("alpha", [0., -1., 1.01, False, np.nan, np.inf, [.5]])
+def test_invalid_acceleration_filter(stance, alpha):
+    with pytest.raises(ValueError, match="com_bias_alpha"):
+        RobustContactWBC(*stance, com_bias_limit=.2, com_bias_alpha=alpha)
+
+
+def test_bias_filter_requires_explicit_cap(stance):
+    with pytest.raises(ValueError, match="com_bias_limit"):
+        TubeContactWBC(*stance, com_radius=.01, com_bias_alpha=.2)

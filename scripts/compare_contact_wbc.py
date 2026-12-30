@@ -73,9 +73,12 @@ def write_replay(path, runs):
 
 
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
-          push=(0., 3., 0.), push_start=2., budget=(0., 5., 0.), posture_radius=None,
-          posture_rate=None, joint_rates=(), torque_step_limit=None, torque_step_weight=0.,
-          com_radius=.004, com_rate=8., periodic_feedback=1., replan_period=.1, frames=None):
+          push=(0., 3., 0.), push_start=2., push_duration=.2, budget=(0., 5., 0.),
+          posture_radius=None, posture_rate=None, joint_rates=(),
+          torque_step_limit=None, torque_step_weight=0.,
+          com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
+          contact_reserve=None, periodic_feedback=1.,
+          replan_period=.1, frames=None):
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
@@ -84,6 +87,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         raise ValueError("torque step limit must be finite and nonnegative")
     if not np.isfinite(torque_step_weight) or torque_step_weight < 0.:
         raise ValueError("torque step weight must be finite and nonnegative")
+    if com_bias_limit is not None:
+        if np.ndim(com_bias_limit) or np.asarray(com_bias_limit).dtype.kind not in "iuf":
+            raise ValueError("com_bias_limit must be a scalar")
+        com_bias_limit = float(com_bias_limit)
+        if not np.isfinite(com_bias_limit) or com_bias_limit < 0.:
+            raise ValueError("com_bias_limit must be finite and nonnegative")
     if posture_radius is not None and (not np.isfinite(posture_radius) or posture_radius < 0.):
         raise ValueError("posture radius must be finite and nonnegative")
     if not np.isfinite(com_radius) or com_radius < 0.:
@@ -100,10 +109,15 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if abs(start*DynamicsDemo.dt-push_start) > 1.e-10:
         raise ValueError("push_start must be on the control grid")
 
-    stop = start + round(.2/DynamicsDemo.dt)
+    if not np.isfinite(push_duration) or not 0. < push_duration <= DynamicsDemo.duration:
+        raise ValueError("push_duration must be positive and fit within the motion period")
+    ticks = round(push_duration/DynamicsDemo.dt)
+    if ticks < 1 or abs(ticks*DynamicsDemo.dt-push_duration) > 1.e-10:
+        raise ValueError("push_duration must be a positive number of control ticks")
+    stop = start + ticks
     period = round(DynamicsDemo.duration/DynamicsDemo.dt)
     if stop > period:
-        raise ValueError("push_start must leave 0.2 s within the motion period")
+        raise ValueError("push_start and push_duration must fit within the motion period")
 
     demo = DynamicsDemo(urdf, amplitude=amplitude, controller="mpc" if reference == "mpc" else "wbc")
     robot, dt = demo.robot, demo.dt
@@ -152,7 +166,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         extras = dict(com_radius=com_radius, com_rate=com_rate) if backend == "tube" else {}
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius,
                           posture_rate=posture_rate, torque_step_limit=torque_step_limit,
-                          torque_step_weight=torque_step_weight, **extras)
+                          torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
+                          com_bias_alpha=com_bias_alpha, **extras)
+    if contact_reserve is not None:
+        controller.contact_reserve = contact_reserve
     loop = TorqueControlLoop(plant, robot, controller, dt)
     loop.reset()
     requested = None
@@ -183,10 +200,13 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if backend != "weighted" and controller.posture_rate is not None:
         rates = np.asarray(controller.posture_rate).tolist()
     results = dict(backend=backend, reference=reference, amplitude_m=amplitude,
-                   push_N=push.tolist(), push_start_s=push_start,
+                   push_N=push.tolist(), push_start_s=push_start, push_duration_s=push_duration,
                    budget_N=budget.tolist() if backend != "weighted" else None,
                    posture_radius_rad=posture_radius if backend != "weighted" else None,
                    posture_rate_per_s=rates,
+                   contact_reserve=controller.contact_reserve,
+                   com_bias_limit_m_s2=com_bias_limit if backend != "weighted" else None,
+                   com_bias_alpha=controller.com_bias_alpha if backend != "weighted" else None,
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
@@ -305,7 +325,9 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--amplitude", type=float, default=.035)
     parser.add_argument("--push", nargs=3, type=float, default=(0., 3., 0.),
-                        help="world force in N at the pelvis for 0.2 s")
+                        help="world force in N at the pelvis")
+    parser.add_argument("--push-duration", type=float, default=.2,
+                        help="push duration in seconds on the 5 ms control grid")
     parser.add_argument("--push-start", type=float, default=2.,
                         help="push onset in seconds on the 5 ms grid of each 8 s period")
     parser.add_argument("--budget", nargs=3, type=float, default=(0., 5., 0.),
@@ -320,6 +342,11 @@ if __name__ == "__main__":
                         help="maximum change per joint in N m after the first command, except weighted")
     parser.add_argument("--torque-step-weight", type=float, default=0.,
                         help="weight on squared torque changes for all except weighted")
+    parser.add_argument("--com-bias-limit", type=float,
+                        help="per-axis cap in m/s² on measured acceleration bias compensation, except weighted")
+    parser.add_argument("--com-bias-alpha", type=float, default=1.,
+                        help="weight of the latest measured residual, requires --com-bias-limit")
+    parser.add_argument("--contact-reserve", type=float, help="shrink contact cones by a fraction in [0, .75]")
     parser.add_argument("--com-radius", type=float, default=.004,
                         help="CoM position radius per axis in m for tube")
     parser.add_argument("--com-rate", type=float, default=8.,
