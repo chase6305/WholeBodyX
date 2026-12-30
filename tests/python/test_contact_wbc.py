@@ -975,8 +975,8 @@ def test_position_observer_requires_a_cap_and_excludes_velocity_differencing(sta
                        com_observer_gain=.25)
 
 
-@pytest.mark.parametrize("preview", [False, True])
-def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypatch, preview, tmp_path):
+@pytest.mark.parametrize("study", ["observer", "preview", "kalman"])
+def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypatch, study, tmp_path):
     pytest.importorskip("pinocchio")
     import compare_contact_observer as sweep
 
@@ -991,12 +991,13 @@ def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypat
 
     monkeypatch.setattr(sweep, "trial", short)
     page = tmp_path/"observer.html"
-    rows = list(sweep.compare(2, 1.e-6, preview=preview, html=page))
+    rows = list(sweep.compare(2, 1.e-6, preview=study == "preview", kalman=study == "kalman", html=page))
     content = page.read_text(encoding="utf8").split('id="data">')[1].split("</script>")[0]
     runs = json.loads(content)["runs"]
     assert [r["report"] for r in runs] == rows
     assert all(r["frames"][-1]["step"] == 22 for r in runs)
-    profiles = sweep.PREVIEW_PROFILES if preview else sweep.PROFILES
+    profiles = {"observer": sweep.PROFILES, "preview": sweep.PREVIEW_PROFILES,
+                "kalman": sweep.KALMAN_PROFILES}[study]
     assert [r["profile"] for r in rows] == list(profiles)
     for row, (velocity, position) in zip(rows, samples, strict=True):
         np.testing.assert_array_equal(velocity, samples[0][0])
@@ -1005,6 +1006,8 @@ def test_observer_comparison_pairs_sensor_data_and_preserves_the_plant(monkeypat
         assert row["posture_excess_rad"] == 0.
         assert 0. < row["peak_position_noise_rad"] < 1.e-5
         config = profiles[row["profile"]]
+        assert row["study"] == study
+        assert row.get("com_kalman_alpha") == config.kalman_alpha
         assert row.get("com_observer_gain") == config.gain
         assert row["periodic_velocity_feedback"] == config.velocity_feedback
         assert row["torque_step_weight"] == config.torque_weight
@@ -1058,3 +1061,40 @@ def test_discrete_com_tracking_rate_changes_cost_only_and_reuses_velocity_gain(s
             kind(*stance, com_tracking_rate=bad, **extras)
     with pytest.raises(ValueError, match="com_tracking_rate"):
         kind(*stance, com_tracking_rate=201., **extras).formulate(initial, p, .01)
+
+
+@pytest.mark.parametrize("alpha", [.08, .34, .41, .55, .9])
+def test_kalman_observer_matches_independent_riccati_solution_and_recovers_bias(stance, alpha):
+    from scipy.linalg import solve_discrete_are
+
+    robot, state = stance
+    wbc = PriorityContactWBC(*stance, com_bias_limit=.2, com_kalman_alpha=alpha)
+    # In units [p, h*v, h²*b], use unit measurement noise variance.
+    F = np.array([[1., 1., .5], [0., 1., 1.], [0., 0., 1.]])
+    H = np.array([[1., 0., 0.]])
+    s = np.sqrt(1.-alpha)
+    ratio = (2.*(1.-s)**3/(s*(1.+s)))**2
+    P = solve_discrete_are(F.T, H.T, np.diag([0., 0., ratio]), np.eye(1))
+    np.testing.assert_allclose(wbc._observer_gains, P[:, 0]/(1.+P[0, 0]), rtol=1.e-9)
+    target = robot.terms(state).com
+    for _ in range(180):
+        result = wbc.solve(state, target)
+        a = result.acceleration.copy()
+        a[1] += .04
+        state = robot.integrate(state, a, .005)
+    _, _, bias = wbc._observer_state(state, robot.terms(state))
+    assert bias[1] == pytest.approx(.04, abs=.003)
+    wbc.reset()
+    assert wbc._com_prediction is None
+
+
+def test_kalman_observer_validation(stance):
+    for bad in (False, [1.], -1., 0., 1., np.inf, np.nan):
+        with pytest.raises(ValueError, match="com_kalman_alpha"):
+            RobustContactWBC(*stance, com_bias_limit=.1, com_kalman_alpha=bad)
+    with pytest.raises(ValueError, match="com_kalman_alpha"):
+        RobustContactWBC(*stance, com_observer_gain=.4, com_bias_limit=.1, com_kalman_alpha=.34)
+    with pytest.raises(ValueError, match="com_bias_alpha"):
+        TubeContactWBC(*stance, com_radius=.02, com_bias_alpha=.4, com_bias_limit=.1, com_kalman_alpha=.34)
+    with pytest.raises(ValueError, match="com_bias_limit"):
+        RobustContactWBC(*stance, com_kalman_alpha=.34)

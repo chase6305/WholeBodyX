@@ -105,7 +105,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
           torque_step_limit=None, torque_step_weight=0.,
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
-          com_observer_gain=None, com_tracking_rate=None, jerk_preview=False,
+          com_observer_gain=None, com_kalman_alpha=None, com_tracking_rate=None, jerk_preview=False,
           contact_reserve=None, periodic_feedback=1.,
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
           joint_velocity_noise=None, joint_position_noise=None):
@@ -202,7 +202,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                           torque_step_limit=torque_step_limit,
                           torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
                           com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
-                          com_tracking_rate=com_tracking_rate, **extras)
+                          com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
+                          **extras)
     if contact_reserve is not None:
         controller.contact_reserve = contact_reserve
     driver = plant
@@ -262,6 +263,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         results["jerk_preview"] = True
     if backend != "weighted" and com_tracking_rate is not None:
         results["com_tracking_rate_per_s"] = controller.com_tracking_rate
+    if backend != "weighted" and com_kalman_alpha is not None:
+        results["com_kalman_alpha"] = controller.com_kalman_alpha
     if backend != "weighted" and com_observer_gain is not None:
         results["com_observer_gain"] = controller.com_observer_gain
     if backend != "weighted" and joint_velocity_error is not None:
@@ -413,7 +416,10 @@ if __name__ == "__main__":
                         help="track interval-average reference jerk in the MPC cost")
     parser.add_argument("--com-tracking-rate", type=float,
                         help="discrete nominal CoM response rate in 1/s, except weighted")
-    parser.add_argument("--com-observer-gain", type=float,
+    observer = parser.add_mutually_exclusive_group()
+    observer.add_argument("--com-kalman-alpha", type=float,
+                          help="Kalman position gain in (0,1), requires --com-bias-limit and default alpha")
+    observer.add_argument("--com-observer-gain", type=float,
                         help="position observer in (0,1], requires --com-bias-limit and default alpha")
     parser.add_argument("--contact-reserve", type=float, help="shrink contact cones by a fraction in [0, .75]")
     parser.add_argument("--com-radius", type=float, default=.004,

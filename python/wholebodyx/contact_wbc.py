@@ -1,7 +1,7 @@
 """Fixed-contact inverse dynamics with force uncertainty and CoM priorities."""
 
 from dataclasses import dataclass, replace
-from math import ulp
+from math import sqrt, ulp
 
 import numpy as np
 from scipy.linalg import qr
@@ -201,15 +201,38 @@ class _CoMPrediction:
     velocity: np.ndarray
     bias: np.ndarray
 
-    def correct(self, measured_position, gain, limit):
-        # Triple observer pole at 1 - gain for a fixed interval, constant
-        # acceleration bias and no clipping. The innovation is in metres.
+    def correct(self, measured_position, gains, limit):
+        alpha, beta, gamma = gains
         error = measured_position - self.position
-        k = gain
-        position = self.position + (1. - (1. - k)**3)*error
-        velocity = self.velocity + (1.5*k*k*(2. - k))*error/self.dt
-        bias = self.bias + k**3*error/self.dt/self.dt
+        position = self.position + alpha*error
+        velocity = self.velocity + beta*error/self.dt
+        bias = self.bias + gamma*error/self.dt/self.dt
         return position, velocity, np.clip(bias, -limit, limit)
+
+
+def _observer_gains(gain, kalman_alpha):
+    if kalman_alpha is not None:
+        if gain is not None:
+            raise ValueError("choose only one of com_observer_gain and com_kalman_alpha")
+        if kalman_alpha >= 1.:
+            raise ValueError("com_kalman_alpha must be in (0, 1)")
+        # Steady-state discrete Kalman gain for [p, h*v, h²*b] and a
+        # random walk on b. Evaluate 1-sqrt(1-alpha) without cancellation.
+        root = sqrt(1. - kalman_alpha)
+        d = kalman_alpha/(1. + root)
+        gains = kalman_alpha, 2.*d*d, 2.*d**3/(1. + root)
+    elif gain is not None:
+        if gain > 1.:
+            raise ValueError("com_observer_gain must be in (0, 1]")
+        # Triple observer pole at 1 - gain for a fixed interval, constant
+        # acceleration bias and no clipping.
+        k = gain
+        gains = 1. - (1. - k)**3, 1.5*k*k*(2. - k), k**3
+    else:
+        return None
+    if min(gains) <= 0.:
+        raise ValueError("CoM observer gains are too small to represent")
+    return gains
 
 
 class RobustContactWBC(ContactWBC):
@@ -236,9 +259,11 @@ class RobustContactWBC(ContactWBC):
     com_bias_limit enables one-step CoM acceleration bias compensation,
     clipped per world axis in m/s². com_bias_alpha sets the fraction of
     the latest residual used in each update. Alternatively, com_observer_gain
-    in (0, 1] uses a position-based alpha-beta-gamma observer. The same
-    limit then caps the combined velocity and bias correction to the task.
-    Both modes require synchronized samples
+    in (0, 1] places three equal observer poles, or com_kalman_alpha in
+    (0, 1) specifies the steady-state Kalman position gain for random-walk
+    acceleration bias and white position noise at a fixed period. The same
+    limit caps the combined velocity and bias correction to the task.
+    All modes require synchronized samples
     and the previous torque to have been applied for its full interval.
     Contacts must remain fixed.
     """
@@ -247,7 +272,7 @@ class RobustContactWBC(ContactWBC):
                  posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
-                 com_tracking_rate=None):
+                 com_tracking_rate=None, com_kalman_alpha=None):
         super().__init__(dynamics, initial, friction)
         if force_basis is not None and not callable(force_basis):
             force_basis = _force_basis(force_basis, dynamics.nv)
@@ -291,20 +316,21 @@ class RobustContactWBC(ContactWBC):
                 raise ValueError("com_bias_limit must be finite")
         self._com_tracking_rate = (None if com_tracking_rate is None
                                    else _rate(com_tracking_rate, "com_tracking_rate"))
-        self._com_observer_gain = None
-        if com_observer_gain is not None:
-            gain = _rate(com_observer_gain, "com_observer_gain")
-            if gain > 1.:
-                raise ValueError("com_observer_gain must be in (0, 1]")
+        self._com_observer_gain = (None if com_observer_gain is None
+                                   else _rate(com_observer_gain, "com_observer_gain"))
+        self._com_kalman_alpha = (None if com_kalman_alpha is None
+                                  else _rate(com_kalman_alpha, "com_kalman_alpha"))
+        self._observer_gains = _observer_gains(self._com_observer_gain, self._com_kalman_alpha)
+        if self._observer_gains is not None:
             if self._com_bias_limit is None or self._com_bias_alpha != 1.:
-                raise ValueError("com_observer_gain requires com_bias_limit and com_bias_alpha=1")
-            self._com_observer_gain = gain
+                raise ValueError("CoM observer requires com_bias_limit and com_bias_alpha=1")
         self._com_prediction = None
         self._motion_sample = None
         self._initial_torque = self._last_torque = initial_torque
         self._last_gradient = None
 
     com_tracking_rate = property(lambda self: self._com_tracking_rate)
+    com_kalman_alpha = property(lambda self: self._com_kalman_alpha)
     com_observer_gain = property(lambda self: self._com_observer_gain)
     com_bias_alpha = property(lambda self: self._com_bias_alpha)
     com_bias_limit = property(lambda self: self._com_bias_limit)
@@ -327,7 +353,7 @@ class RobustContactWBC(ContactWBC):
         prior = self._com_prediction
         if prior is None or abs(state.stamp-prior.end) > min(4*ulp(prior.end), 1.e-6*prior.dt):
             return terms.com, terms.com_velocity, np.zeros(3)
-        return prior.correct(terms.com, self.com_observer_gain, self.com_bias_limit)
+        return prior.correct(terms.com, self._observer_gains, self.com_bias_limit)
 
     def _predict_com(self, state, terms, dt, acceleration):
         with np.errstate(over="raise", invalid="raise", divide="raise"):
@@ -344,7 +370,7 @@ class RobustContactWBC(ContactWBC):
         return _contraction_gains(self.com_tracking_rate, dt, "com_tracking_rate")
 
     def _com_task_target(self, state, terms, target, kd):
-        if self.com_observer_gain is not None:
+        if self._observer_gains is not None:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
                 _, velocity, bias = self._observer_state(state, terms)
                 correction = bias + kd*(velocity-terms.com_velocity)
@@ -484,12 +510,12 @@ class RobustContactWBC(ContactWBC):
                                    np.where(abs(values-scaled.upper) < 1.e-9, 1., 0.))
         # Keep formulation side-effect free. Commit the filter only alongside
         # a command that passed all solution checks.
-        if self.com_observer_gain is not None:
+        if self._observer_gains is not None:
             prediction = self._predict_com(state, terms, dt, result.x[:self.robot.nv])
         elif self.com_bias_limit is not None:
             bias = self._estimate_com_bias(state, terms)
         outcome = self._control_result(state, dt, terms, contact_rhs, result, dual)
-        if self.com_observer_gain is not None:
+        if self._observer_gains is not None:
             self._com_prediction = prediction
         elif self.com_bias_limit is not None:
             self._motion_sample = (outcome.command.valid_until, float(dt), _immutable(state.v),
@@ -535,14 +561,14 @@ class TubeContactWBC(RobustContactWBC):
                  force_basis=None, posture_radius=None, posture_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., initial_torque=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
-                 com_tracking_rate=None):
+                 com_tracking_rate=None, com_kalman_alpha=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
-                         com_tracking_rate=com_tracking_rate)
+                         com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha)
         self._com_radius = _radius(com_radius, 3, "com_radius")
         self._com_rate = _rate(com_rate, "com_rate")
 
