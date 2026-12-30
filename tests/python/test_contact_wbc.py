@@ -1525,3 +1525,22 @@ def test_joint_correction_agrees_with_svd_and_retains_rank_checks(monkeypatch):
         mod._joint_correction(joints, error, .003)
     with pytest.raises(ArithmeticError, match="unreliable"):
         mod._joint_correction(joints, error, 1.e-20)
+
+
+def test_encoder_spikes_are_identical_across_clipping_and_sensor_delay(monkeypatch):
+    import compare_contact_tube as study
+    samples = []
+
+    def record(backend, **options):
+        samples.append(options["joint_position_noise"])
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    rows = list(study.compare(1, spikes=True, cycles=2))
+    assert [r["profile"] for r in rows] == list(study.SPIKES)
+    assert [r["position_lag_steps"] for r in rows] == [0, 0, 4, 4]
+    assert [r["innovation_limit"] for r in rows] == [None, 4., None, 4.]
+    assert all(r["case"] == 769 for r in rows)
+    for q in samples:
+        np.testing.assert_array_equal(q, samples[0])
+        np.testing.assert_array_equal((np.abs(q) > .002).reshape(16, -1).sum(axis=1), 1)

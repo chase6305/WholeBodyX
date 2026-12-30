@@ -1,7 +1,7 @@
 """Causal fusion of joint encoders and correlated rate measurements."""
 
 from dataclasses import replace
-from math import exp, expm1, isfinite
+from math import exp, expm1, isfinite, sqrt
 
 import numpy as np
 
@@ -25,20 +25,33 @@ class JointEncoderFilter:
     Joint angles must be unwrapped and velocities sampled at the position
     timestamps. Reset after gaps or model changes. The estimate does not
     provide a deterministic error bound or detect slipping contacts.
+
+    Optional innovation_limit clips each position residual in units of
+    its predicted standard deviation. Both updates use that same limited
+    residual. Covariance follows the nominal model even when clipping.
+    This can reduce the influence of isolated spikes, but can also slow
+    recovery from model errors. The first sample is passed through.
     """
 
-    def __init__(self, *, position_sigma, velocity_sigma, correlation_time):
+    def __init__(self, *, position_sigma, velocity_sigma, correlation_time, innovation_limit=None):
         position = _scale(position_sigma, "position_sigma")
         velocity = _scale(velocity_sigma, "velocity_sigma")
         self._tau = _scale(correlation_time, "correlation_time")
+        self._limit = None if innovation_limit is None else _scale(innovation_limit, "innovation_limit")
         self._r = position*position
         self._s = velocity*velocity
         if not (0. < self._r and 0. < self._s and isfinite(self._r) and isfinite(self._s)):
             raise ValueError("unrepresentable encoder noise variance")
         self.reset()
 
+    @property
+    def clipped_innovations(self):
+        """Number of scalar joint residuals limited since reset."""
+        return self._clipped
+
     def reset(self):
         """Forget both the prior sample and the inferred velocity error."""
+        self._clipped = 0
         self._last = None
         self._bias = None
         self._cov = self._r, 0., self._s
@@ -82,11 +95,19 @@ class JointEncoderFilter:
         prior = rho*self._bias
         predicted = last.q[7:]+h*(last.v[6:]+v[6:]-prior)
         innovation = q[7:]-predicted
+        clipped = 0
+        if self._limit is not None:
+            if not np.isfinite(innovation).all():
+                raise ArithmeticError("nonfinite encoder innovation")
+            bound = self._limit*sqrt(total)
+            clipped = int(np.count_nonzero(np.abs(innovation) > bound))
+            np.clip(innovation, -bound, bound, out=innovation)
         bias = prior+kb*innovation
         q[7:] = predicted+kq*innovation
         v[6:] -= bias
         result = replace(measured, q=q, v=v)
         self._last, self._bias, self._cov = result, bias, cov
+        self._clipped += clipped
         return result
 
     def predict_joints(self, stamps, velocities):

@@ -135,3 +135,30 @@ def test_delayed_angles_do_not_leak_before_arrival(mode):
         else:
             np.testing.assert_allclose(a.q[7:], q, atol=1.e-14, rtol=0.)
             np.testing.assert_allclose(a.v[6:], v, atol=1.e-14, rtol=0.)
+
+
+def test_innovation_limit_clips_each_joint_using_predicted_variance():
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.08)
+    limited = JointEncoderFilter(**settings, innovation_limit=4.)
+    nominal = JointEncoderFilter(**settings)
+    dt = .005
+    rho = np.exp(-dt/settings["correlation_time"])
+    # First step, independent initial position and velocity errors.
+    bound = 4.*np.sqrt(2.*settings["position_sigma"]**2+
+                       .5*dt**2*(1.+rho)*settings["velocity_sigma"]**2)
+    initial = sample(0., np.zeros(3), np.zeros(3))
+    for f in (limited, nominal):
+        assert f.update(initial) is initial
+    actual = limited.update(sample(dt, [.01, -.008, .0001], np.zeros(3)))
+    expected = nominal.update(sample(dt, [bound, -bound, .0001], np.zeros(3)))
+    np.testing.assert_allclose(actual.q, expected.q, atol=1.e-15, rtol=0.)
+    np.testing.assert_allclose(actual.v, expected.v, atol=1.e-15, rtol=0.)
+    assert nominal.clipped_innovations == 0 and limited.clipped_innovations == 2
+    assert type(limited.clipped_innovations) is int
+    limited.predict_joints([.01], [np.zeros(3)])
+    assert limited.clipped_innovations == 2
+    limited.reset()
+    assert limited.clipped_innovations == 0
+    for bad in (0., -1., np.inf, np.nan, [1.], True):
+        with pytest.raises(ValueError, match="innovation_limit"):
+            JointEncoderFilter(**settings, innovation_limit=bad)

@@ -30,6 +30,7 @@ class Profile:
     reference_alpha: float = 1.
     early_error: float | None = None
     sigma_scale: float = 1.
+    innovation_limit: float | None = None
 
 
 PROFILES = {
@@ -98,6 +99,12 @@ DELAY_VALIDATION = {
     "smooth35": replace(TRANSFER["fast10"], reserve=.035, sigma_scale=2.),
     "adaptive35": replace(ADAPTIVE["early500"], reserve=.035, sigma_scale=2.),
 }
+SPIKES = {
+    "early500": ADAPTIVE["early500"],
+    "clip4": replace(ADAPTIVE["early500"], innovation_limit=4.),
+    "lag20": ADAPTIVE["early500"],
+    "lag20clip": replace(ADAPTIVE["early500"], innovation_limit=4.),
+}
 CASES = 96
 
 
@@ -158,11 +165,11 @@ def observed_excesses(row):
 
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
-            delay=None, adaptive=False, delay_validation=False, selected=None):
+            delay=None, adaptive=False, delay_validation=False, spikes=False, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
-               transfer, delay is not None, adaptive, delay_validation)
+               transfer, delay is not None, adaptive, delay_validation, spikes)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -176,7 +183,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if delay_validation:
+    if spikes:
+        block, profiles, sensors, study = 8, SPIKES, 100, "encoder_spikes"
+    elif delay_validation:
         block, profiles, sensors, study = 7, DELAY_VALIDATION, 100, "delay_validation"
         delay = 10
     elif adaptive:
@@ -217,6 +226,13 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if sensors is not None:
             position *= sensors/10.
             sigma = sensors*1.e-6
+        if spikes:
+            # One randomly signed angle glitch per second, away from initialization.
+            rng = np.random.default_rng(43204+index)
+            segments = steps//200
+            ticks = np.arange(segments)*200+rng.integers(1, 199, segments)
+            joints = rng.integers(0, position.shape[1], segments)
+            position[ticks, joints] += .003*rng.choice([-1., 1.], segments)
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
     runs = []
     for name, config in profiles.items():
@@ -228,9 +244,12 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             # Only the delay validation varies the assumed position noise.
             # Match the stationary rate noise and correlation in scenario().
             encoder = JointEncoderFilter(position_sigma=sigma*config.sigma_scale, velocity_sigma=.003,
-                                         correlation_time=-.005/np.log(.95))
-        if delay is not None and name != "synchronized":
-            encoder = _PositionDelay(delay, name, encoder)
+                                         correlation_time=-.005/np.log(.95),
+                                         innovation_limit=config.innovation_limit)
+        lag = 0 if name == "synchronized" else delay
+        if spikes:
+            lag = 4 if name in ("lag20", "lag20clip") else 0
+        sensor = _PositionDelay(lag, name, encoder) if lag else encoder
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
@@ -242,7 +261,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             torque_step_limit=.5, torque_step_weight=3., projection_start="crossed",
             projection_solver=projection_solver, contact_reserve=config.reserve,
             joint_velocity_error=None if clean else config.velocity_error,
-            encoder_filter=encoder, com_reference_alpha=config.reference_alpha,
+            encoder_filter=sensor, com_reference_alpha=config.reference_alpha,
             contact_velocity_damping=config.damping,
             contact_position_damping=config.position_damping,
             posture_decay_rate=config.posture_decay, com_decay_rate=config.com_decay, frames=frames,
@@ -250,12 +269,15 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row.update(case=index, study=study, profile=name, cycles=cycles, position_sigma_rad=sigma,
                    validation=validation,
                    peak_velocity_noise_rad_s=0. if clean else float(np.max(abs(velocity))))
-        if fusion is not None or transfer or delay is not None or adaptive:
+        if fusion is not None or transfer or delay is not None or adaptive or spikes:
             row["encoder_fusion"] = config.fusion
         if delay_validation:
             row["filter_position_sigma_rad"] = sigma*config.sigma_scale
-        if delay is not None:
-            row["position_lag_steps"] = 0 if name == "synchronized" else delay
+        if lag is not None:
+            row["position_lag_steps"] = lag
+        if spikes:
+            row.update(innovation_limit=config.innovation_limit, spike_size_rad=.003,
+                       clipped_innovations=encoder.clipped_innovations)
         row["observed_excesses"] = observed_excesses(row)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
@@ -274,6 +296,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--spikes", action="store_true",
+                         help="compare clipped innovations during 3 mrad encoder spikes, case IDs 768..863")
     dataset.add_argument("--delay-validation", action="store_true",
                          help="check 50 ms position lag on independent case IDs 672..767")
     dataset.add_argument("--adaptive", action="store_true",
@@ -300,6 +324,6 @@ if __name__ == "__main__":
         for result in compare(case, clean=args.clean, validation=args.validation, tracking=args.tracking,
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
                               transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
-                              delay_validation=args.delay_validation, selected=args.profile,
+                              delay_validation=args.delay_validation, spikes=args.spikes, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)
