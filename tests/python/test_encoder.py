@@ -257,3 +257,20 @@ def test_delayed_packet_angles_are_snapshotted_for_later_replay():
     angles.fill(12.)
     result = model.update(samples[4], delayed_positions=[(.005, [.001])])
     np.testing.assert_allclose(result.q, samples[4].q)
+
+
+def test_packet_stream_discards_only_older_arrivals_and_does_not_peek():
+    from contact_packets import PacketStream
+
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1)
+    schedule = [0, 3, 1, 0, -1]
+    streams = [PacketStream(schedule, discard_old=flag, **settings) for flag in (True, False)]
+    for i in range(5):
+        q = .01 if i == 1 else 0.
+        estimates = [s.update(sample(.005*i, [q], [0.])) for s in streams]
+        if i < 4:
+            for estimate in estimates:
+                assert estimate.q[-1] == 0.
+    assert estimates[0].q[-1] == 0. and estimates[1].q[-1] > 0.
+    assert [s.received for s in streams] == [4, 4]
+    assert [s.discarded for s in streams] == [1, 0]

@@ -59,7 +59,7 @@ def summarize(rows, baseline, candidate):
                               rate_budget_checked=checked, rate_budget_exceeded=over)
 
     paired = {}
-    for key in ("replans", "com_rms_mm", "rms_torque_change_Nm",
+    for key in ("replans", "com_rms_mm", "rms_torque_change_Nm", "rms_torque_curvature_Nm",
                 "rms_measured_position_error_rad", "rms_measured_velocity_error_rad_s"):
         if common and all(key in group[i] for group in groups.values() for i in common):
             a, b = (mean(group[i][key] for i in common) for group in groups.values())

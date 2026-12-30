@@ -159,7 +159,7 @@ footer {margin:10px 3px 0}
         <div class="head"><h2>时间曲线</h2><div class="options" id="signals" aria-label="曲线指标">
           <button data-key="error">质心误差</button><button data-key="shift">侧移</button>
           <button data-key="torque">力矩</button><button data-key="change">力矩变化</button>
-          <button data-key="motion">关节偏移</button>
+          <button data-key="curvature">力矩二阶差分</button><button data-key="motion">关节偏移</button>
         </div></div>
         <div class="chart"><canvas id="chart" aria-label="所有控制器的时间序列，点击定位到指定时刻"></canvas></div>
         <div class="metrics">
@@ -214,6 +214,9 @@ Object.assign(names,{
   fused36:"36 · 融合",fused48:"48 · 融合",blend20:"平滑 0.2",blend40:"平滑 0.4",fast10:"固定 10 ms",
   held:"沿用旧角度",integrated:"速度积分",predicted:"延迟预测",synchronized:"同步采样",
   reserve35:"裕量 3.5%",smooth35:"加大滤波方差",adaptive35:"提前重规划",
+  curve25:"二阶权重 0.25",curve50:"二阶权重 0.5",curve100:"二阶权重 1",
+  drift50:"变化 50 µm",drift100:"变化 100 µm",drift250:"变化 250 µm",
+  discard:"丢弃乱序",replay:"回填乱序",discard4:"丢弃 + 限幅",replay4:"回填 + 限幅",
   step45:"权重 1 裕量 4.5%",reserve20:"20 Hz 裕量 3.5%",step1:"力矩变化权重 1",knee2:"膝关节 2 s⁻¹",
   held20:"保持 20 Hz",integrate20:"积分 20 Hz",fuse20:"融合 20 Hz",fuse50:"融合 50 Hz",full200:"同步 200 Hz",
   clip4:"限幅 4σ",lag20:"延迟 20 ms",lag20clip:"延迟 + 限幅",
@@ -223,6 +226,9 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
+  curve25:"#2965c8",curve50:"#963d98",curve100:"#008675",
+  drift50:"#2965c8",drift100:"#963d98",drift250:"#b35c18",
+  discard:"#ac4036",replay:"#2965c8",discard4:"#963d98",replay4:"#008675",
   step45:"#b35c18",reserve20:"#477915",step1:"#2965c8",knee2:"#963d98",
   held20:"#af4139",integrate20:"#b35c18",fuse20:"#2965c8",fuse50:"#963d98",full200:"#06826e",
   clip4:"#2965c8",lag20:"#b35c18",lag20clip:"#963d98",
@@ -236,7 +242,7 @@ const pushMid = Math.ceil((pushStep+pushEnd)/2);
 const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
-const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", motion:"rad"};
+const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad"};
 let selected = runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="predicted" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="fused48" && r.report.status==="completed") ||
@@ -544,9 +550,11 @@ function draw() {
   if (r.study==="tube_tracking" || r.encoder_fusion!=null) extra.push("周期 "+r.replan_period_s*1000+" ms · 位置反馈 "+
     +r.periodic_feedback.toFixed(4)+" · 测速界 "+r.joint_velocity_error_rad_s+" rad/s");
   if (r.encoder_fusion!=null) extra.push((r.encoder_fusion ? "编码器融合" : "未融合")+" · 重规划 "+r.replans+" 次");
-  if (r.early_replan_error_m!=null) extra.push("偏差 "+r.early_replan_error_m*1000+" mm · 最短 "+
+  if (r.early_replan_error_m!=null) extra.push((r.early_replan_mode==="drift"?"偏差变化 ":"偏差 ")+r.early_replan_error_m*1000+" mm · 最短 "+
     r.min_replan_period_s*1000+" ms · 提前 "+r.early_replans+" 次");
   if (r.com_reference_alpha<1) extra.push("软位置比例 "+r.com_reference_alpha);
+  if (r.torque_curvature_weight) extra.push("力矩二阶差分权重 "+r.torque_curvature_weight);
+  if (r.received_packets!=null) extra.push("角度包收到 "+r.received_packets+" · 丢弃乱序 "+r.discarded_packets);
   if (r.position_lag_steps!=null) extra.push("角度延迟 "+Math.round(r.position_lag_steps*dt*1000)+" ms");
   if (r.spike_size_rad!=null) extra.push("角度尖峰 "+r.spike_size_rad*1000+" mrad · "+
     (r.innovation_limit ? "限幅 "+r.innovation_limit+"σ · "+r.clipped_innovations+" 次" : "不限幅"));
@@ -569,7 +577,7 @@ function draw() {
   $("reading").textContent=stale ? "已停止" : f[key]==null ? "—" :
       f[key].toFixed(key==="torque"?2:3)+" "+unit[key];
   $("reading").style.color=selected.color;
-  const index={torque:0,motion:1,change:2}[key];
+  const index={torque:0,motion:1,change:2,curvature:3}[key];
   const joint=!stale && f.joints && f.joints[index]!=null ? r.joint_names[f.joints[index]] : "";
   $("hint").textContent=joint ? jointName(joint) : key==="shift" ? "虚线为原始参考" :
     (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");

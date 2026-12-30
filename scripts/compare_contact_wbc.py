@@ -29,7 +29,7 @@ def _force_map(state):
     return matrix
 
 
-def _frame(demo, plant, terms, torque=None, motion=0., joints=None, change=None):
+def _frame(demo, plant, terms, torque=None, motion=0., joints=None, change=None, curvature=None):
     """Copy world-frame landmarks from the last evaluation at the plant state."""
     robot = demo.robot
     state = plant.read()
@@ -61,6 +61,7 @@ def _frame(demo, plant, terms, torque=None, motion=0., joints=None, change=None)
                 joints=joints,
                 torque=None if torque is None else round(float(torque), 4),
                 change=None if change is None else round(float(change), 5),
+                curvature=None if curvature is None else round(float(curvature), 5),
                 normal=None if torque is None else plant.wrench[2::6].round(2).tolist())
 
 
@@ -377,12 +378,15 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 ("torque", effort, torque), ("motion", excursion, motion),
                 ("error", error, peak_error), ("shift", lateral, shift)
             ) if value > high or plant.steps == 1]
-            change = None
+            change = curvature = None
             if last_torque is not None:
                 step = result.command.torque-last_torque
                 if last_step is not None:
-                    curvature = float(np.max(abs(step-last_step)))
-                    max_curvature = max(max_curvature, curvature)
+                    second = abs(step-last_step)
+                    curvature = float(second.max())
+                    if curvature > max_curvature or plant.steps == 3:
+                        peaks.append("curvature")
+                        max_curvature = curvature
                     curvature_squared += curvature**2
                 last_step = step
                 differences = abs(step)
@@ -403,11 +407,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             projected += result.control.solver.detail.startswith("projected")
             if frames is not None:
                 joints = [int(efforts.argmax()), int(excursions.argmax()),
-                          None if change is None else int(differences.argmax())]
+                          None if change is None else int(differences.argmax()),
+                          None if curvature is None else int(second.argmax())]
                 if plant.steps % stride == 0:
-                    frames.append(_frame(demo, plant, terms, effort, excursion, joints, change))
+                    frames.append(_frame(demo, plant, terms, effort, excursion, joints, change, curvature))
                 elif peaks:
-                    frame = _frame(demo, plant, terms, effort, excursion, joints, change)
+                    frame = _frame(demo, plant, terms, effort, excursion, joints, change, curvature)
                     peak_frames.update(dict.fromkeys(peaks, frame))
     except RuntimeError as exc:
         results.update(status="stopped", detail=str(exc))
@@ -457,7 +462,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             results.update(joint_names=joint_names)
             if frames[-1]["step"] != plant.steps:
                 frames.append(_frame(demo, plant, robot.terms(plant.read()),
-                                     effort, excursion, joints, change))
+                                     effort, excursion, joints, change, curvature))
             if peak_frames:
                 keep = set(peak_steps.values()) - {f["step"] for f in frames}
                 samples = {f["step"]: f for f in peak_frames.values()}

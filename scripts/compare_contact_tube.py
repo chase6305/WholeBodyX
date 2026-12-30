@@ -10,6 +10,7 @@ import numpy as np
 
 from wholebodyx import JointEncoderFilter
 
+from contact_packets import MAX_DELAY, PacketStream, packet_schedule
 from compare_contact_noise import scenario
 from compare_contact_rates import KNEES
 from compare_contact_wbc import trial, write_replay
@@ -29,9 +30,11 @@ class Profile:
     fusion: bool = False
     reference_alpha: float = 1.
     early_error: float | None = None
+    early_mode: str = "absolute"
     sigma_scale: float = 1.
     innovation_limit: float | None = None
     torque_step_weight: float = 3.
+    torque_curvature_weight: float = 0.
     joint_rates: tuple = KNEES
     position_stride: int = 1
 
@@ -114,6 +117,25 @@ LAG_DATASETS = {
     "repeat": (7, 243107, 314251),
     "fresh": (10, 536480, 711271),
     "confirm": (11, 811874, 623590),
+}
+DRIFT = {
+    "early500": ADAPTIVE["early500"],
+    "drift50": replace(FUSION["fused48"], early_error=.00005, early_mode="drift"),
+    "drift100": replace(FUSION["fused48"], early_error=.0001, early_mode="drift"),
+    "drift250": replace(FUSION["fused48"], early_error=.00025, early_mode="drift"),
+}
+CURVATURE = {
+    "step45": LAG_WEIGHTS["step45"],
+    "curve25": replace(LAG_WEIGHTS["step45"], torque_curvature_weight=.25),
+    "curve50": replace(LAG_WEIGHTS["step45"], torque_curvature_weight=.5),
+    "curve100": replace(LAG_WEIGHTS["step45"], torque_curvature_weight=1.),
+}
+PACKET_BASE = replace(LAG_WEIGHTS["step45"], sigma_scale=1.)
+JITTER = {
+    "discard": PACKET_BASE,
+    "replay": PACKET_BASE,
+    "discard4": replace(PACKET_BASE, innovation_limit=4.),
+    "replay4": replace(PACKET_BASE, innovation_limit=4.),
 }
 SPIKES = {
     "early500": ADAPTIVE["early500"],
@@ -217,11 +239,12 @@ def observed_excesses(row):
 def compare(index, *, clean=False, validation=False, tracking=False, sensors=None, cycles=1,
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
             delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
-            lag_weights=None, selected=None):
+            lag_weights=None, curvature=False, jitter=False, drift=False, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
-               transfer, delay is not None, adaptive, delay_validation, spikes, multirate, lag_weights is not None)
+               transfer, delay is not None, adaptive, delay_validation, spikes, multirate,
+               lag_weights is not None, curvature, jitter, drift)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -235,7 +258,16 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if lag_weights is not None:
+    if drift:
+        block, profiles, sensors, study = 14, DRIFT, 100, "replan_drift"
+        force_seed, position_seed = 649078, 251737
+    elif jitter:
+        block, profiles, sensors, study = 13, JITTER, 100, "encoder_jitter"
+        force_seed, position_seed = 418326, 301243
+    elif curvature:
+        block, profiles, sensors, study = 12, CURVATURE, 100, "torque_curvature"
+        force_seed, position_seed, delay = 119270, 451318, 10
+    elif lag_weights is not None:
         if lag_weights not in LAG_DATASETS:
             raise ValueError("lag_weights must be repeat, fresh or confirm")
         delay, profiles, sensors, study = 10, LAG_WEIGHTS, 100, "lag_weights_"+lag_weights
@@ -285,7 +317,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if sensors is not None:
             position *= sensors/10.
             sigma = sensors*1.e-6
-        if spikes:
+        if spikes or jitter:
             # One randomly signed angle glitch per second, away from initialization.
             rng = np.random.default_rng(43204+index)
             segments = steps//200
@@ -293,6 +325,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             joints = rng.integers(0, position.shape[1], segments)
             position[ticks, joints] += .003*rng.choice([-1., 1.], segments)
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
+    schedule = packet_schedule(steps, 257461+index) if jitter else None
     runs = []
     for name, config in profiles.items():
         frames = [] if html is not None else None
@@ -300,11 +333,12 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         feedback = .1 if config.period == .1 else 1.-.9**(config.period/.1)
         encoder = None
         if config.fusion:
-            # Only the delay validation varies the assumed position noise.
-            # Match the stationary rate noise and correlation in scenario().
-            encoder = JointEncoderFilter(position_sigma=sigma*config.sigma_scale, velocity_sigma=.003,
-                                         correlation_time=-.005/np.log(.95),
-                                         innovation_limit=config.innovation_limit)
+            noise = dict(position_sigma=sigma*config.sigma_scale, velocity_sigma=.003,
+                         correlation_time=-.005/np.log(.95), innovation_limit=config.innovation_limit)
+            if jitter:
+                encoder = PacketStream(schedule, discard_old=name.startswith("discard"), **noise)
+            else:
+                encoder = JointEncoderFilter(**noise)
         lag = 0 if name == "synchronized" else delay
         if spikes:
             lag = 4 if name in ("lag20", "lag20clip") else 0
@@ -314,11 +348,12 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
-            early_replan_error=config.early_error,
+            early_replan_error=config.early_error, early_replan_mode=config.early_mode,
             min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=.35, posture_rate=8.,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
+            torque_curvature_weight=config.torque_curvature_weight,
             torque_step_limit=.5, torque_step_weight=config.torque_step_weight, projection_start="crossed",
             projection_solver=projection_solver, contact_reserve=config.reserve,
             joint_velocity_error=None if clean else config.velocity_error,
@@ -330,17 +365,22 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row.update(case=index, study=study, profile=name, cycles=cycles, position_sigma_rad=sigma,
                    validation=validation,
                    peak_velocity_noise_rad_s=0. if clean else float(np.max(abs(velocity))))
-        if fusion is not None or transfer or delay is not None or adaptive or spikes or multirate:
+        if fusion is not None or transfer or delay is not None or adaptive or spikes or multirate or jitter or drift:
             row["encoder_fusion"] = config.fusion
         if multirate:
             row["position_stride"] = config.position_stride
-        if delay_validation or lag_weights is not None:
+        if delay_validation or lag_weights is not None or curvature:
             row["filter_position_sigma_rad"] = sigma*config.sigma_scale
         if lag is not None:
             row["position_lag_steps"] = lag
         if spikes:
             row.update(innovation_limit=config.innovation_limit, spike_size_rad=.003,
                        clipped_innovations=encoder.clipped_innovations)
+        if jitter:
+            row.update(innovation_limit=config.innovation_limit, spike_size_rad=.003,
+                       max_position_lag_steps=MAX_DELAY, dropped_packets=int(np.sum(schedule < 0)),
+                       received_packets=encoder.received, discarded_packets=encoder.discarded,
+                       clipped_innovations=encoder.filter.clipped_innovations)
         row["observed_excesses"] = observed_excesses(row)
         if frames is not None:
             runs.append(dict(report=row, frames=frames))
@@ -359,6 +399,12 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--drift", action="store_true",
+                         help="compare absolute and incremental MPC tracking error, cases 1344..1439")
+    dataset.add_argument("--jitter", action="store_true",
+                         help="compare late packet replay under loss, jitter and spikes, cases 1248..1343")
+    dataset.add_argument("--curvature", action="store_true",
+                         help="compare second differences of torque at 50 ms position lag, cases 1152..1247")
     dataset.add_argument("--lag-weights", choices=tuple(LAG_DATASETS),
                          help="compare WBC settings at 50 ms angle lag on the original or independent inputs")
     dataset.add_argument("--multirate", action="store_true",
@@ -392,6 +438,7 @@ if __name__ == "__main__":
                               sensors=args.sensors, cycles=args.cycles, margins=args.margins, fusion=args.fusion,
                               transfer=args.transfer, delay=args.delay, adaptive=args.adaptive,
                               delay_validation=args.delay_validation, spikes=args.spikes,
+                              jitter=args.jitter, curvature=args.curvature, drift=args.drift,
                               multirate=args.multirate, lag_weights=args.lag_weights, selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

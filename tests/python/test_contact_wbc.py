@@ -1678,3 +1678,57 @@ def test_curvature_cost_counts_initial_torque_and_ignores_failed_solve(stance):
     for bad in (-.1, True, np.inf, [1.], np.finfo(float).max):
         with pytest.raises(ValueError, match="torque_curvature_weight"):
             RobustContactWBC(robot, state, torque_curvature_weight=bad)
+
+
+def test_curvature_report_uses_all_steps_and_replay_retains_the_peak(stance, monkeypatch):
+    import compare_contact_wbc as study
+    trace = []
+    original = study.TorqueControlLoop.step
+
+    def record(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        trace.append(result.command.torque)
+        return result
+
+    monkeypatch.setattr(study.TorqueControlLoop, "step", record)
+    frames = []
+    row = study.trial("robust", steps=40, torque_curvature_weight=.25, frames=frames)
+    assert row["completed_steps"] == 40
+    diff = abs(np.diff(trace, n=2, axis=0))
+    peak = diff.max(axis=1)
+    assert row["max_torque_curvature_Nm"] == pytest.approx(peak.max())
+    assert row["rms_torque_curvature_Nm"] == pytest.approx(np.sqrt(np.mean(peak**2)))
+    step = int(peak.argmax())+3
+    assert row["peak_steps"]["curvature"] == step
+    assert frames[step]["joints"][3] == diff[step-3].argmax()
+    assert frames[step]["curvature"] == pytest.approx(peak.max(), abs=5.e-6)
+    assert all(f["curvature"] is None for f in frames[:3])
+
+
+@pytest.mark.parametrize("mode,first", [("curvature", 1152), ("jitter", 1248), ("drift", 1344)])
+def test_new_feedback_studies_keep_disturbance_inputs_paired(mode, first, monkeypatch):
+    import compare_contact_tube as study
+    calls = []
+
+    def record(backend, **options):
+        calls.append(options)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    rows = list(study.compare(8, **{mode: True}))
+    assert len(rows) == 4
+    assert all(row["case"] == first+8 for row in rows)
+    for request in calls[1:]:
+        for key in ("push", "joint_velocity_noise", "joint_position_noise"):
+            np.testing.assert_array_equal(request[key], calls[0][key])
+    if mode == "curvature":
+        assert [c["torque_curvature_weight"] for c in calls] == [0., .25, .5, 1.]
+        assert all(r["position_lag_steps"] == 10 for r in rows)
+    elif mode == "jitter":
+        assert [r["innovation_limit"] for r in rows] == [None, None, 4., 4.]
+        for c in calls:
+            schedule = c["encoder_filter"].schedule
+            assert schedule[0] == 0 and schedule.min() == -1 and schedule.max() == 10
+            np.testing.assert_array_equal(schedule, calls[0]["encoder_filter"].schedule)
+    else:
+        assert [c["early_replan_mode"] for c in calls] == ["absolute", "drift", "drift", "drift"]
