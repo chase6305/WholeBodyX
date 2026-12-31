@@ -240,14 +240,17 @@ CONE_CHECK = {
     "timed75": replace(SETTLE["margin4"], reserve_ceiling=.075),
 }
 _LATE = replace(CONE_CHECK["timed75"], reserve_start_age=100, reserve_ramp_steps=25)
+_RAMP3 = replace(_LATE, reserve_ceiling=.07, feedback_ramp=.003)
 RESERVE_TIMING = {
     "margin4": SETTLE["margin4"],
     "timed75": CONE_CHECK["timed75"],
     "late75": _LATE,
     "late70": replace(_LATE, reserve_ceiling=.07),
-    "ramp3_70": replace(_LATE, reserve_ceiling=.07, feedback_ramp=.003),
+    "ramp3_70": _RAMP3,
+    "guard3_70": replace(_RAMP3, joint_radii=tuple((name, .347) for name, _ in UPPER_RADII)),
 }
 RECOVERY_PROFILES = {
+    "reserve_guard": RESERVE_TIMING,
     "reserve_validation": RESERVE_TIMING,
     "reserve_timing": RESERVE_TIMING,
     "reserve_random": RESERVE_TIMING,
@@ -263,6 +266,7 @@ RECOVERY_PROFILES = {
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "reserve_guard": (33, 785981, 687101),
     "reserve_validation": (32, 917047, 538777),
     "reserve_random": (31, 241429, 174007),
     "reserve_timing": (30, 157349, 892951),
@@ -495,7 +499,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
     phased = recovery in (
         "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
-        "reserve_timing", "reserve_validation",
+        "reserve_timing", "reserve_validation", "reserve_guard",
     )
     if phased:
         # Counterbalance amplitude, force-direction family and push

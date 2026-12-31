@@ -2405,6 +2405,7 @@ def test_tube_template_separates_contact_cone_updates_from_task_rows(stance):
 
 @pytest.mark.parametrize("mode, offset", [
     ("reserve_timing", 2880), ("reserve_random", 2976), ("reserve_validation", 3072),
+    ("reserve_guard", 3168),
 ])
 def test_reserve_timing_pairs_inputs_across_control_profiles(mode, offset, monkeypatch):
     import compare_contact_tube as study
@@ -2413,7 +2414,9 @@ def test_reserve_timing_pairs_inputs_across_control_profiles(mode, offset, monke
     monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
     rows = list(study.compare(14, recovery=mode, cycles=2))
     assert all(r["case"] == offset+14 for r in rows)
-    assert [r["profile"] for r in rows] == ["margin4", "timed75", "late75", "late70", "ramp3_70"]
+    assert [r["profile"] for r in rows] == [
+        "margin4", "timed75", "late75", "late70", "ramp3_70", "guard3_70",
+    ]
     assert calls[0]["reserve_schedule"] is None
     assert rows[1]["reserve_start_age_steps"] == 10 and rows[1]["reserve_ramp_steps"] == 20
     assert rows[2]["reserve_start_age_steps"] == 100 and rows[2]["reserve_ramp_steps"] == 25
@@ -2423,8 +2426,10 @@ def test_reserve_timing_pairs_inputs_across_control_profiles(mode, offset, monke
         assert call["contact_reserve"] == .045
         np.testing.assert_array_equal(call["joint_position_noise"], calls[0]["joint_position_noise"])
         np.testing.assert_array_equal(call["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
-    assert [c["position_feedback_ramp"] for c in calls] == [.004]*4 + [.003]
-    for c, ceiling in zip(calls[1:], (.075, .075, .07, .07)):
+    assert [c["position_feedback_ramp"] for c in calls] == [.004]*4 + [.003]*2
+    assert dict(calls[-1]["joint_radii"]) == {name: .347 for name, _ in study.UPPER_RADII}
+    assert all(c["posture_radius"] == .35 for c in calls)
+    for c, ceiling in zip(calls[1:], (.075, .075, .07, .07, .07)):
         c["encoder_filter"].step = 200
         assert c["reserve_schedule"]() == pytest.approx(ceiling)
     if mode != "reserve_random":
