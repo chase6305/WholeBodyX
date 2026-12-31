@@ -1984,7 +1984,7 @@ def test_fixed_contact_tracker_checks_damping_anchors_and_discrete_stability(sta
         for invalid in (0., np.nan, True, [.5]):
             with pytest.raises(ValueError, match=key):
                 FixedContactTracker(robot, anchors, **{**args, key: invalid})
-    for invalid in (anchors[:1], [None]*len(anchors)):
+    for invalid in (None, anchors[:1], [None]*len(anchors)):
         with pytest.raises(ValueError, match="anchor"):
             FixedContactTracker(robot, invalid, **args)
     model = FixedContactTracker(robot, anchors, **args)

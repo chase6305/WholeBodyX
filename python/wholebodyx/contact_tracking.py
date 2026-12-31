@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from .contact_wbc import _anchor_error, _joint_correction, _rate
+from .contact_wbc import _joint_correction, _rate, _validate_anchors
 from .dynamics_types import DynamicsState
 
 
@@ -14,7 +14,8 @@ class FixedContactTracker:
     Each input is a DynamicsState, typically after joint encoder fusion.
     Set propagate=True during an angle outage to substitute a trapezoidal
     prediction using contact-corrected rates for all measured joint angles.
-    Always supply current rates. Reset after rate gaps or contact changes.
+    Always supply current rates. Reset after a rate gap. Construct a new
+    tracker if the active contacts or their anchors change.
 
     With stabilization_rate=None, fit stationary anchors and zero contact
     twist. A positive rate additionally models local integration error from
@@ -25,10 +26,11 @@ class FixedContactTracker:
 
     def __init__(self, dynamics, anchors, *, position_damping, velocity_damping,
                  stabilization_rate=None):
-        anchors = tuple(anchors)
-        if len(anchors) != len(dynamics.contacts):
-            raise ValueError("expected one anchor per contact")
-        _anchor_error(dynamics, anchors, anchors)
+        try:
+            anchors = tuple(anchors)
+        except TypeError as exc:
+            raise ValueError("expected an iterable of contact anchors") from exc
+        _validate_anchors(dynamics, anchors, len(dynamics.contacts))
         self._anchors = tuple(a.copy() for a in anchors)
         self._robot = dynamics
         self._position = _rate(position_damping, "position_damping")
