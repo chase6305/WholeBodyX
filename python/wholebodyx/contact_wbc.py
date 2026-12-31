@@ -190,6 +190,30 @@ def _contraction_gains(rate, dt, name, decay=None):
     return kp, kd
 
 
+class _GainCache:
+    """Keep one validated gain pair per task, independent of solver history."""
+
+    def __init__(self, name):
+        self.name = name
+        self._entry = None
+
+    def __call__(self, rate, dt, decay=None):
+        if type(dt) is not float:
+            return _contraction_gains(rate, dt, self.name, decay)
+        # A read-only array can still change shape or strides. Compare the
+        # small vector by value, without retaining external array metadata.
+        vector = isinstance(rate, np.ndarray)
+        rate_key = (rate.shape, rate.dtype, rate.tobytes()) if vector else rate
+        key = rate_key, dt, decay
+        if self._entry is not None and self._entry[0] == key:
+            return self._entry[1]
+        gains = _contraction_gains(rate, dt, self.name, decay)
+        if vector:
+            gains = tuple(_immutable(x) for x in gains)
+        self._entry = key, gains
+        return gains
+
+
 def _affine_space(matrix, rhs):
     """Particular solution and orthonormal free directions, including dependent rows."""
     u, singular, vt = np.linalg.svd(matrix, full_matrices=True)
@@ -452,6 +476,8 @@ class RobustContactWBC(ContactWBC):
         self._force_basis = force_basis
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
+        self._posture_gains = _GainCache("posture_rate")
+        self._tracking_gains = _GainCache("com_tracking_rate")
         self._posture_rate = (None if posture_rate is None else
                               _rate(posture_rate, "posture_rate", dynamics.na))
         if posture_decay_rate is not None and posture_rate is None:
@@ -568,7 +594,7 @@ class RobustContactWBC(ContactWBC):
     def _com_task_gains(self, dt):
         if self.com_tracking_rate is None:
             return super()._com_task_gains(dt)
-        return _contraction_gains(self.com_tracking_rate, dt, "com_tracking_rate")
+        return self._tracking_gains(self.com_tracking_rate, dt)
 
     def _com_task_target(self, state, terms, target, kd):
         if self._observer_gains is not None:
@@ -621,11 +647,14 @@ class RobustContactWBC(ContactWBC):
             low = np.maximum(low, self.nominal[7:]-self.posture_radius)
             high = np.minimum(high, self.nominal[7:]+self.posture_radius)
         joints = slice(self._bounds_start+6, self._bounds_start+nv)
-        lower[joints] = np.maximum(lower[joints], -_braking_acceleration(q-low, -v_min, dt))
-        upper[joints] = np.minimum(upper[joints], _braking_acceleration(high-q, v_max, dt))
+        # Both directions use the same discrete stopping calculation.
+        distance = np.stack((q-low, high-q))
+        speed = np.stack((-v_min, v_max))
+        brake_low, brake_high = _braking_acceleration(distance, speed, dt)
+        lower[joints] = np.maximum(lower[joints], -brake_low)
+        upper[joints] = np.minimum(upper[joints], brake_high)
         if self.posture_rate is not None:
-            kp, kd = _contraction_gains(self.posture_rate, dt, "posture_rate",
-                                        self.posture_decay_rate)
+            kp, kd = self._posture_gains(self.posture_rate, dt, self.posture_decay_rate)
             lower[joints] = np.maximum(lower[joints], kp*(low-q)-kd*v_min)
             upper[joints] = np.minimum(upper[joints], kp*(high-q)-kd*v_max)
         if self._last_torque is not None and self.torque_step_limit is not None:
@@ -795,6 +824,7 @@ class TubeContactWBC(RobustContactWBC):
                          com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
                          projection_start=projection_start, projection_solver=projection_solver)
         self._com_radius = _radius(com_radius, 3, "com_radius")
+        self._tube_gains = _GainCache("com_rate")
         self._com_rate = _rate(com_rate, "com_rate")
         self._com_decay_rate = (None if com_decay_rate is None else
                                 _rate(com_decay_rate, "com_decay_rate"))
@@ -869,7 +899,7 @@ class TubeContactWBC(RobustContactWBC):
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
         position, velocity, acceleration = reference
-        kp, kd = _contraction_gains(self.com_rate, dt, "com_rate", self.com_decay_rate)
+        kp, kd = self._tube_gains(self.com_rate, dt, self.com_decay_rate)
         with np.errstate(over="raise", invalid="raise"):
             try:
                 target = (acceleration - terms.com_drift + kp*(position-terms.com)
@@ -882,8 +912,8 @@ class TubeContactWBC(RobustContactWBC):
         rows[:, :self.robot.nv] = terms.com_jacobian
         # Include these rows before applying the support of the force box.
         matrix, lo, hi = super()._contact_constraints(
-            state, dt, terms, np.vstack((constraint, rows)), np.r_[lower, low],
-            np.r_[upper, high], reference
+            state, dt, terms, np.concatenate((constraint, rows)), np.concatenate((lower, low)),
+            np.concatenate((upper, high)), reference
         )
         if (lo[-3:] > hi[-3:]).any():
             raise RuntimeError("CoM tube is too narrow for the force bounds")

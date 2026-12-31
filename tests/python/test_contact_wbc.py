@@ -2196,3 +2196,37 @@ def test_restart_uses_the_first_resumed_sample_and_paired_glitches(monkeypatch):
         assert glitches[resumed].any(axis=1).all()
         assert (glitches.reshape(16, -1).sum(axis=1) == 1).all()
         np.testing.assert_array_equal(angles, calls[0]["joint_position_noise"])
+
+
+def test_cached_contact_gains_follow_interval_and_tracking_rate(stance, monkeypatch):
+    import wholebodyx.contact_wbc as contact
+
+    robot, state = stance
+    target = robot.terms(state).com + .0001
+    options = dict(com_radius=.004, com_rate=8., com_decay_rate=32.,
+                   posture_rate=np.linspace(3., 8., robot.na), posture_decay_rate=32.,
+                   posture_radius=.35, joint_velocity_error=.018)
+    controller = TubeContactWBC(robot, state, com_tracking_rate=48., **options)
+    calls = []
+    original = contact._contraction_gains
+
+    def record(rate, dt, name, decay=None):
+        calls.append(name)
+        return original(rate, dt, name, decay)
+
+    monkeypatch.setattr(contact, "_contraction_gains", record)
+    for dt, rate, expected in ((.005, 48., 3), (.005, 48., 0), (.005, 44., 1),
+                               (.01, 44., 3), (.01, None, 0), (.005, 48., 3)):
+        calls.clear()
+        controller.com_tracking_rate = rate
+        actual = controller.formulate(state, target, dt).problem
+        assert len(calls) == expected
+        reference = TubeContactWBC(robot, state, com_tracking_rate=rate, **options)
+        fresh = reference.formulate(state, target, dt).problem
+        for field in ("hessian", "gradient", "constraint", "lower", "upper"):
+            np.testing.assert_array_equal(getattr(actual, field), getattr(fresh, field))
+    controller.com_tracking_rate = 250.
+    controller.formulate(state, target, .005)
+    with pytest.raises(ValueError, match="com_tracking_rate"):
+        controller.formulate(state, target, .01)
+    controller.formulate(state, target, .005)
