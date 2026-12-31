@@ -44,13 +44,21 @@ class FixedContactTracker:
         self._offset = np.zeros(6*len(self._anchors))
         self._twist = np.zeros_like(self._offset)
 
+    def _kinematics(self, q, *, poses=True):
+        # Internal configurations have the shape and orientation of a
+        # validated state or a free-flyer integration. Guard arithmetic
+        # overflow before passing the intermediate array to Pinocchio.
+        if not np.isfinite(q).all():
+            raise ArithmeticError("nonfinite contact prediction")
+        return self._robot._contact_kinematics_at(q, poses=poses)
+
     def _predict(self, state, dt):
         robot, last = self._robot, self._last
         integrate = robot.pin.integrate
         # Fit the new rate at a provisional pose before using it in the
         # midpoint update. No current joint angle enters the prediction.
         q = integrate(robot.model, last.q, dt*last.v)
-        j, _ = robot.contact_kinematics(replace(state, q=q), poses=False)
+        j, _ = self._kinematics(q, poses=False)
         v = state.v.copy()
         v[6:] += _joint_correction(j[:, 6:], self._twist-j@v, self._velocity)
         q = integrate(robot.model, last.q, .5*dt*(last.v+v))
@@ -58,7 +66,7 @@ class FixedContactTracker:
             return q, self._offset, self._twist
 
         old, j0, drift = robot._contact_motion(last.q, last.v)
-        j1, poses = robot.contact_kinematics(replace(state, q=q))
+        j1, poses = self._kinematics(q)
         motion = np.concatenate([
             robot.pin.log6(a.inverse()*b).vector for a, b in zip(old, poses)
         ])
@@ -94,14 +102,16 @@ class FixedContactTracker:
                 if propagate:
                     q[7:] = predicted[7:]
 
-        pose = replace(state, q=q) if propagate else state
-        j, poses = robot.contact_kinematics(pose)
-        error = _anchor_error(robot, poses, self._anchors)
+        j, poses = self._kinematics(q)
+        # The anchors are private, validated snapshots. Only the new
+        # residuals change from one control tick to the next.
+        error = np.concatenate([
+            robot.pin.log6(a.inverse()*b).vector for a, b in zip(poses, self._anchors)
+        ])
         q[7:] += _joint_correction(j[:, 6:], error+offset, self._position)
-        fitted = replace(state, q=q)
-        j, _ = robot.contact_kinematics(fitted, poses=False)
+        j, _ = self._kinematics(q, poses=False)
         v = state.v.copy()
         v[6:] += _joint_correction(j[:, 6:], twist-j@v, self._velocity)
-        result = replace(fitted, v=v)
+        result = replace(state, q=q, v=v)
         self._last, self._offset, self._twist = result, offset, twist
         return result

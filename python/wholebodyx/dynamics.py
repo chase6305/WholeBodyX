@@ -151,6 +151,10 @@ class FloatingBaseDynamics:
         acceleration drift and CoM terms for each intermediate estimate.
         """
         q, _ = self.validate_state(state)
+        return self._contact_kinematics_at(q, poses=poses)
+
+    def _contact_kinematics_at(self, q, *, poses=True):
+        """Kinematics at a validated configuration, without a velocity sample."""
         pin, model, data = self.pin, self.model, self.data
         pin.computeJointJacobians(model, data, q)
         frames = None
