@@ -9,7 +9,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from wholebodyx import (CoMReference, CoMReferenceManager, CoMState, DynamicsState, FixedContactSimulator,
-                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop, TubeContactWBC,
+                        FixedContactTracker, PriorityContactWBC, RobustContactWBC,
+                        TorqueControlLoop, TubeContactWBC,
                         estimate_fixed_contact_position, estimate_fixed_contact_velocity)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +79,8 @@ class _JointMeasurements:
     """Alter only the controller observation, leaving the plant and recorded state intact."""
 
     def __init__(self, plant, noise, steps, na, position_noise=None, *, damping=None,
-                 position_damping=None, anchors=None, encoder_filter=None):
+                 position_damping=None, anchors=None, encoder_filter=None,
+                 propagate_after=None, stabilization_rate=None):
         def checked(value, name):
             if value is None:
                 return None
@@ -88,12 +90,23 @@ class _JointMeasurements:
                 raise ValueError(f"{name} must be a finite (steps, na) array")
             return samples
 
+        self.tracker = None
+        self.propagate_after = propagate_after
+        self.propagated = 0
+        if propagate_after is not None:
+            if type(propagate_after) is not int or propagate_after < 0 or not hasattr(encoder_filter, "age_steps"):
+                raise ValueError("propagate_after requires a packet stream and a nonnegative tick count")
+            self.tracker = FixedContactTracker(
+                plant.dynamics, anchors, position_damping=position_damping,
+                velocity_damping=damping, stabilization_rate=stabilization_rate,
+            )
         self.encoder_filter = encoder_filter
         self.squared_position = self.squared_velocity = 0.
         self.values = 0
         self.damping = damping
         self.anchors = anchors
         self.position_damping = position_damping
+        self.angle_error = self.rate_error = None
         self.peak_position_error = 0.
         self.peak_error = 0.
         self.plant = plant
@@ -113,14 +126,20 @@ class _JointMeasurements:
             return measured
         if self.encoder_filter is not None:
             measured = self.encoder_filter.update(measured)
-        if self.position_damping is not None:
-            measured = estimate_fixed_contact_position(
-                self.plant.dynamics, measured, self.anchors, damping=self.position_damping
-            )
-        if self.damping is not None:
-            measured = estimate_fixed_contact_velocity(self.plant.dynamics, measured, damping=self.damping)
+        if self.tracker is not None:
+            propagate = self.encoder_filter.age_steps > self.propagate_after
+            measured = self.tracker.update(measured, propagate=propagate)
+            self.propagated += int(propagate)
+        else:
+            if self.position_damping is not None:
+                measured = estimate_fixed_contact_position(
+                    self.plant.dynamics, measured, self.anchors, damping=self.position_damping
+                )
+            if self.damping is not None:
+                measured = estimate_fixed_contact_velocity(self.plant.dynamics, measured, damping=self.damping)
         # The simulator state is used for reporting only, after all corrections.
         dq, dv = measured.q[7:]-state.q[7:], measured.v[6:]-state.v[6:]
+        self.angle_error, self.rate_error = dq, dv
         self.peak_position_error = max(self.peak_position_error, float(np.max(abs(dq))))
         self.peak_error = max(self.peak_error, float(np.max(abs(dv))))
         self.squared_position += dq @ dq
@@ -141,7 +160,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
           contact_velocity_damping=None, contact_position_damping=None, encoder_filter=None,
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
-          early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None):
+          early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None,
+          propagate_after=None, stabilization_rate=None, joint_radii=()):
+    if stabilization_rate is not None and propagate_after is None:
+        raise ValueError("stabilization_rate requires propagate_after")
+    if propagate_after is not None and encoder_filter is None:
+        raise ValueError("propagate_after requires encoder_filter")
     if backend not in CONTROLLERS or reference not in ("analytic", "mpc"):
         raise ValueError("invalid controller or reference")
     if backend != "tube" and com_reference_kernel is not None:
@@ -207,6 +231,19 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     for name, joint in zip(robot.model.names, robot.model.joints):
         if joint.idx_v >= 6:
             joint_names[joint.idx_v-6] = name
+    planning_radius = posture_radius
+    if joint_radii:
+        if posture_radius is None or backend == "weighted":
+            raise ValueError("joint_radii requires a posture radius and a bounded controller")
+        planning_radius = np.full(robot.na, float(posture_radius))
+        seen = set()
+        for name, radius in joint_radii:
+            if name not in joint_names or name in seen:
+                raise ValueError(f"unknown or repeated actuated joint: {name}")
+            if not 0. <= radius <= posture_radius:
+                raise ValueError("joint radius must be inside the outer posture radius")
+            planning_radius[joint_names.index(name)] = radius
+            seen.add(name)
     if joint_rates:
         if posture_rate is None or np.ndim(posture_rate):
             raise ValueError("joint_rates requires a scalar posture_rate")
@@ -241,7 +278,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         extras = (dict(com_radius=com_radius, com_rate=com_rate, com_decay_rate=com_decay_rate,
                        com_reference_alpha=com_reference_alpha, com_reference_kernel=com_reference_kernel)
                   if backend == "tube" else {})
-        controller = kind(robot, demo.state, force_basis=basis, posture_radius=posture_radius,
+        controller = kind(robot, demo.state, force_basis=basis, posture_radius=planning_radius,
                           posture_rate=posture_rate, posture_decay_rate=posture_decay_rate,
                           joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
@@ -257,7 +294,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                                    contact_velocity_damping, contact_position_damping, encoder_filter)):
         driver = _JointMeasurements(plant, joint_velocity_noise, steps, robot.na, joint_position_noise,
                                     damping=contact_velocity_damping, anchors=controller.anchors,
-                                    position_damping=contact_position_damping, encoder_filter=encoder_filter)
+                                    position_damping=contact_position_damping, encoder_filter=encoder_filter,
+                                    propagate_after=propagate_after, stabilization_rate=stabilization_rate)
     loop = TorqueControlLoop(driver, robot, controller, dt)
     loop.reset()
     requested = None
@@ -356,6 +394,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     trace_packets = frames is not None and hasattr(encoder_filter, "age_steps")
     max_age = max_reserve = -1.
     packet_data = {}
+    packet_peaks = {}
+    filtered_posture = None
     try:
         if frames is not None:
             frames.append(_frame(demo, plant, robot.terms(plant.read())))
@@ -374,7 +414,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 peak_filtered = np.maximum(peak_filtered, np.abs(com-local+dv/controller.com_rate))
                 if rates is not None:
                     z = state.q[7:]-demo.state.q[7:] + state.v[6:]/controller.posture_rate
-                    peak_filtered_joint = max(peak_filtered_joint, float(np.max(np.abs(z))))
+                    filtered_posture = np.abs(z)
+                    peak_filtered_joint = max(peak_filtered_joint, float(np.max(filtered_posture)))
             squared += error**2
             if steps > period:
                 cycle_squared += error**2
@@ -413,6 +454,19 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 age = encoder_filter.age_steps*dt*1000.
                 reserve = 100.*controller.contact_reserve
                 packet_data = dict(age=round(age, 6), reserve=round(reserve, 6))
+                # Sensor errors belong to the observation that produced
+                # this command. The posture is evaluated after the step.
+                for field, values, scale in (("angleError", driver.angle_error, 1e3),
+                                             ("rateError", driver.rate_error, 1e3),
+                                             ("filtered", filtered_posture, 1.)):
+                    if values is not None:
+                        index = int(np.argmax(np.abs(values)))
+                        value = abs(float(values[index]))*scale
+                        packet_data[field] = round(value, 7)
+                        packet_data[field+"Joint"] = index
+                        if value > packet_peaks.get(field, -1.):
+                            peaks.append(field)
+                            packet_peaks[field] = value
                 if age > max_age:
                     peaks.append("age")
                     max_age = age
@@ -444,6 +498,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     finally:
         if not plant.stops:
             plant.stop()
+    if joint_radii:
+        results["joint_radii_rad"] = dict(joint_radii)
+    if propagate_after is not None:
+        results.update(propagate_after_steps=propagate_after, propagated_samples=driver.propagated,
+                       stabilization_rate=stabilization_rate)
     if driver is not plant and driver.values:
         results["rms_measured_position_error_rad"] = np.sqrt(driver.squared_position/driver.values)
         results["rms_measured_velocity_error_rad_s"] = np.sqrt(driver.squared_velocity/driver.values)

@@ -41,6 +41,9 @@ class Profile:
     position_stride: int = 1
     age_reserve: bool = False
     posture_radius: float = .35
+    joint_radii: tuple = ()
+    propagate_after: int | None = None
+    stabilization_rate: float | None = None
 
 
 PROFILES = {
@@ -171,6 +174,27 @@ OUTAGE = {
     "ramp20": replace(WINDOW["window6"], age_reserve=True),
     "inner": replace(WINDOW["window6"], age_reserve=True, posture_radius=.346),
 }
+UPPER_RADII = tuple(
+    (f"{side}_{joint}_joint", .3495)
+    for side in ("left", "right")
+    for joint in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow")
+) + (("torso_joint", .3495),)
+_SLOW = replace(WINDOW["window6"], tracking_rate=44.)
+_CARRY = replace(_SLOW, position_damping=.003, joint_radii=UPPER_RADII, propagate_after=MAX_DELAY)
+RECOVERY = {
+    "window6": WINDOW["window6"],
+    "slow44": _SLOW,
+    "carry44": _CARRY,
+    "correct44": replace(_CARRY, stabilization_rate=10.),
+    "correct48": replace(_CARRY, stabilization_rate=10., tracking_rate=48.),
+}
+RECOVERY_SEEDS = {
+    "screen": (16, 232393, 823184),
+    "repeat": (17, 903191, 298673),
+    "fresh": (18, 369253, 625091),
+    "jitter": (18, 369253, 625091),
+    "sensitivity": (18, 369253, 625091),
+}
 SPIKES = {
     "early500": ADAPTIVE["early500"],
     "clip4": replace(ADAPTIVE["early500"], innovation_limit=4.),
@@ -275,13 +299,13 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
             delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
             lag_weights=None, curvature=False, jitter=False, drift=False, coordinated=None, window=False,
-            loss_block=None, outage=None, selected=None):
+            loss_block=None, outage=None, recovery=None, selected=None):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
                transfer, delay is not None, adaptive, delay_validation, spikes, multirate,
                lag_weights is not None, curvature, jitter, drift, coordinated is not None, window,
-               loss_block is not None, outage is not None)
+               loss_block is not None, outage is not None, recovery is not None)
     if sum(studies) > 1:
         raise ValueError("choose only one study")
     if sensors is not None and sensors not in (10, 25, 50, 100):
@@ -295,7 +319,15 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Keep the original tracking and sensor comparisons on their paired cases.
     block, study = 0, "tube_tracking"
     force_seed, position_seed = 243107, 314251
-    if outage is not None:
+    if recovery is not None:
+        if recovery not in RECOVERY_SEEDS:
+            raise ValueError("unknown recovery dataset")
+        block, force_seed, position_seed = RECOVERY_SEEDS[recovery]
+        profiles, sensors, study = RECOVERY, 100, "recovery_"+recovery
+        if recovery == "sensitivity":
+            profiles = {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)}
+        jitter, loss_block = True, None if recovery == "jitter" else 160
+    elif outage is not None:
         if outage not in ("screen", "validation"):
             raise ValueError("outage must be screen or validation")
         profiles, sensors, study = OUTAGE, 100, "outage_"+outage
@@ -414,7 +446,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=config.posture_radius,
-            posture_rate=8., reserve_schedule=reserve_schedule,
+            posture_rate=8., reserve_schedule=reserve_schedule, joint_radii=config.joint_radii,
+            propagate_after=config.propagate_after, stabilization_rate=config.stabilization_rate,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
             torque_curvature_weight=config.torque_curvature_weight,
             torque_step_limit=.5, torque_step_weight=config.torque_step_weight, projection_start="crossed",
@@ -470,6 +503,8 @@ if __name__ == "__main__":
                          help="compare a 20 µm inner margin on independent force and noise samples")
     dataset.add_argument("--margins", action="store_true",
                          help="compare 2 and 2.5 percent reserves at 100 µrad, using case IDs 192..287")
+    dataset.add_argument("--recovery", choices=tuple(RECOVERY_SEEDS),
+                         help="compare fixed-contact rate propagation and integration correction")
     dataset.add_argument("--outage", choices=("screen", "validation"),
                          help="800 ms angle outage, compare fixed and age-dependent cone reserves")
     dataset.add_argument("--loss-block", choices=LOSS_BLOCKS, type=int,
@@ -520,6 +555,7 @@ if __name__ == "__main__":
                               jitter=args.jitter, curvature=args.curvature, drift=args.drift,
                               multirate=args.multirate, lag_weights=args.lag_weights,
                               coordinated=args.coordinated, window=args.window,
-                              loss_block=args.loss_block, outage=args.outage, selected=args.profile,
+                              loss_block=args.loss_block, outage=args.outage, recovery=args.recovery,
+                              selected=args.profile,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

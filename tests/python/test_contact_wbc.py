@@ -1992,3 +1992,59 @@ def test_fixed_contact_tracker_checks_damping_anchors_and_discrete_stability(sta
     with pytest.raises(ValueError, match="stabilization_rate"):
         model.update(replace(state, stamp=.02))
     model.update(replace(state, stamp=.005))
+
+
+def test_recovery_studies_isolate_feedback_settings_and_keep_packets_paired(monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+
+    def record(backend, **kw):
+        calls.append(kw)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    for mode, case in (("screen", 1538), ("repeat", 1634), ("fresh", 1730), ("jitter", 1730)):
+        rows = list(study.compare(2, recovery=mode))
+        assert [r["profile"] for r in rows] == ["window6", "slow44", "carry44", "correct44", "correct48"]
+        assert all(r["study"] == "recovery_"+mode and r["case"] == case for r in rows)
+        assert all(("loss_block_steps" in r) == (mode != "jitter") for r in rows)
+        batch = calls[-5:]
+        for c in batch:
+            np.testing.assert_array_equal(c["encoder_filter"].schedule, batch[0]["encoder_filter"].schedule)
+            assert c["torque_step_limit"] == .5 and c["posture_radius"] == .35
+        assert [c["com_tracking_rate"] for c in batch] == [48., 44., 44., 44., 48.]
+        assert [c["stabilization_rate"] for c in batch] == [None, None, None, 10., 10.]
+        assert [c["propagate_after"] for c in batch] == [None, None, 10, 10, 10]
+        assert [len(c["joint_radii"]) for c in batch] == [0, 0, 9, 9, 9]
+    assert not np.array_equal(calls[-6]["encoder_filter"].schedule, calls[-1]["encoder_filter"].schedule)
+    list(study.compare(2, recovery="sensitivity"))
+    assert [c["stabilization_rate"] for c in calls[-3:]] == [8., 10., 12.]
+    with pytest.raises(ValueError, match="only one"):
+        list(study.compare(2, recovery="fresh", window=True))
+
+
+def test_contact_replay_reports_pre_command_sensor_error_and_post_command_posture(stance):
+    import compare_contact_wbc as study
+    from contact_packets import PacketStream
+
+    robot, _ = stance
+    stream = PacketStream([0]+[-1]*15+[0]*4, discard_old=False, position_sigma=.0001,
+                          velocity_sigma=.003, correlation_time=.1)
+    noise = np.zeros((20, robot.na))
+    noise[4, -1] = .002
+    frames = []
+    row = study.trial("tube", steps=20, posture_radius=.35, posture_rate=8.,
+                      joint_radii=(("left_elbow_joint", .3495),), encoder_filter=stream,
+                      joint_velocity_noise=noise, contact_position_damping=.003,
+                      contact_velocity_damping=.003, propagate_after=10, stabilization_rate=10.,
+                      frames=frames)
+    assert row["completed_steps"] == 20 and row["propagated_samples"] == 5
+    assert row["joint_radii_rad"]["left_elbow_joint"] == .3495
+    assert frames[5]["rateErrorJoint"] == robot.na-1
+    for field, metric, factor in (("rateError", "peak_measured_velocity_error_rad_s", 1e3),
+                                  ("angleError", "peak_measured_position_error_rad", 1e3),
+                                  ("filtered", "peak_filtered_joint_change_rad", 1.)):
+        peak = frames[row["peak_steps"][field]]
+        assert peak[field] == pytest.approx(row[metric]*factor, abs=5.1e-8)
+        assert 0 <= peak[field+"Joint"] < robot.na

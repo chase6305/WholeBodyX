@@ -214,6 +214,8 @@ Object.assign(names,{
   fused36:"36 · 融合",fused48:"48 · 融合",blend20:"平滑 0.2",blend40:"平滑 0.4",fast10:"固定 10 ms",
   held:"沿用旧角度",integrated:"速度积分",predicted:"延迟预测",synchronized:"同步采样",
   reserve35:"裕量 3.5%",smooth35:"加大滤波方差",adaptive35:"提前重规划",
+  slow44:"跟踪增益 44",carry44:"约束速度积分",correct44:"积分补偿 44",correct48:"积分补偿 48",
+  model8:"模型 8",model10:"模型 10",model12:"模型 12",
   fixed60:"固定裕量 6%",ramp20:"按样本时龄调整",inner:"时龄调整 + 姿态内缩",
   window4:"4 步平滑",window6:"6 步平滑",
   absolute:"绝对偏差",incremental:"偏差变化",softAbsolute:"绝对偏差 + 平滑",softDrift:"偏差变化 + 平滑",
@@ -229,6 +231,8 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
+  slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
+  model8:"#2965c8",model10:"#008675",model12:"#b35c18",
   fixed60:"#2965c8",ramp20:"#008675",inner:"#b35c18",
   window4:"#b35c18",window6:"#963d98",
   absolute:"#2965c8",incremental:"#b35c18",softAbsolute:"#963d98",softDrift:"#008675",
@@ -248,16 +252,20 @@ const pushMid = Math.ceil((pushStep+pushEnd)/2);
 const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
-const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%"};
+const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
+  angleError:"mrad", rateError:"mrad/s", filtered:"rad"};
 if (runs.some(run=>run.report.peak_steps?.age!=null)) {
-  for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"]]) {
+  for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
+      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"]]) {
+    if (!runs.some(r=>r.report.peak_steps?.[field]!=null)) continue;
     const button=document.createElement("button");
     button.dataset.key=field;
     button.textContent=label;
     $("signals").append(button);
   }
 }
-let selected = runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
+let selected = runs.find(r=>r.report.profile==="correct44" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="predicted" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="fused48" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="pose48") ||
@@ -484,6 +492,7 @@ function rescale() {
     lo=Math.min(lo,v,key==="shift"?f.goal:0);
     hi=Math.max(hi,v,key==="shift"?f.goal:0);
   }
+  if (key==="filtered" && parameters.posture_radius_rad!=null) hi=Math.max(hi,parameters.posture_radius_rad);
   const raw=Math.max(hi-lo,.00001)/4, scale=10**Math.floor(Math.log10(raw));
   const delta=[1,2,2.5,5,10].find(n=>n*scale>=raw)*scale;
   limits=[Math.floor(lo/delta),Math.ceil(hi/delta)||1,delta];
@@ -512,6 +521,11 @@ function chart(frame, stale) {
     g.fillStyle="#eba1372e";
     for (let i=0;i+pushStep<end;i+=period)
       g.fillRect(X(i+pushStep),top,X(Math.min(end,i+pushEnd))-X(i+pushStep),bottom-top);
+  }
+  if (key==="filtered" && parameters.posture_radius_rad!=null) {
+    const bound=parameters.outer_posture_radius_rad ?? parameters.posture_radius_rad;
+    g.setLineDash([4,4]); g.strokeStyle="#a4332c"; g.beginPath();
+    g.moveTo(X(0),Y(bound)); g.lineTo(X(end),Y(bound)); g.stroke(); g.setLineDash([]);
   }
   function trace(run,field,color,thickness) {
     g.beginPath();
@@ -549,6 +563,9 @@ function draw() {
     extra.push("实测超限 · "+r.observed_excesses.map(x=>labels[x] ?? x).join("、"));
   }
   if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
+  if (r.joint_radii_rad) extra.push("单关节规划内限 "+Math.min(...Object.values(r.joint_radii_rad))+" rad");
+  if (r.propagate_after_steps!=null) extra.push("样本时龄超过 "+r.propagate_after_steps*1000*dt+
+    " ms 后积分 · 共 "+r.propagated_samples+" 步"+(r.stabilization_rate!=null?" · 稳定化率 "+r.stabilization_rate+" s⁻¹":""));
   const rate=r.posture_rate_per_s;
   if (r.profile && Array.isArray(rate)) extra.push("双膝 3 · 其余 8 s⁻¹");
   else if (Array.isArray(rate)) extra.push("分关节 "+Math.min(...rate)+"–"+Math.max(...rate)+" s⁻¹");
@@ -593,10 +610,11 @@ function draw() {
   $("right").textContent=!stale && f.normal ? f.normal[1].toFixed(1)+" N" : "—";
   $("fault").textContent=r.detail ? selected.name+"在 "+seconds(r.completed_steps)+" s 停止。"+r.detail : "";
   $("reading").textContent=stale ? "已停止" : f[key]==null ? "—" :
-      f[key].toFixed(key==="torque"?2:3)+" "+unit[key];
+      f[key].toFixed(key==="torque"?2:key==="filtered"?6:3)+" "+unit[key];
   $("reading").style.color=selected.color;
   const index={torque:0,motion:1,change:2,curvature:3}[key];
-  const joint=!stale && f.joints && f.joints[index]!=null ? r.joint_names[f.joints[index]] : "";
+  const jointIndex=f[key+"Joint"] ?? f.joints?.[index];
+  const joint=!stale && jointIndex!=null ? r.joint_names[jointIndex] : "";
   $("hint").textContent=joint ? jointName(joint) : key==="shift" ? "虚线为原始参考" :
     (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
   $("hint").title=joint;
