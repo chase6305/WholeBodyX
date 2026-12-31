@@ -2353,13 +2353,13 @@ def test_resume_delay_requires_propagation_and_integer_ticks(delay):
         trial("tube", steps=1, resume_delay=delay, propagate_after=None if type(delay) is int and delay > 0 else 10)
 
 
-@pytest.mark.parametrize("mode, case", [("settle", 2606), ("reserve_check", 2702)])
+@pytest.mark.parametrize("mode, case", [("settle", 2606), ("reserve_check", 2702), ("cone_check", 2798)])
 def test_settling_study_pairs_inputs_across_repeated_gaps(monkeypatch, mode, case):
     import compare_contact_tube as study
 
     calls = []
     monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
-    rows = list(study.compare(14, recovery=mode, cycles=2))
+    rows = list(study.compare(14, recovery=mode, cycles=2, selected=list(study.SETTLE)))
     assert [r["profile"] for r in rows] == ["bounded150", "capped4", "settled4", "margin4"]
     assert [c["resume_delay"] for c in calls] == [0, 0, study.MAX_DELAY, study.MAX_DELAY]
     assert dict(calls[3]["joint_radii"]) == {name: .348 for name, _ in study.UPPER_RADII}
@@ -2368,3 +2368,13 @@ def test_settling_study_pairs_inputs_across_repeated_gaps(monkeypatch, mode, cas
     for c in calls[1:]:
         np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
         np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+
+
+@pytest.mark.parametrize("mode", ["reserve_check", "cone_check"])
+def test_larger_planning_cone_reserve_keeps_the_other_settings(mode):
+    import compare_contact_tube as study
+    from dataclasses import replace
+
+    profiles = study.RECOVERY_PROFILES[mode]
+    assert profiles["margin4"].reserve == .045
+    assert profiles["cone75"] == replace(profiles["margin4"], reserve=.075)

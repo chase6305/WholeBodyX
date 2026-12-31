@@ -230,18 +230,23 @@ SETTLE = {
     "settled4": _SETTLED,
     "margin4": replace(_SETTLED, joint_radii=tuple((name, .348) for name, _ in UPPER_RADII)),
 }
+# Tighten only the planning contact cones. Forward simulation continues to
+# check the original physical support polygon.
+CONE_CHECK = {**SETTLE, "cone75": replace(SETTLE["margin4"], reserve=.075)}
 RECOVERY_PROFILES = {
     "feedback": FEEDBACK,
     "feedback_stress": {**FEEDBACK, **REACQUIRE},
     "shaping": SHAPING,
     "reacquire": {**REACQUIRE, **SETTLE},
     "settle": SETTLE,
-    "reserve_check": SETTLE,
+    "reserve_check": CONE_CHECK,
+    "cone_check": CONE_CHECK,
     "effort": RECOVERY_EFFORT,
     "restart": {k: RECOVERY_EFFORT[k] for k in ("step150", "bounded150")},
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "cone_check": (29, 745301, 394783),
     "reserve_check": (28, 480881, 955349),
     "settle": (27, 609877, 743113),
     "reacquire": (26, 394793, 149173),
@@ -468,7 +473,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Alternate in pairs so each phase covers both fixed and variable
     # amplitudes. Choose before running the controller, never from its state.
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
-    phased = recovery in ("feedback_stress", "reacquire", "settle", "reserve_check")
+    phased = recovery in ("feedback_stress", "reacquire", "settle", "reserve_check", "cone_check")
     if phased:
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
