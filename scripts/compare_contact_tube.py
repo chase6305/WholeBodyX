@@ -223,12 +223,26 @@ REACQUIRE = {
     "capped4": replace(SHAPING["smooth4"], innovation_cap=.0006),
     "capped5": replace(SHAPING["smooth5"], innovation_cap=.0006),
 }
+_SETTLED = replace(REACQUIRE["capped4"], resume_delay=MAX_DELAY)
 SETTLE = {
     "bounded150": FEEDBACK["bounded150"],
     "capped4": REACQUIRE["capped4"],
-    "settled4": replace(REACQUIRE["capped4"], resume_delay=MAX_DELAY),
+    "settled4": _SETTLED,
+    "margin4": replace(_SETTLED, joint_radii=tuple((name, .348) for name, _ in UPPER_RADII)),
+}
+RECOVERY_PROFILES = {
+    "feedback": FEEDBACK,
+    "feedback_stress": {**FEEDBACK, **REACQUIRE},
+    "shaping": SHAPING,
+    "reacquire": {**REACQUIRE, **SETTLE},
+    "settle": SETTLE,
+    "reserve_check": SETTLE,
+    "effort": RECOVERY_EFFORT,
+    "restart": {k: RECOVERY_EFFORT[k] for k in ("step150", "bounded150")},
+    "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "reserve_check": (28, 480881, 955349),
     "settle": (27, 609877, 743113),
     "reacquire": (26, 394793, 149173),
     "shaping": (25, 539897, 278801),
@@ -380,23 +394,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if recovery not in RECOVERY_SEEDS:
             raise ValueError("unknown recovery dataset")
         block, force_seed, position_seed = RECOVERY_SEEDS[recovery]
-        profiles, sensors, study = RECOVERY, 100, "recovery_"+recovery
-        if recovery in ("feedback", "feedback_stress"):
-            profiles = FEEDBACK
-            if recovery == "feedback_stress":
-                profiles = {**FEEDBACK, **REACQUIRE}
-        elif recovery == "reacquire":
-            profiles = {**REACQUIRE, **SETTLE}
-        elif recovery == "settle":
-            profiles = SETTLE
-        elif recovery == "shaping":
-            profiles = SHAPING
-        elif recovery == "effort":
-            profiles = RECOVERY_EFFORT
-        elif recovery == "restart":
-            profiles = {k: RECOVERY_EFFORT[k] for k in ("step150", "bounded150")}
-        elif recovery == "sensitivity":
-            profiles = {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)}
+        profiles = RECOVERY_PROFILES.get(recovery, RECOVERY)
+        sensors, study = 100, "recovery_"+recovery
         jitter, loss_block = True, None if recovery == "jitter" else 160
     elif outage is not None:
         if outage not in ("screen", "validation"):
@@ -469,11 +468,12 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Alternate in pairs so each phase covers both fixed and variable
     # amplitudes. Choose before running the controller, never from its state.
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
-    if recovery in ("feedback_stress", "reacquire", "settle"):
+    phased = recovery in ("feedback_stress", "reacquire", "settle", "reserve_check")
+    if phased:
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
-    restart_spike = recovery in ("restart", "feedback_stress", "reacquire", "settle")
+    restart_spike = recovery == "restart" or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:

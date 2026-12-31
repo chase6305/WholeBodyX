@@ -2353,15 +2353,18 @@ def test_resume_delay_requires_propagation_and_integer_ticks(delay):
         trial("tube", steps=1, resume_delay=delay, propagate_after=None if type(delay) is int and delay > 0 else 10)
 
 
-def test_settling_study_pairs_inputs_across_repeated_gaps(monkeypatch):
+@pytest.mark.parametrize("mode, case", [("settle", 2606), ("reserve_check", 2702)])
+def test_settling_study_pairs_inputs_across_repeated_gaps(monkeypatch, mode, case):
     import compare_contact_tube as study
 
     calls = []
     monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
-    rows = list(study.compare(14, recovery="settle", cycles=2))
-    assert [r["profile"] for r in rows] == ["bounded150", "capped4", "settled4"]
-    assert [c["resume_delay"] for c in calls] == [0, 0, study.MAX_DELAY]
-    assert all(row["case"] == 2606 and row["restart_spike_steps"] == [1120, 2720] for row in rows)
+    rows = list(study.compare(14, recovery=mode, cycles=2))
+    assert [r["profile"] for r in rows] == ["bounded150", "capped4", "settled4", "margin4"]
+    assert [c["resume_delay"] for c in calls] == [0, 0, study.MAX_DELAY, study.MAX_DELAY]
+    assert dict(calls[3]["joint_radii"]) == {name: .348 for name, _ in study.UPPER_RADII}
+    assert all(c["posture_radius"] == .35 for c in calls)
+    assert all(row["case"] == case and row["restart_spike_steps"] == [1120, 2720] for row in rows)
     for c in calls[1:]:
         np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
         np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
