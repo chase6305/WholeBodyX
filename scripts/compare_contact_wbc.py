@@ -646,6 +646,10 @@ if __name__ == "__main__":
                         help="override the velocity fraction at scheduled MPC replans")
     parser.add_argument("--periodic-feedback", type=float, default=1.,
                         help="fraction of measured position and velocity error at periodic MPC updates")
+    parser.add_argument("--position-feedback-ramp", type=float,
+                        help="horizontal position error in m at which MPC position feedback saturates")
+    parser.add_argument("--position-feedback-curve", choices=("linear", "quadratic"), default="linear",
+                        help="MPC position gain as a function of the capped error fraction")
     parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--amplitude", type=float, default=.035)
     parser.add_argument("--push", nargs=3, type=float, default=(0., 3., 0.),
@@ -675,7 +679,7 @@ if __name__ == "__main__":
     parser.add_argument("--torque-step-weight", type=float, default=0.,
                         help="weight on squared torque changes for all except weighted")
     parser.add_argument("--joint-step-weight", dest="joint_step_weights", nargs=2, action="append",
-                        metavar=("JOINT", "WEIGHT"), help="override --torque-step-weight by joint, repeatable")
+                        metavar=("JOINT", "WEIGHT"), help="override --torque-step-weight by joint except weighted, repeatable")
     parser.add_argument("--torque-curvature-weight", type=float, default=0.,
                         help="penalize squared second differences of torque, except weighted")
     parser.add_argument("--com-bias-limit", type=float,
@@ -711,11 +715,19 @@ if __name__ == "__main__":
     if axis_radii is not None:
         options["com_radius"] = axis_radii
     selected = options.pop("backend")
+    if options["position_feedback_curve"] != "linear" and options["position_feedback_ramp"] is None:
+        parser.error("quadratic feedback requires --position-feedback-ramp")
+    if options["position_feedback_ramp"] is not None and options["reference"] != "mpc":
+        parser.error("--position-feedback-ramp requires --reference mpc")
+    if selected == "weighted" and options["joint_step_weights"]:
+        parser.error("--joint-step-weight requires a bounded controller")
     html = options.pop("html")
     runs = []
     for name in (CONTROLLERS if selected == "all" else (selected,)):
         frames = [] if html is not None else None
-        report = trial(name, **options, frames=frames)
+        # The weighted baseline has no torque-difference cost.
+        config = dict(options, joint_step_weights=()) if name == "weighted" else options
+        report = trial(name, **config, frames=frames)
         print(json.dumps(report, allow_nan=False), flush=True)
         if frames is not None:
             runs.append(dict(report=report, frames=frames))

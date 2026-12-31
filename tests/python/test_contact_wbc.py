@@ -2563,3 +2563,26 @@ def test_early_propagation_changes_only_age_threshold_on_new_inputs(monkeypatch,
         assert dict(call["joint_step_weights"]) == expected
         assert call["torque_step_weight"] == 2.
     np.testing.assert_array_equal(calls[0]["encoder_filter"].schedule, calls[1]["encoder_filter"].schedule)
+
+
+def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, capsys):
+    pytest.importorskip("pinocchio")
+    import runpy
+    import sys
+
+    script = Path(__file__).parents[2] / "scripts" / "compare_contact_wbc.py"
+    monkeypatch.setattr(sys, "argv", [
+        str(script), "--steps", "4", "--reference", "mpc",
+        "--position-feedback-ramp", ".00275", "--position-feedback-curve", "quadratic",
+        "--com-axis-radii", ".00398", ".00398", ".00395",
+        "--torque-step-weight", "2", "--joint-step-weight", "left_ankle_joint", "1.5",
+    ])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    runpy.run_path(str(script), run_name="__main__")
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines()]
+    assert [r["backend"] for r in rows] == ["weighted", "robust", "priority", "tube"]
+    assert all(r["position_feedback_curve"] == "quadratic" for r in rows)
+    assert "joint_step_weights" not in rows[0]
+    assert all(r["joint_step_weights"] == {"left_ankle_joint": 1.5} for r in rows[1:])
+    assert all("com_axis_radii_m" not in r for r in rows[:-1])
+    assert rows[-1]["com_axis_radii_m"] == [.00398, .00398, .00395]
