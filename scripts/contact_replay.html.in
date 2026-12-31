@@ -231,7 +231,7 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
-  bounded150:"#008675",step150:"#2965c8",joint50:"#ac4036",guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
+  smooth4:"#7047ac",smooth5:"#ab5b00",ramp4:"#2965c8",ramp5:"#ac4036",bounded150:"#008675",step150:"#2965c8",joint50:"#ac4036",guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
   model8:"#2965c8",model10:"#008675",model12:"#b35c18",
   fixed60:"#2965c8",ramp20:"#008675",inner:"#b35c18",
   window4:"#b35c18",window6:"#963d98",
@@ -253,7 +253,7 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
-  angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹"};
+  angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹", residual:"mm", jump:"µm"};
 // Only recorded samples are available when a long replay is decimated.
 if (runs.some(run=>run.report.scheduled_ticks!=null)) {
   for (const run of runs) {
@@ -270,9 +270,10 @@ if (runs.some(run=>run.report.scheduled_ticks!=null)) {
     }
   }
 }
-if (runs.some(run=>run.report.peak_steps?.age!=null)) {
+if (runs.some(run=>run.report.peak_steps?.age!=null || run.report.peak_steps?.jump!=null)) {
   for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
-      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","质心响应速率"]]) {
+      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","质心响应速率"],
+      ["residual","规划前水平误差"],["jump","重规划位置修正"]]) {
     if (!runs.some(r=>r.report.peak_steps?.[field]!=null)) continue;
     const button=document.createElement("button");
     button.dataset.key=field;
@@ -280,7 +281,9 @@ if (runs.some(run=>run.report.peak_steps?.age!=null)) {
     $("signals").append(button);
   }
 }
-let selected = runs.find(r=>r.report.profile==="guard44" && r.report.status==="completed") ||
+let selected = runs.find(r=>r.report.profile==="smooth5" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="ramp5" && r.report.observed_excesses?.length===0) ||
+               runs.find(r=>r.report.profile==="guard44" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="correct44" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="predicted" && r.report.status==="completed") ||
@@ -601,6 +604,12 @@ function draw() {
   else if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
   if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · "+
     (r.com_kalman_alpha!=null ? "卡尔曼 α "+r.com_kalman_alpha : r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));
+  if (r.position_feedback_ramp_m!=null) extra.push("水平误差达到 "+r.position_feedback_ramp_m*1000+" mm 时使用最大位置反馈");
+  if (f.refresh!=null) {
+    const reason={initial:"首次规划",early:"提前重规划",periodic:"周期重规划",reused:"沿用规划",
+                  tracking_error:"跟踪恢复",coverage:"补足覆盖",expired:"规划到期",forced:"强制更新"};
+    extra.push((reason[f.refresh]??f.refresh)+" · 位置修正 "+f.jump.toFixed(2)+" µm");
+  }
   if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
   if (r.scheduled_ticks!=null) extra.push("当前质心响应 "+(f.tracking??r.com_tracking_rate_per_s).toFixed(2)+" s⁻¹ · 调节 "+r.scheduled_ticks+" 步");
   else if (r.com_tracking_rate_per_s!=null) extra.push("质心响应 "+r.com_tracking_rate_per_s+" s⁻¹");

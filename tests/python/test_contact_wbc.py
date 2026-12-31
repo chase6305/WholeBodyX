@@ -2230,3 +2230,77 @@ def test_cached_contact_gains_follow_interval_and_tracking_rate(stance, monkeypa
     with pytest.raises(ValueError, match="com_tracking_rate"):
         controller.formulate(state, target, .01)
     controller.formulate(state, target, .005)
+
+
+def test_mpc_feedback_comparison_pairs_recovery_inputs_and_balances_phases(monkeypatch):
+    from collections import Counter
+    import compare_contact_tube as study
+
+    calls = []
+
+    def record(backend, **kw):
+        calls.append(kw)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    counts = Counter()
+    for i in range(96):
+        rows = list(study.compare(i, recovery="feedback_stress"))
+        assert [r["profile"] for r in rows] == ["bounded150", "ramp4", "ramp5"]
+        assert all(row["case"] == 2304+i for row in rows)
+        start = rows[0]["loss_start_step"]
+        counts[start, i % 2, i//2 % 2, i % 3] += 1
+        assert all(r["restart_spike_steps"] == [start+160] for r in rows)
+        assert [c["position_feedback_ramp"] for c in calls] == [None, .004, .005]
+        for c in calls[1:]:
+            assert c["periodic_feedback"] == 2*calls[0]["periodic_feedback"]
+            assert c["periodic_velocity_feedback"] == 0.
+            np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
+            np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+        calls.clear()
+    assert len(counts) == 24 and set(counts.values()) == {4}
+    rows = list(study.compare(0, recovery="feedback"))
+    assert all(r["case"] == 2208 and "restart_spike_steps" not in r for r in rows)
+
+
+def test_shaping_pairs_feedback_with_a_longer_unit_sum_kernel(monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    rows = list(study.compare(2, recovery="shaping"))
+    assert [r["profile"] for r in rows] == ["bounded150", "ramp4", "ramp5", "smooth4", "smooth5"]
+    assert all(r["case"] == 2402 for r in rows)
+    for short, long in zip(calls[1:3], calls[3:]):
+        assert short["com_reference_kernel"] == (1./6.,)*6
+        assert long["com_reference_kernel"] == (.1,)*10
+        assert long["position_feedback_ramp"] == short["position_feedback_ramp"]
+        assert long["periodic_feedback"] == short["periodic_feedback"]
+        np.testing.assert_array_equal(long["joint_position_noise"], short["joint_position_noise"])
+        np.testing.assert_array_equal(long["encoder_filter"].schedule, short["encoder_filter"].schedule)
+
+
+def test_replay_tracks_error_before_refresh_and_actual_mpc_position_jump():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    frames = []
+    row = trial("tube", steps=40, reference="mpc", replan_period=.05,
+                periodic_feedback=.12, position_feedback_ramp=.005,
+                periodic_velocity_feedback=0., frames=frames)
+    assert row["completed_steps"] == 40
+    assert row["position_feedback_ramp_m"] == .005
+    assert frames[1]["refresh"] == "initial"
+    assert frames[1]["residual"] == frames[1]["jump"] == 0.
+    for f in frames[2:]:
+        if f["refresh"] == "reused":
+            assert f["jump"] == 0.
+        else:
+            assert f["refresh"] == "periodic"
+            expected = 1000.*f["residual"]*.12*min(f["residual"] / 5., 1.)
+            assert f["jump"] == pytest.approx(expected, abs=2.e-6)
+    peak = frames[row["peak_steps"]["jump"]]
+    assert peak["jump"] > 0.
+    assert peak["jump"] == pytest.approx(1000.*row["max_replan_position_jump_mm"], abs=1.e-8)
+    with pytest.raises(ValueError, match="mpc reference"):
+        trial("tube", steps=1, position_feedback_ramp=.005)

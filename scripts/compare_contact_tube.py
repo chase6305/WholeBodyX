@@ -46,6 +46,7 @@ class Profile:
     propagate_after: int | None = None
     stabilization_rate: float | None = None
     bias_limit: float | None = None
+    feedback_ramp: float | None = None
 
 
 PROFILES = {
@@ -204,7 +205,20 @@ RECOVERY_EFFORT = {
     "joint50": replace(_GUARD, torque_step_weight=1.5, torque_curvature_weight=.5),
     "bounded150": replace(_GUARD, torque_step_weight=1.5, bias_limit=.009),
 }
+FEEDBACK = {
+    "bounded150": RECOVERY_EFFORT["bounded150"],
+    "ramp4": replace(RECOVERY_EFFORT["bounded150"], feedback_ramp=.004),
+    "ramp5": replace(RECOVERY_EFFORT["bounded150"], feedback_ramp=.005),
+}
+SHAPING = {
+    **FEEDBACK,
+    "smooth4": replace(FEEDBACK["ramp4"], reference_kernel=(.1,)*10),
+    "smooth5": replace(FEEDBACK["ramp5"], reference_kernel=(.1,)*10),
+}
 RECOVERY_SEEDS = {
+    "shaping": (25, 539897, 278801),
+    "feedback": (23, 523147, 635021),
+    "feedback_stress": (24, 382823, 137927),
     "screen": (16, 232393, 823184),
     "repeat": (17, 903191, 298673),
     "fresh": (18, 369253, 625091),
@@ -352,7 +366,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             raise ValueError("unknown recovery dataset")
         block, force_seed, position_seed = RECOVERY_SEEDS[recovery]
         profiles, sensors, study = RECOVERY, 100, "recovery_"+recovery
-        if recovery == "effort":
+        if recovery in ("feedback", "feedback_stress"):
+            profiles = FEEDBACK
+        elif recovery == "shaping":
+            profiles = SHAPING
+        elif recovery == "effort":
             profiles = RECOVERY_EFFORT
         elif recovery == "restart":
             profiles = {k: RECOVERY_EFFORT[k] for k in ("step150", "bounded150")}
@@ -430,6 +448,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Alternate in pairs so each phase covers both fixed and variable
     # amplitudes. Choose before running the controller, never from its state.
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
+    if recovery == "feedback_stress":
+        # Counterbalance amplitude, force-direction family and push
+        # duration at both phases over the complete 96-case block.
+        start_step = (240, 960)[index//4 % 2]
+    restart_spike = recovery in ("restart", "feedback_stress")
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -451,7 +474,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             rng = np.random.default_rng(43204+index)
             segments = steps//200
             ticks = np.arange(segments)*200+rng.integers(1, 199, segments)
-            if recovery == "restart":
+            if restart_spike:
                 # Move that second's glitch to the first *sample* after
                 # each outage. Transport delays may reorder arrivals.
                 resumed = np.flatnonzero((schedule[:-1] < 0) & (schedule[1:] >= 0))+1
@@ -464,6 +487,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         frames = [] if html is not None else None
         # Match the fraction of a fixed position error left after 100 ms.
         feedback = .1 if config.period == .1 else 1.-.9**(config.period/.1)
+        # With a ramp the original gain applies at half the ramp width.
+        if config.feedback_ramp is not None:
+            feedback *= 2.
         encoder = None
         if config.fusion:
             noise = dict(position_sigma=sigma*config.sigma_scale, velocity_sigma=.003,
@@ -484,6 +510,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
+            position_feedback_ramp=config.feedback_ramp,
             early_replan_error=config.early_error, early_replan_mode=config.early_mode,
             min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
@@ -525,7 +552,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             row.update(bias_limit_rad_s=config.bias_limit, clipped_biases=encoder.filter.clipped_biases)
         if loss_block is not None:
             row["loss_block_steps"] = loss_block
-        if recovery == "restart":
+        if restart_spike:
             row["restart_spike_steps"] = resumed.tolist()
         if start_step is not None:
             row["loss_start_step"] = start_step

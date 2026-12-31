@@ -353,3 +353,45 @@ def test_drift_trigger_uses_signed_change_since_acceptance_and_absolute_recovery
 def test_invalid_or_incomplete_drift_schedule(mode):
     with pytest.raises(ValueError, match="early_replan"):
         CoMReferenceManager(planner(), early_replan_mode=mode)
+
+
+@pytest.mark.parametrize("dy", [0., -.001, .002, -.004, .006])
+@pytest.mark.parametrize("gain", [.4, 1.])
+def test_position_ramp_uses_largest_horizontal_error_and_caps_gain(dy, gain):
+    manager = CoMReferenceManager(planner(), periodic_feedback=gain,
+                                  position_feedback_ramp=.004)
+    assert manager.position_feedback_ramp == .004
+    assert manager.update(measured(), desired(0.), .005).success
+    p, v, a = manager.plan.sample(.1)
+    residual = np.array([-.5*dy, dy])
+    current = measured(.1, np.r_[p+residual, .95], np.r_[v+[.01, 0.], 0.])
+    update = manager.update(current, desired(.1), .005)
+    assert update.replanned and update.reason == "periodic" and update.success
+    initial = manager.plan.states[0]
+    fraction = gain*min(1., abs(dy)/.004)
+    np.testing.assert_allclose(initial[0], p+fraction*residual, atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(initial[1], v+[.01*gain, 0.], atol=1.e-14, rtol=0.)
+    np.testing.assert_allclose(initial[2], a, atol=1.e-14, rtol=0.)
+
+
+def test_position_ramp_scales_before_early_refresh_and_keeps_divergence_guard():
+    manager = CoMReferenceManager(planner(), periodic_feedback=.4, periodic_velocity_feedback=0.,
+                                  position_feedback_ramp=.004, early_replan_mode="drift",
+                                  early_replan_error=.001, min_replan_period=.01)
+    assert manager.update(measured(), desired(0.), .005).success
+    p, v, _ = manager.plan.sample(.025)
+    current = measured(.025, np.r_[p+[.002, 0.], .95], np.r_[v+[.01, 0.], 0.])
+    update = manager.update(current, desired(.025), .005)
+    assert update.reason == "early" and update.success
+    np.testing.assert_allclose(manager.plan.states[0, 0], p+[.002*(1.-.8**.25), 0.],
+                               atol=1.e-14, rtol=0.)
+    np.testing.assert_array_equal(manager.plan.states[0, 1], v)
+    sample = manager.plan.sample(.05)
+    diverging = measured(.05, np.r_[sample[0]+[.002, 0.], .95], np.r_[sample[1]+[.4, 0.], 0.])
+    assert manager._periodic_origin(diverging, sample, .25) is diverging
+
+
+@pytest.mark.parametrize("invalid", [True, 0., -.01, .031, np.inf, np.nan, [.002], ".01"])
+def test_position_ramp_requires_a_distance_within_tracking_tolerance(invalid):
+    with pytest.raises(ValueError, match="position_feedback_ramp"):
+        CoMReferenceManager(planner(), position_feedback_ramp=invalid)

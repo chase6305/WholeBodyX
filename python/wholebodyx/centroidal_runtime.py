@@ -57,6 +57,12 @@ class CoMReferenceManager:
     optionally overrides only the velocity fraction. Other refreshes always
     use measured position and velocity. The default is full feedback.
 
+    Optional position_feedback_ramp (metres) scales the scheduled
+    position gain linearly from zero to periodic_feedback as the largest
+    absolute horizontal error increases from zero to that distance.
+    The velocity gain is independent. Early updates apply elapsed-time
+    scaling after the ramp. Recovery still uses the measured state.
+
     Set early_replan_error (metres, max horizontal component) together
     with min_replan_period (seconds) to request an earlier scheduled
     refresh. With early_replan_mode="drift", trigger on the change in
@@ -68,7 +74,7 @@ class CoMReferenceManager:
     """
 
     def __init__(self, planner, *, replan_period=0.1, tracking_tolerance=0.03,
-                 periodic_feedback=1., periodic_velocity_feedback=None,
+                 periodic_feedback=1., periodic_velocity_feedback=None, position_feedback_ramp=None,
                  early_replan_error=None, min_replan_period=None, early_replan_mode="absolute"):
         if not all(
             callable(getattr(planner, name, None)) for name in ("plan", "reset", "validate_plan")
@@ -99,6 +105,12 @@ class CoMReferenceManager:
                     raise ValueError(f"{name} must be positive and less than {bound}")
         self.early_replan_error = None if early_replan_error is None else float(early_replan_error)
         self.min_replan_period = None if min_replan_period is None else float(min_replan_period)
+        if position_feedback_ramp is not None:
+            ramp = np.asarray(position_feedback_ramp)
+            if ramp.ndim or ramp.dtype.kind not in "iuf" or not 0. < float(ramp) <= self.tracking_tolerance:
+                raise ValueError("position_feedback_ramp must be positive and within tracking_tolerance")
+            position_feedback_ramp = float(ramp)
+        self._position_feedback_ramp = position_feedback_ramp
         self._periodic_feedback = _feedback(periodic_feedback, "periodic_feedback")
         self._periodic_velocity_feedback = (
             self._periodic_feedback if periodic_velocity_feedback is None
@@ -115,6 +127,10 @@ class CoMReferenceManager:
         return self._periodic_feedback
 
     @property
+    def position_feedback_ramp(self):
+        return self._position_feedback_ramp
+
+    @property
     def periodic_velocity_feedback(self):
         return self._periodic_velocity_feedback
 
@@ -129,7 +145,8 @@ class CoMReferenceManager:
         return error >= self.early_replan_error
 
     def _periodic_origin(self, measured, sample, fraction=1.):
-        if self.periodic_feedback == self.periodic_velocity_feedback == 1.:
+        ramp = self.position_feedback_ramp
+        if ramp is None and self.periodic_feedback == self.periodic_velocity_feedback == 1.:
             return measured
         position, velocity, _ = sample
         dp = measured.position[:2] - position
@@ -137,8 +154,11 @@ class CoMReferenceManager:
         # Avoid masking a fast divergence even if the current position is close.
         if np.max(np.abs(dp + self.replan_period * dv)) > self.tracking_tolerance:
             return measured
+        gain = self.periodic_feedback
+        if ramp is not None:
+            gain *= min(float(np.max(np.abs(dp))), ramp) / ramp
         return CoMState(
-            np.r_[position + _elapsed_gain(self.periodic_feedback, fraction) * dp, measured.position[2]],
+            np.r_[position + _elapsed_gain(gain, fraction) * dp, measured.position[2]],
             np.r_[velocity + _elapsed_gain(self.periodic_velocity_feedback, fraction) * dv, measured.velocity[2]],
             measured.acceleration, measured.stamp,
         )

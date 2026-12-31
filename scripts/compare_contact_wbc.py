@@ -154,7 +154,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0.,
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
           com_observer_gain=None, com_kalman_alpha=None, com_tracking_rate=None, jerk_preview=False,
-          contact_reserve=None, periodic_feedback=1.,
+          contact_reserve=None, periodic_feedback=1., position_feedback_ramp=None,
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
           joint_velocity_noise=None, joint_position_noise=None, projection_start="active",
           projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
@@ -221,12 +221,14 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if demo.planner is not None:
         demo.reference_manager = CoMReferenceManager(
             demo.planner, periodic_feedback=periodic_feedback, replan_period=replan_period,
+            position_feedback_ramp=position_feedback_ramp,
             periodic_velocity_feedback=periodic_velocity_feedback, early_replan_error=early_replan_error,
             min_replan_period=min_replan_period, early_replan_mode=early_replan_mode,
         )
     elif early_replan_error is not None or min_replan_period is not None or early_replan_mode != "absolute":
         raise ValueError("early replanning requires the mpc reference")
-    elif periodic_feedback != 1. or periodic_velocity_feedback is not None or replan_period != .1:
+    elif (periodic_feedback != 1. or periodic_velocity_feedback is not None or replan_period != .1
+          or position_feedback_ramp is not None):
         raise ValueError("changing periodic feedback or replan_period requires the mpc reference")
 
     joint_names = [None]*robot.na
@@ -302,6 +304,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     loop.reset()
     requested = None
     position_jump = velocity_jump = 0.
+    plan_update, jump = None, 0.
 
     def preview_with_jerk(stamps):
         # Use only the prescribed reference, including its value at the start
@@ -309,7 +312,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         return demo._preview_com_with_jerk(stamps, initial_acceleration=requested.acceleration)
 
     def desired(state):
-        nonlocal requested, position_jump, velocity_jump
+        nonlocal requested, position_jump, velocity_jump, plan_update, jump
         if tracking_schedule is not None:
             controller.com_tracking_rate = tracking_schedule()
         if reserve_schedule is not None:
@@ -334,9 +337,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         if not update.success:
             raise RuntimeError(update.detail)
         requested = update.reference
+        plan_update, jump = update, 0.
         if update.replanned and previous is not None and state.stamp < previous.valid_until:
             pos, vel, _ = previous.sample(state.stamp)
-            position_jump = max(position_jump, float(np.max(abs(requested.position[:2]-pos))))
+            jump = float(np.max(abs(requested.position[:2]-pos)))
+            position_jump = max(position_jump, jump)
             velocity_jump = max(velocity_jump, float(np.max(abs(requested.velocity[:2]-vel))))
         return requested
 
@@ -479,6 +484,16 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 if reserve > max_reserve:
                     peaks.append("reserve")
                     max_reserve = reserve
+            if frames is not None and plan_update is not None:
+                # Use the previous plan at this exact sample, before propagation.
+                # A reused plan has no discontinuity, even when tracking error grows.
+                packet_data["refresh"] = plan_update.reason
+                for field, value in (("residual", (plan_update.tracking_error or 0.)*1e3),
+                                     ("jump", jump*1e6)):
+                    packet_data[field] = round(value, 8)
+                    if value > packet_peaks.get(field, -1.):
+                        peaks.append(field)
+                        packet_peaks[field] = value
             peak_steps.update(dict.fromkeys(peaks, plant.steps))
             peak_error = max(peak_error, error)
             shift = max(shift, lateral)
@@ -528,6 +543,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             results.update(early_replan_error_m=demo.reference_manager.early_replan_error,
                            min_replan_period_s=demo.reference_manager.min_replan_period,
                            early_replans=demo.reference_manager.early_replans)
+        if position_feedback_ramp is not None:
+            results["position_feedback_ramp_m"] = demo.reference_manager.position_feedback_ramp
         if periodic_velocity_feedback is not None:
             results["periodic_velocity_feedback"] = demo.reference_manager.periodic_velocity_feedback
         results.update(periodic_feedback=demo.reference_manager.periodic_feedback,
