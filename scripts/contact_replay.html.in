@@ -253,7 +253,7 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const tubeAxis = {tubeX:0,tubeY:1,tubeZ:2};
-const unit = {pairSum:"N·m", pairDiff:"N·m", tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
+const unit = {clearance:"mrad", pairSum:"N·m", pairDiff:"N·m", tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
   angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹", residual:"mm", jump:"µm"};
 // Only recorded samples are available when a long replay is decimated.
 if (runs.some(run=>run.report.scheduled_ticks!=null)) {
@@ -274,7 +274,7 @@ if (runs.some(run=>run.report.scheduled_ticks!=null)) {
 {
   for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
       ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","质心响应速率"],
-      ["pairSum","力矩变化和"],["pairDiff","力矩变化差"],
+      ["clearance","关节限位余量"],["pairSum","力矩变化和"],["pairDiff","力矩变化差"],
       ["tubeX","滤波质心 X"],["tubeY","滤波质心 Y"],["tubeZ","滤波质心 Z"],
       ["residual","规划前水平误差"],["jump","重规划位置修正"]]) {
     if (!runs.some(r=>r.report.peak_steps?.[field]!=null)) continue;
@@ -618,6 +618,8 @@ function draw() {
   else if (rate!=null) extra.push(rate+" s⁻¹");
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
+  if (r.joint_limit_margins_rad) for (const [name,value] of Object.entries(r.joint_limit_margins_rad))
+    extra.push(jointName(name)+" 规划限位内缩 "+Number((1000*value).toFixed(4))+" mrad");
   if (r.joint_step_pairs) for (const [i,j,rho] of r.joint_step_pairs)
     extra.push(jointName(i)+" / "+jointName(j)+" 力矩变化耦合 "+rho);
   if (r.joint_step_weights) extra.push("单独设置 "+Object.keys(r.joint_step_weights).length+
@@ -630,6 +632,7 @@ function draw() {
   else if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
   if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · "+
     (r.com_kalman_alpha!=null ? "卡尔曼 α "+r.com_kalman_alpha : r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));
+  if (r.position_feedback_curve==="smoothstep") extra.push("三次平滑位置反馈增益");
   if (r.position_feedback_curve==="quadratic") extra.push("二次位置反馈增益");
   if (r.position_feedback_ramp_m!=null) extra.push("水平误差达到 "+r.position_feedback_ramp_m*1000+" mm 时使用最大位置反馈");
   if (f.refresh!=null) {
@@ -686,9 +689,9 @@ function draw() {
     (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
   $("hint").title=joint;
   $("peak").disabled=!r.peak_steps || r.peak_steps[key]==null;
-  $("peak").textContent=key==="tracking"?"定位最低速率":"定位峰值";
+  $("peak").textContent=key==="tracking"?"定位最低速率":key==="clearance"?"定位最小余量":"定位峰值";
   $("peak").title=$("peak").disabled ? "" :
-    (key==="tracking"?"回放采样最低速率位于 ":"绝对值峰值位于 ")+seconds(r.peak_steps[key])+" s";
+    (key==="tracking"?"回放采样最低速率位于 ":key==="clearance"?"距物理限位最近的已执行步位于 ":"绝对值峰值位于 ")+seconds(r.peak_steps[key])+" s";
   robot(f,pushing); chart(f,stale);
 }
 function pause() {

@@ -53,6 +53,7 @@ def summarize(rows, baseline, candidate):
     for name, group in groups.items():
         stopped, excesses, over = [], [], []
         checked = 0
+        clearances = []
         tightest = {}
         axis_bounds = {}
         unlabeled = set()
@@ -79,6 +80,8 @@ def summarize(rows, baseline, candidate):
                 for axis, peak in zip("xyz", row[field]):
                     if axis not in axes or peak > axes[axis]["peak"]:
                         axes[axis] = dict(case=case, peak=peak, limit=limit, margin=limit-peak)
+            if "min_joint_clearance_rad" in row and "closest_joint" in row:
+                clearances.append((row["min_joint_clearance_rad"], case, row["closest_joint"]))
             if excess:
                 excesses.append(dict(case=case, metrics=excess))
             else:
@@ -90,7 +93,14 @@ def summarize(rows, baseline, candidate):
         for metric in unlabeled:
             axis_bounds.pop(metric, None)
         completed = len(group)-len(stopped)
-        profiles[name] = dict(completed=completed, within_bounds=completed-len(excesses),
+        closest = None
+        if completed and len(clearances) == completed:
+            distance, case, joint = min(clearances)
+            closest = dict(case=case, joint=joint, clearance_rad=distance)
+        # Never count a missing speed budget as a successful check.
+        both = len(passed[name].difference(over)) if checked == completed else None
+        profiles[name] = dict(closest_limit=closest, within_bounds_and_rate_budget=both,
+                              completed=completed, within_bounds=completed-len(excesses),
                               stopped=stopped, excesses=excesses, tightest_bounds=tightest,
                               axis_bounds_mm=axis_bounds,
                               rate_budget_checked=checked, rate_budget_exceeded=over)

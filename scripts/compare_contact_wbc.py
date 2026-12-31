@@ -192,7 +192,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
           early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None,
           propagate_after=None, stabilization_rate=None, joint_radii=(), tracking_schedule=None,
-          resume_delay=0, joint_step_weights=(), joint_step_pairs=(), trace_pair=None):
+          resume_delay=0, joint_step_weights=(), joint_step_pairs=(), trace_pair=None, joint_limit_margins=()):
     if tracking_schedule is not None and (backend == "weighted" or not callable(tracking_schedule)):
         raise ValueError("tracking_schedule requires a callable and a bounded controller")
     if type(resume_delay) is not int or resume_delay < 0 or (resume_delay and propagate_after is None):
@@ -276,6 +276,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         if len(trace_pair) != 2 or trace_pair[0] == trace_pair[1] or any(k not in joint_names for k in trace_pair):
             raise ValueError("trace_pair requires two distinct actuated joint names")
         pair_indices = tuple(joint_names.index(k) for k in trace_pair)
+    limit_margin = None
+    if joint_limit_margins:
+        if backend == "weighted":
+            raise ValueError("joint_limit_margins requires a bounded controller")
+        limit_margin = _joint_values(joint_names, 0., joint_limit_margins)
     planning_radius = posture_radius
     if joint_radii:
         if posture_radius is None or backend == "weighted":
@@ -329,6 +334,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                        com_reference_alpha=com_reference_alpha, com_reference_kernel=com_reference_kernel)
                   if backend == "tube" else {})
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=planning_radius,
+                          joint_limit_margin=limit_margin,
                           posture_rate=posture_rate, posture_decay_rate=posture_decay_rate,
                           joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
@@ -407,6 +413,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if limit_margin is not None:
+        results["joint_limit_margins_rad"] = {k: float(v) for k, v in joint_limit_margins}
     if backend != "weighted" and torque_curvature_weight:
         results["torque_curvature_weight"] = torque_curvature_weight
     if backend != "weighted" and posture_decay_rate is not None:
@@ -453,6 +461,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     projected = 0
     stride = (steps+3199)//3200
     peak_steps, peak_frames = {}, {}
+    joint_low = robot.model.lowerPositionLimit[7:]
+    joint_high = robot.model.upperPositionLimit[7:]
+    min_clearance = np.inf
     trace_packets = frames is not None and hasattr(encoder_filter, "age_steps")
     max_age = max_reserve = -1.
     packet_data = {}
@@ -494,6 +505,18 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 ("torque", effort, torque), ("motion", excursion, motion),
                 ("error", error, peak_error), ("shift", lateral, shift)
             ) if value > high or plant.steps == 1]
+            # Check accepted plant states, independent of the planner's
+            # optional inset, measured angles and nominal posture band.
+            distance = np.minimum(state.q[7:]-joint_low, joint_high-state.q[7:])
+            closest = int(distance.argmin())
+            clearance = float(distance[closest])
+            if clearance < min_clearance:
+                min_clearance = clearance
+                results["min_joint_clearance_rad"] = clearance
+                results["closest_joint"] = joint_names[closest]
+                peaks.append("clearance")
+            if frames is not None:
+                packet_data.update(clearance=round(clearance*1000., 8), clearanceJoint=closest)
             change = curvature = None
             if last_torque is not None:
                 step = result.command.torque-last_torque
@@ -685,7 +708,7 @@ if __name__ == "__main__":
                         help="fraction of measured position and velocity error at periodic MPC updates")
     parser.add_argument("--position-feedback-ramp", type=float,
                         help="horizontal position error in m at which MPC position feedback saturates")
-    parser.add_argument("--position-feedback-curve", choices=("linear", "quadratic"), default="linear",
+    parser.add_argument("--position-feedback-curve", choices=("linear", "quadratic", "smoothstep"), default="linear",
                         help="MPC position gain as a function of the capped error fraction")
     parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--amplitude", type=float, default=.035)
@@ -697,6 +720,8 @@ if __name__ == "__main__":
                         help="push onset in seconds on the 5 ms grid of each 8 s period")
     parser.add_argument("--budget", nargs=3, type=float, default=(0., 5., 0.),
                         help="absolute world-axis force bounds in N for all except weighted")
+    parser.add_argument("--joint-limit-margin", dest="joint_limit_margins", nargs=2, action="append",
+                        metavar=("JOINT", "RAD"), help="inset both model position limits by joint, repeatable")
     parser.add_argument("--posture-radius", type=float,
                         help="maximum joint change in rad for all except weighted")
     parser.add_argument("--posture-rate", type=float,
@@ -756,11 +781,13 @@ if __name__ == "__main__":
         options["com_radius"] = axis_radii
     selected = options.pop("backend")
     if options["position_feedback_curve"] != "linear" and options["position_feedback_ramp"] is None:
-        parser.error("quadratic feedback requires --position-feedback-ramp")
+        parser.error("nonlinear feedback requires --position-feedback-ramp")
     if options["position_feedback_ramp"] is not None and options["reference"] != "mpc":
         parser.error("--position-feedback-ramp requires --reference mpc")
     if selected == "weighted" and (options["joint_step_weights"] or options["joint_step_pairs"]):
         parser.error("joint torque change costs require a bounded controller")
+    if selected == "weighted" and options["joint_limit_margins"]:
+        parser.error("--joint-limit-margin requires a bounded controller")
     html = options.pop("html")
     if html is not None and options["joint_step_pairs"]:
         options["trace_pair"] = options["joint_step_pairs"][0][:2]
@@ -768,7 +795,9 @@ if __name__ == "__main__":
     for name in (CONTROLLERS if selected == "all" else (selected,)):
         frames = [] if html is not None else None
         # The weighted baseline has no torque-difference cost.
-        config = dict(options, joint_step_weights=(), joint_step_pairs=()) if name == "weighted" else options
+        config = options
+        if name == "weighted":
+            config = dict(options, joint_step_weights=(), joint_step_pairs=(), joint_limit_margins=())
         report = trial(name, **config, frames=frames)
         print(json.dumps(report, allow_nan=False), flush=True)
         if frames is not None:

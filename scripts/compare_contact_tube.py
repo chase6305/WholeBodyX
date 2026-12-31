@@ -47,6 +47,7 @@ class Profile:
     age_tracking: bool = False
     posture_radius: float = .35
     joint_radii: tuple = ()
+    joint_limit_margins: tuple = ()
     propagate_after: int | None = None
     stabilization_rate: float | None = None
     bias_limit: float | None = None
@@ -296,7 +297,24 @@ PAIR_PROFILES["shoulder337"] = replace(
     joint_radii=tuple((name, .337 if name.endswith("shoulder_roll_joint") else radius)
                       for name, radius in _ROLL50.joint_radii),
 )
+# Keep the full nominal shoulder band on the side far from the
+# mechanical stop. Only the model limits are inset by 3 mrad.
+_EDGE = replace(PAIR_PROFILES["roll260"], resume_delay=20, joint_limit_margins=(
+    ("left_shoulder_roll_joint", .003), ("right_shoulder_roll_joint", .003),
+))
+_BIAS60 = replace(_EDGE, bias_limit=.006)
+LIMIT_PROFILES = {
+    "shoulder337": PAIR_PROFILES["shoulder337"],
+    "edge3": _EDGE,
+    "bias60": _BIAS60,
+    "s340": replace(_BIAS60, feedback_curve="smoothstep", feedback_ramp=.0034),
+    "s380": replace(_BIAS60, feedback_curve="smoothstep", feedback_ramp=.0038),
+    "s420": replace(_BIAS60, feedback_curve="smoothstep", feedback_ramp=.0042),
+}
 RECOVERY_PROFILES = {
+    "limit_random": LIMIT_PROFILES,
+    "limit_check": LIMIT_PROFILES,
+    "limit_validation": LIMIT_PROFILES,
     "pair_validation": PAIR_PROFILES,
     "pair_holdout": PAIR_PROFILES,
     "pair_random": PAIR_PROFILES,
@@ -321,6 +339,9 @@ RECOVERY_PROFILES = {
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "limit_validation": (44, 326203, 877397),
+    "limit_check": (43, 227377, 653281),
+    "limit_random": (42, 765229, 302723),
     "pair_validation": (41, 657163, 536311),
     "pair_holdout": (40, 240349, 474089),
     "pair_check": (39, 347929, 951413),
@@ -491,6 +512,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         # extra trials to the default reserve studies.
         if selected is not None and (profiles is RESERVE_TIMING or profiles is AXIS_PROFILES):
             profiles = {**profiles, **AXIS_PROFILES, **PAIR_PROFILES}
+        if selected is not None and (profiles is PAIR_PROFILES or recovery == "axis_check"):
+            profiles = {**profiles, **LIMIT_PROFILES}
         sensors, study = 100, "recovery_"+recovery
         jitter, loss_block = True, None if recovery == "jitter" else 160
     elif outage is not None:
@@ -567,14 +590,14 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     phased = recovery in (
         "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
         "reserve_timing", "reserve_validation", "reserve_guard", "axis_check", "axis_validation",
-        "axis_holdout", "pair_check",
+        "axis_holdout", "pair_check", "limit_check",
     )
     if phased:
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
     restart_spike = recovery in ("restart", "reserve_random", "axis_random", "pair_random", "pair_holdout",
-                                 "pair_validation") or phased
+                                 "pair_validation", "limit_random", "limit_validation") or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -612,7 +635,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         frames = [] if html is not None else None
         # Match the fraction of a fixed position error left after 100 ms.
         feedback = .1 if config.period == .1 else 1.-.9**(config.period/.1)
-        # Both curves share the same saturated gain.
+        # All curves share the same saturated gain.
         if config.feedback_ramp is not None:
             feedback *= 2.
         encoder = None
@@ -645,6 +668,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             com_tracking_rate=config.tracking_rate,
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=config.posture_radius,
             posture_rate=8., reserve_schedule=reserve_schedule, joint_radii=config.joint_radii,
+            joint_limit_margins=config.joint_limit_margins,
             propagate_after=config.propagate_after, stabilization_rate=config.stabilization_rate,
             tracking_schedule=tracking_schedule, resume_delay=config.resume_delay,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],

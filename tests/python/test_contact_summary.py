@@ -154,3 +154,21 @@ def test_joint_step_means_pair_by_name_over_common_completions():
         summarize(rows, "a", "b")
     del rows[1]["rms_joint_torque_change_Nm"]
     assert summarize(rows, "a", "b")["paired_joint_changes_Nm"] == {}
+
+
+def test_clearance_and_joint_acceptance_ignore_stops_and_flag_incomplete_legacy_data():
+    def record(profile, case, clearance, **kw):
+        return sample(profile, case, min_joint_clearance_rad=clearance, closest_joint="shoulder",
+                      joint_velocity_error_rad_s=.018, peak_measured_velocity_error_rad_s=.017, **kw)
+
+    rows = [record("a", 1, .003), record("a", 2, .001), record("a", 3, 0., status="stopped"),
+            record("b", 1, .002), sample("b", 2), sample("b", 3)]
+    rows[1]["peak_measured_velocity_error_rad_s"] = .019
+    profiles = summarize(rows, "a", "b")["profiles"]
+    assert profiles["a"]["closest_limit"] == dict(case=2, joint="shoulder", clearance_rad=.001)
+    assert profiles["a"]["within_bounds"] == 2
+    assert profiles["a"]["within_bounds_and_rate_budget"] == 1
+    assert profiles["b"]["closest_limit"] is None
+    assert profiles["b"]["within_bounds_and_rate_budget"] is None
+    rows[1]["max_torque_change_Nm"] = .6
+    assert summarize(rows, "a", "b")["profiles"]["a"]["within_bounds_and_rate_budget"] == 1

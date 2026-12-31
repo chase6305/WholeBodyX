@@ -455,6 +455,9 @@ class RobustContactWBC(ContactWBC):
     None only tightens the braking bounds. The optional posture_radius
     limits excursions around the initial joint positions. Set posture_rate
     in 1/s to damp motion as joints approach these or the physical limits.
+    Optional joint_limit_margin is a nonnegative scalar or actuator vector
+    in joint position units. It shrinks the model position interval before
+    intersecting with the nominal posture band. The initial pose must fit.
     A scalar applies to all actuators. A vector uses model actuator order.
     posture_decay_rate optionally sets a common contraction rate for the
     filtered joint errors without changing their velocity envelopes. It
@@ -497,7 +500,7 @@ class RobustContactWBC(ContactWBC):
 
     def __init__(self, dynamics, initial, friction=.6, *, force_basis=None,
                  posture_radius=None, posture_rate=None,
-                 posture_decay_rate=None, joint_velocity_error=None,
+                 posture_decay_rate=None, joint_velocity_error=None, joint_limit_margin=None,
                  torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
                  torque_step_pairs=(),
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
@@ -514,6 +517,15 @@ class RobustContactWBC(ContactWBC):
         self._force_basis = force_basis
         self._posture_radius = (None if posture_radius is None else
                                 _radius(posture_radius, dynamics.na, "posture_radius"))
+        self._joint_limit_margin = None
+        if joint_limit_margin is not None:
+            margin = _radius(joint_limit_margin, dynamics.na, "joint_limit_margin")
+            model = dynamics.model
+            if (not np.isfinite(margin).all()
+                    or np.any(initial.q[7:] < model.lowerPositionLimit[7:]+margin)
+                    or np.any(initial.q[7:] > model.upperPositionLimit[7:]-margin)):
+                raise ValueError("joint_limit_margin must be finite and leave room for the initial pose")
+            self._joint_limit_margin = margin
         self._posture_gains = _GainCache("posture_rate")
         self._tracking_gains = _GainCache("com_tracking_rate")
         self._posture_rate = (None if posture_rate is None else
@@ -590,6 +602,7 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight = property(lambda self: self._torque_step_weight)
     torque_curvature_weight = property(lambda self: self._torque_curvature_weight)
     force_basis = property(lambda self: self._force_basis)
+    joint_limit_margin = property(lambda self: self._joint_limit_margin)
     posture_radius = property(lambda self: self._posture_radius)
     joint_velocity_error = property(lambda self: self._joint_velocity_error)
     posture_rate = property(lambda self: self._posture_rate)
@@ -689,6 +702,9 @@ class RobustContactWBC(ContactWBC):
         q = state.q[7:]
         v_min, v_max = velocity_bounds
         low, high = model.lowerPositionLimit[7:], model.upperPositionLimit[7:]
+        if self.joint_limit_margin is not None:
+            low = low+self.joint_limit_margin
+            high = high-self.joint_limit_margin
         if self.posture_radius is not None:
             low = np.maximum(low, self.nominal[7:]-self.posture_radius)
             high = np.minimum(high, self.nominal[7:]+self.posture_radius)
@@ -857,7 +873,7 @@ class TubeContactWBC(RobustContactWBC):
 
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8., com_decay_rate=None,
                  force_basis=None, posture_radius=None, posture_rate=None,
-                 posture_decay_rate=None, joint_velocity_error=None,
+                 posture_decay_rate=None, joint_velocity_error=None, joint_limit_margin=None,
                  torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
                  torque_step_pairs=(),
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
@@ -865,6 +881,7 @@ class TubeContactWBC(RobustContactWBC):
                  projection_solver="python", com_reference_alpha=1., com_reference_kernel=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
+                         joint_limit_margin=joint_limit_margin,
                          posture_decay_rate=posture_decay_rate, joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          torque_curvature_weight=torque_curvature_weight, torque_step_pairs=torque_step_pairs,

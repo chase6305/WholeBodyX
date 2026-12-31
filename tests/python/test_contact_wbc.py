@@ -402,6 +402,10 @@ def test_contact_replay_preserves_measured_frames_and_failure_prefix(tmp_path):
                            ("error", "com_peak_mm")):
         peak = frames[result["peak_steps"][field]]
         assert peak[field] == pytest.approx(result[summary], abs=.000051)
+    closest = frames[result["peak_steps"]["clearance"]]
+    assert closest["clearance"] == min(f["clearance"] for f in frames[1:])
+    assert closest["clearance"] == pytest.approx(1000*result["min_joint_clearance_rad"], abs=5.1e-9)
+    assert result["joint_names"][closest["clearanceJoint"]] == result["closest_joint"]
     for index in frames[-1]["joints"]:
         assert result["joint_names"][index].endswith("_joint")
 
@@ -2577,6 +2581,7 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
         "--com-axis-radii", ".00398", ".00398", ".00395",
         "--torque-step-weight", "2", "--joint-step-weight", "left_ankle_joint", "1.5",
         "--joint-step-pair", "left_hip_roll_joint", "right_hip_roll_joint", "-0.5",
+        "--joint-limit-margin", "right_shoulder_roll_joint", "0.003",
         "--html", str(tmp_path / "pair.html"),
     ])
     monkeypatch.setattr(sys, "path", sys.path.copy())
@@ -2586,6 +2591,8 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     assert all(r["position_feedback_curve"] == "quadratic" for r in rows)
     assert "joint_step_weights" not in rows[0]
     assert "joint_step_pairs" not in rows[0]
+    assert "joint_limit_margins_rad" not in rows[0]
+    assert all(r["joint_limit_margins_rad"] == {"right_shoulder_roll_joint": .003} for r in rows[1:])
     assert all(r["trace_pair"] == ["left_hip_roll_joint", "right_hip_roll_joint"] for r in rows)
     assert all({"pairSum", "pairDiff"} <= r["peak_steps"].keys() for r in rows)
     assert all(r["joint_step_pairs"] == [["left_hip_roll_joint", "right_hip_roll_joint", -.5]]
@@ -2748,3 +2755,88 @@ def test_shoulder_profile_tightens_only_roll_radii_and_delays_reacquisition(monk
                                               left_shoulder_roll_joint=.337, right_shoulder_roll_joint=.337)
     assert guard["joint_step_pairs"] == base["joint_step_pairs"]
     assert guard["posture_radius"] == base["posture_radius"] == .35
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+@pytest.mark.parametrize("rate", [None, 8.])
+def test_joint_limit_margin_respects_asymmetric_model_limits_and_posture_band(stance, kind, rate):
+    robot, initial = stance
+    model = robot.model
+    idx = [model.joints[model.getJointId(f"{side}_shoulder_roll_joint")].idx_v-6
+           for side in ("left", "right")]
+    left, right = idx
+    margin = np.zeros(robot.na)
+    margin[idx] = .003
+    opts = dict(posture_radius=.347, posture_rate=rate)
+    if kind is TubeContactWBC:
+        opts["com_radius"] = .04
+    nominal = kind(robot, initial, **opts)
+    guarded = kind(robot, initial, joint_limit_margin=margin, **opts)
+    margin[:] = 0.
+    guarded.reset()
+    with pytest.raises(ValueError):
+        guarded.joint_limit_margin.setflags(write=True)
+    assert guarded.joint_limit_margin[left] == .003
+    start = guarded._bounds_start+6
+    # At the near physical stops only the inward-facing endpoints move.
+    q = initial.q.copy()
+    q[7+left], q[7+right] = -.3369, .3369
+    state = DynamicsState(q, initial.v)
+    target = robot.terms(state).com
+    a = nominal.formulate(state, target).problem
+    b = guarded.formulate(state, target).problem
+    assert np.flatnonzero(a.lower != b.lower).tolist() == [start+left]
+    assert np.flatnonzero(a.upper != b.upper).tolist() == [start+right]
+    assert a.lower[start+left] < b.lower[start+left]
+    assert a.upper[start+right] > b.upper[start+right]
+    if rate is None:
+        assert b.lower[start+left] == pytest.approx(-4.)
+        assert b.upper[start+right] == pytest.approx(4.)
+    q[7+left], q[7+right] = .3469, -.3469
+    state = DynamicsState(q, initial.v)
+    target = robot.terms(state).com
+    a = nominal.formulate(state, target).problem
+    b = guarded.formulate(state, target).problem
+    for field in ("lower", "upper"):
+        np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+
+
+def test_joint_limit_margin_validation_and_zero_equivalence(stance):
+    robot, state = stance
+    for bad in (True, -1., np.nan, np.inf, 1j, np.zeros(robot.na+1), .341):
+        with pytest.raises(ValueError, match="joint_limit_margin"):
+            RobustContactWBC(robot, state, joint_limit_margin=bad)
+    target = robot.terms(state).com
+    a = RobustContactWBC(robot, state).formulate(state, target).problem
+    b = RobustContactWBC(robot, state, joint_limit_margin=0.).formulate(state, target).problem
+    for field in ("lower", "upper", "constraint", "gradient", "hessian"):
+        np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+
+
+@pytest.mark.parametrize("mode,offset,fixed", [
+    ("limit_random", 4032, False), ("limit_check", 4128, True), ("limit_validation", 4224, False),
+    ("pair_holdout", 3840, False), ("axis_check", 3360, True),
+])
+def test_limit_profiles_share_inputs_and_keep_the_physical_model_unchanged(mode, offset, fixed, monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    names = ["shoulder337", "edge3", "bias60", "s340", "s380", "s420"]
+    rows = list(study.compare(74, cycles=2, recovery=mode, selected=names))
+    assert [r["profile"] for r in rows] == names
+    assert all(r["case"] == offset+74 and ("loss_start_step" in r) == fixed for r in rows)
+    assert calls[0]["joint_limit_margins"] == ()
+    assert dict(calls[0]["joint_radii"])["right_shoulder_roll_joint"] == .337
+    for c in calls[1:]:
+        assert dict(c["joint_radii"])["right_shoulder_roll_joint"] == .347
+        assert dict(c["joint_limit_margins"]) == dict(left_shoulder_roll_joint=.003,
+                                                      right_shoulder_roll_joint=.003)
+        assert c["joint_velocity_error"] == .018
+        assert c["resume_delay"] == 20
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+        np.testing.assert_array_equal(c["joint_velocity_noise"], calls[0]["joint_velocity_noise"])
+        np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
+    assert [r["bias_limit_rad_s"] for r in rows] == [.009]*2+[.006]*4
+    assert [c["position_feedback_curve"] for c in calls] == ["quadratic"]*3+["smoothstep"]*3
+    assert [c["position_feedback_ramp"] for c in calls] == [.0026]*3+[.0034, .0038, .0042]

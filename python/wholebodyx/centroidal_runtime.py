@@ -62,6 +62,7 @@ class CoMReferenceManager:
     horizontal error increases from zero to that distance. The default
     position_feedback_curve="linear" uses the capped error fraction.
     "quadratic" squares this fraction, attenuating small corrections.
+    "smoothstep" uses the cubic u²(3−2u) with zero slope at both ends.
     The velocity gain is independent. Early updates apply elapsed-time
     scaling after the ramp. Recovery still uses the measured state.
 
@@ -113,10 +114,11 @@ class CoMReferenceManager:
             if ramp.ndim or ramp.dtype.kind not in "iuf" or not 0. < float(ramp) <= self.tracking_tolerance:
                 raise ValueError("position_feedback_ramp must be positive and within tracking_tolerance")
             position_feedback_ramp = float(ramp)
-        if not isinstance(position_feedback_curve, str) or position_feedback_curve not in ("linear", "quadratic"):
-            raise ValueError("position_feedback_curve must be linear or quadratic")
+        if not isinstance(position_feedback_curve, str) or position_feedback_curve not in (
+                "linear", "quadratic", "smoothstep"):
+            raise ValueError("position_feedback_curve must be linear, quadratic or smoothstep")
         if position_feedback_curve != "linear" and position_feedback_ramp is None:
-            raise ValueError("quadratic position_feedback_curve requires position_feedback_ramp")
+            raise ValueError("nonlinear position_feedback_curve requires position_feedback_ramp")
         self._position_feedback_curve = position_feedback_curve
         self._position_feedback_ramp = position_feedback_ramp
         self._periodic_feedback = _feedback(periodic_feedback, "periodic_feedback")
@@ -169,7 +171,11 @@ class CoMReferenceManager:
         gain = self.periodic_feedback
         if ramp is not None:
             scale = min(float(np.max(np.abs(dp))), ramp) / ramp
-            gain *= scale*scale if self.position_feedback_curve == "quadratic" else scale
+            if self.position_feedback_curve == "quadratic":
+                scale *= scale
+            elif self.position_feedback_curve == "smoothstep":
+                scale = scale*scale*(3.-2.*scale)
+            gain *= scale
         return CoMState(
             np.r_[position + _elapsed_gain(gain, fraction) * dp, measured.position[2]],
             np.r_[velocity + _elapsed_gain(self.periodic_velocity_feedback, fraction) * dv, measured.velocity[2]],
