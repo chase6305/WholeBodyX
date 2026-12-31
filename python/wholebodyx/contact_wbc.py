@@ -499,8 +499,7 @@ class RobustContactWBC(ContactWBC):
             self._com_bias_limit = _radius(com_bias_limit, 3, "com_bias_limit")
             if not np.isfinite(self._com_bias_limit).all():
                 raise ValueError("com_bias_limit must be finite")
-        self._com_tracking_rate = (None if com_tracking_rate is None
-                                   else _rate(com_tracking_rate, "com_tracking_rate"))
+        self.com_tracking_rate = com_tracking_rate
         self._com_observer_gain = (None if com_observer_gain is None
                                    else _rate(com_observer_gain, "com_observer_gain"))
         self._com_kalman_alpha = (None if com_kalman_alpha is None
@@ -516,7 +515,6 @@ class RobustContactWBC(ContactWBC):
 
     projection_solver = property(lambda self: self._projection_solver)
     projection_start = property(lambda self: self._projection_start)
-    com_tracking_rate = property(lambda self: self._com_tracking_rate)
     com_kalman_alpha = property(lambda self: self._com_kalman_alpha)
     com_observer_gain = property(lambda self: self._com_observer_gain)
     com_bias_alpha = property(lambda self: self._com_bias_alpha)
@@ -553,6 +551,20 @@ class RobustContactWBC(ContactWBC):
                 float(state.stamp) + float(dt), float(dt),
                 position + dt*(velocity + .5*dt*actual), velocity + dt*actual, bias
             )
+
+    @property
+    def com_tracking_rate(self):
+        """Soft CoM tracking rate in inverse seconds, or None for the default gains.
+
+        Assign between steps to schedule the soft response without clearing
+        the observer or command history. As at construction, rate * dt must
+        not exceed two at formulation time. Hard bounds are unchanged.
+        """
+        return self._com_tracking_rate
+
+    @com_tracking_rate.setter
+    def com_tracking_rate(self, value):
+        self._com_tracking_rate = None if value is None else _rate(value, "com_tracking_rate")
 
     def _com_task_gains(self, dt):
         if self.com_tracking_rate is None:

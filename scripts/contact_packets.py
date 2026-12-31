@@ -105,3 +105,26 @@ class AgeReserve:
         reserve = .045 + .015*(self.level/20)
         self.peak_reserve = max(self.peak_reserve, reserve)
         return reserve
+
+
+class AgeTrackingRate:
+    """Adjust only the soft CoM response when the newest angle is stale.
+
+    At 200 Hz, decrease the rate from 48 to 44 over 200 ms after the
+    usual 50 ms delay, and restore it over 400 ms once packets return.
+    A late packet older than the freshest sample cannot change its timestamp.
+    """
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.level = 0
+        self.active_ticks = 0
+        self.minimum = 48.
+
+    def __call__(self):
+        increment = 2 if self.stream.age_steps > MAX_DELAY else -1
+        self.level = min(80, max(0, self.level+increment))
+        rate = 48.-4.*(self.level/80)
+        self.minimum = min(self.minimum, rate)
+        self.active_ticks += int(self.level > 0)
+        return rate

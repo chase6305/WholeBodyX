@@ -294,3 +294,20 @@ def test_reserve_ramp_uses_freshest_arrived_angle_and_recovers_gradually():
     assert values[32:36] == [.06]*4
     np.testing.assert_allclose(values[35:56], np.linspace(.06, .045, 21))
     assert reserve.peak_reserve == .06 and reserve.active_ticks == 42
+
+
+def test_tracking_schedule_uses_latest_sample_and_recovers_at_half_speed():
+    from contact_packets import AgeTrackingRate, PacketStream
+
+    stream = PacketStream([0]+[-1]*51+[0]*81, discard_old=False, position_sigma=.0001,
+                          velocity_sigma=.003, correlation_time=.1)
+    schedule = AgeTrackingRate(stream)
+    rates = []
+    for i in range(133):
+        stream.update(sample(.005*i, [0.], [0.]))
+        rates.append(schedule())
+    assert rates[:11] == [48.]*11
+    np.testing.assert_allclose(rates[10:51], np.linspace(48., 44., 41))
+    np.testing.assert_allclose(rates[51:132], np.linspace(44., 48., 81))
+    assert rates[-1] == 48. and schedule.minimum == 44.
+    assert schedule.active_ticks == 120

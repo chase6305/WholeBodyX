@@ -161,7 +161,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           contact_velocity_damping=None, contact_position_damping=None, encoder_filter=None,
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
           early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None,
-          propagate_after=None, stabilization_rate=None, joint_radii=()):
+          propagate_after=None, stabilization_rate=None, joint_radii=(), tracking_schedule=None):
+    if tracking_schedule is not None and (backend == "weighted" or not callable(tracking_schedule)):
+        raise ValueError("tracking_schedule requires a callable and a bounded controller")
     if stabilization_rate is not None and propagate_after is None:
         raise ValueError("stabilization_rate requires propagate_after")
     if propagate_after is not None and encoder_filter is None:
@@ -308,6 +310,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
 
     def desired(state):
         nonlocal requested, position_jump, velocity_jump
+        if tracking_schedule is not None:
+            controller.com_tracking_rate = tracking_schedule()
         if reserve_schedule is not None:
             # The current packets have already been delivered by driver.read().
             reserve = reserve_schedule()
@@ -454,6 +458,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 age = encoder_filter.age_steps*dt*1000.
                 reserve = 100.*controller.contact_reserve
                 packet_data = dict(age=round(age, 6), reserve=round(reserve, 6))
+                if tracking_schedule is not None:
+                    packet_data["tracking"] = controller.com_tracking_rate
                 # Sensor errors belong to the observation that produced
                 # this command. The posture is evaluated after the step.
                 for field, values, scale in (("angleError", driver.angle_error, 1e3),

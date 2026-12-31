@@ -10,7 +10,7 @@ import numpy as np
 
 from wholebodyx import JointEncoderFilter
 
-from contact_packets import (LOSS_BLOCKS, MAX_DELAY, AgeReserve, PacketStream,
+from contact_packets import (LOSS_BLOCKS, MAX_DELAY, AgeReserve, AgeTrackingRate, PacketStream,
                              fixed_loss_schedule, packet_schedule)
 from compare_contact_noise import scenario
 from compare_contact_rates import KNEES
@@ -40,6 +40,7 @@ class Profile:
     joint_rates: tuple = KNEES
     position_stride: int = 1
     age_reserve: bool = False
+    age_tracking: bool = False
     posture_radius: float = .35
     joint_radii: tuple = ()
     propagate_after: int | None = None
@@ -187,11 +188,13 @@ RECOVERY = {
     "carry44": _CARRY,
     "correct44": replace(_CARRY, stabilization_rate=10.),
     "correct48": replace(_CARRY, stabilization_rate=10., tracking_rate=48.),
+    "scheduled44": replace(_CARRY, stabilization_rate=10., tracking_rate=48., age_tracking=True),
 }
 RECOVERY_SEEDS = {
     "screen": (16, 232393, 823184),
     "repeat": (17, 903191, 298673),
     "fresh": (18, 369253, 625091),
+    "confirm": (19, 541843, 746239),
     "jitter": (18, 369253, 625091),
     "aligned": (18, 369253, 625091),
     "sensitivity": (18, 369253, 625091),
@@ -443,6 +446,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if multirate:
             sensor = _SparsePosition(name, config.position_stride, encoder)
         reserve_schedule = AgeReserve(encoder) if config.age_reserve else None
+        tracking_schedule = AgeTrackingRate(encoder) if config.age_tracking else None
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
@@ -452,6 +456,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=config.posture_radius,
             posture_rate=8., reserve_schedule=reserve_schedule, joint_radii=config.joint_radii,
             propagate_after=config.propagate_after, stabilization_rate=config.stabilization_rate,
+            tracking_schedule=tracking_schedule,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
             torque_curvature_weight=config.torque_curvature_weight,
             torque_step_limit=.5, torque_step_weight=config.torque_step_weight, projection_start="crossed",
@@ -488,6 +493,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             row["loss_start_step"] = start_step
         if outage is not None:
             row["outer_posture_radius_rad"] = .35
+        if tracking_schedule is not None:
+            row.update(scheduled_ticks=tracking_schedule.active_ticks,
+                       minimum_tracking_rate_per_s=tracking_schedule.minimum)
         if reserve_schedule is not None:
             row.update(age_reserve_ticks=reserve_schedule.active_ticks,
                        peak_contact_reserve=reserve_schedule.peak_reserve)

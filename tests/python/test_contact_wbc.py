@@ -2006,18 +2006,22 @@ def test_recovery_studies_isolate_feedback_settings_and_keep_packets_paired(monk
     monkeypatch.setattr(study, "trial", record)
     for mode, case in (("screen", 1538), ("repeat", 1634), ("fresh", 1730), ("jitter", 1730)):
         rows = list(study.compare(2, recovery=mode))
-        assert [r["profile"] for r in rows] == ["window6", "slow44", "carry44", "correct44", "correct48"]
+        assert [r["profile"] for r in rows] == [
+            "window6", "slow44", "carry44", "correct44", "correct48", "scheduled44"
+        ]
         assert all(r["study"] == "recovery_"+mode and r["case"] == case for r in rows)
         assert all(("loss_block_steps" in r) == (mode != "jitter") for r in rows)
-        batch = calls[-5:]
+        batch = calls[-6:]
         for c in batch:
             np.testing.assert_array_equal(c["encoder_filter"].schedule, batch[0]["encoder_filter"].schedule)
             assert c["torque_step_limit"] == .5 and c["posture_radius"] == .35
-        assert [c["com_tracking_rate"] for c in batch] == [48., 44., 44., 44., 48.]
-        assert [c["stabilization_rate"] for c in batch] == [None, None, None, 10., 10.]
-        assert [c["propagate_after"] for c in batch] == [None, None, 10, 10, 10]
-        assert [len(c["joint_radii"]) for c in batch] == [0, 0, 9, 9, 9]
-    assert not np.array_equal(calls[-6]["encoder_filter"].schedule, calls[-1]["encoder_filter"].schedule)
+        assert [c["com_tracking_rate"] for c in batch] == [48., 44., 44., 44., 48., 48.]
+        assert [c["stabilization_rate"] for c in batch] == [None, None, None, 10., 10., 10.]
+        assert [c["propagate_after"] for c in batch] == [None, None, 10, 10, 10, 10]
+        assert [len(c["joint_radii"]) for c in batch] == [0, 0, 9, 9, 9, 9]
+        assert all(c["tracking_schedule"] is None for c in batch[:-1])
+        assert batch[-1]["tracking_schedule"].stream is batch[-1]["encoder_filter"]
+    assert not np.array_equal(calls[-7]["encoder_filter"].schedule, calls[-1]["encoder_filter"].schedule)
     list(study.compare(2, recovery="sensitivity"))
     assert [c["stabilization_rate"] for c in calls[-3:]] == [8., 10., 12.]
     with pytest.raises(ValueError, match="only one"):
@@ -2072,3 +2076,25 @@ def test_aligned_outages_repeat_without_changing_arrival_delays(monkeypatch):
     for start in (0, 1441, True, 1.):
         with pytest.raises(ValueError, match="start_step"):
             fixed_loss_schedule(1600, 1, 160, start_step=start)
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_tracking_rate_can_change_without_resetting_torque_history(stance, kind):
+    robot, initial = stance
+    extra = dict(com_radius=.01) if kind is TubeContactWBC else {}
+    controller = kind(robot, initial, com_tracking_rate=48., torque_step_limit=.5, **extra)
+    p = robot.terms(initial).com
+    controller.solve(initial, p)
+    target = p + [.001, 0., 0.]
+    before = controller.formulate(initial, target).problem
+    controller.com_tracking_rate = 44.
+    after = controller.formulate(initial, target).problem
+    for key in ("constraint", "lower", "upper", "hessian"):
+        np.testing.assert_array_equal(getattr(before, key), getattr(after, key))
+    assert not np.allclose(before.gradient, after.gradient)
+    for bad in (False, 0., np.nan, [2.]):
+        with pytest.raises(ValueError, match="com_tracking_rate"):
+            controller.com_tracking_rate = bad
+        assert controller.com_tracking_rate == 44.
+    controller.com_tracking_rate = None
+    assert controller.com_tracking_rate is None
