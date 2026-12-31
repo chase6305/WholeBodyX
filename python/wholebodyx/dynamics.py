@@ -171,14 +171,9 @@ class FloatingBaseDynamics:
         com = self.pin.centerOfMass(self.model, self.data, q, v, a)
         return CoMState(com, self.data.vcom[0], self.data.acom[0], state.stamp)
 
-    def terms(self, state):
+    def _contact_motion(self, q, v):
+        """Contact poses, local Jacobian and acceleration drift at a validated state."""
         pin, model, data = self.pin, self.model, self.data
-        q, v = self.validate_state(state)
-        mass = pin.crba(model, data, q).copy()
-        # CRBA writes the upper triangle; reflect it in this owned snapshot.
-        rows, columns = self._mass_lower_rows, self._mass_lower_columns
-        mass[rows, columns] = mass[columns, rows]
-        bias = pin.nonLinearEffects(model, data, q, v).copy()
         pin.computeJointJacobiansTimeVariation(model, data, q, v)
         pin.updateFramePlacements(model, data)
         poses = [data.oMf[f].copy() for f in self.contacts]
@@ -189,6 +184,17 @@ class FloatingBaseDynamics:
                 for f in self.contacts
             ]
         )
+        return poses, contact_jacobian, contact_drift
+
+    def terms(self, state):
+        pin, model, data = self.pin, self.model, self.data
+        q, v = self.validate_state(state)
+        mass = pin.crba(model, data, q).copy()
+        # CRBA writes the upper triangle; reflect it in this owned snapshot.
+        rows, columns = self._mass_lower_rows, self._mass_lower_columns
+        mass[rows, columns] = mass[columns, rows]
+        bias = pin.nonLinearEffects(model, data, q, v).copy()
+        poses, contact_jacobian, contact_drift = self._contact_motion(q, v)
         com = pin.centerOfMass(model, data, q, v, np.zeros(model.nv)).copy()
         com_velocity, com_drift = data.vcom[0].copy(), data.acom[0].copy()
         # The CoM evaluation has already computed kinematics at q.

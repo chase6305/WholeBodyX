@@ -1911,3 +1911,84 @@ def test_packet_replay_aligns_angle_age_and_reserve_with_command(stance):
     assert frames[32]["age"] == 155 and frames[32]["reserve"] == 6.
     assert frames[33]["age"] == 0 and frames[33]["reserve"] == pytest.approx(5.925)
     assert frames[-1]["reserve"] == 4.5
+
+
+def test_contact_tracker_static_path_matches_independent_fits_and_snapshots_anchors(stance):
+    from dataclasses import replace
+    from wholebodyx import (FixedContactTracker, estimate_fixed_contact_position,
+                            estimate_fixed_contact_velocity)
+
+    robot, state = stance
+    anchors = robot.terms(state).contact_poses
+    tracker = FixedContactTracker(robot, anchors, position_damping=.01, velocity_damping=.003)
+    anchors[0].translation[0] += .1
+    anchors = robot.terms(state).contact_poses
+    for k in range(3):
+        q, v = state.q.copy(), state.v.copy()
+        q[7:] += .0002
+        v[6:] -= .002
+        measured = replace(state, q=q, v=v, stamp=.005*k)
+        pose = estimate_fixed_contact_position(robot, measured, anchors, damping=.01)
+        expected = estimate_fixed_contact_velocity(robot, pose, damping=.003)
+        result = tracker.update(measured)
+        np.testing.assert_array_equal(result.q, expected.q)
+        np.testing.assert_array_equal(result.v, expected.v)
+
+
+@pytest.mark.parametrize("rate", [None, 10.])
+def test_contact_tracker_ignores_missing_angles_and_commits_only_valid_updates(stance, rate):
+    from dataclasses import replace
+    from wholebodyx import FixedContactTracker
+
+    robot, state = stance
+    anchors = robot.terms(state).contact_poses
+    args = dict(position_damping=.003, velocity_damping=.003, stabilization_rate=rate)
+    model, reference = (FixedContactTracker(robot, anchors, **args) for _ in range(2))
+    with pytest.raises(ValueError, match="first"):
+        model.update(state, propagate=True)
+    for tracker in (model, reference):
+        tracker.update(state)
+    for stamp in (0., .03):
+        with pytest.raises(ValueError, match="timestamps"):
+            model.update(replace(state, stamp=stamp))
+    with pytest.raises(ValueError, match="boolean"):
+        model.update(state, propagate=1)
+    for k in range(1, 12):
+        q, v = state.q.copy(), state.v.copy()
+        q[0] += .00001*k
+        v[0], v[-1] = .002, .08
+        current = replace(state, stamp=.005*k, q=q, v=v)
+        q[7:] += 2.
+        actual = model.update(replace(current, q=q), propagate=True)
+        expected = reference.update(current, propagate=True)
+        np.testing.assert_array_equal(actual.q, expected.q)
+        np.testing.assert_array_equal(actual.v, expected.v)
+        np.testing.assert_array_equal(actual.q[:7], current.q[:7])
+        np.testing.assert_array_equal(actual.v[:6], current.v[:6])
+        assert actual.q[-1] == pytest.approx(state.q[-1]+.005*(k-.5)*.08)
+    model.reset()
+    with pytest.raises(ValueError, match="first"):
+        model.update(state, propagate=True)
+    fresh = FixedContactTracker(robot, anchors, **args)
+    np.testing.assert_array_equal(model.update(state).q, fresh.update(state).q)
+
+
+def test_fixed_contact_tracker_checks_damping_anchors_and_discrete_stability(stance):
+    from dataclasses import replace
+    from wholebodyx import FixedContactTracker
+
+    robot, state = stance
+    anchors = robot.terms(state).contact_poses
+    args = dict(position_damping=.01, velocity_damping=.003, stabilization_rate=50.)
+    for key in args:
+        for invalid in (0., np.nan, True, [.5]):
+            with pytest.raises(ValueError, match=key):
+                FixedContactTracker(robot, anchors, **{**args, key: invalid})
+    for invalid in (anchors[:1], [None]*len(anchors)):
+        with pytest.raises(ValueError, match="anchor"):
+            FixedContactTracker(robot, invalid, **args)
+    model = FixedContactTracker(robot, anchors, **args)
+    model.update(state)
+    with pytest.raises(ValueError, match="stabilization_rate"):
+        model.update(replace(state, stamp=.02))
+    model.update(replace(state, stamp=.005))

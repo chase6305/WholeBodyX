@@ -77,6 +77,13 @@ def estimate_fixed_contact_position(dynamics, state, anchors, *, damping):
     """
     damping = _rate(damping, "damping")
     jacobian, poses = dynamics.contact_kinematics(state)
+    error = _anchor_error(dynamics, poses, anchors)
+    q = state.q.copy()
+    q[7:] += _joint_correction(jacobian[:, 6:], error, damping)
+    return replace(state, q=q)
+
+
+def _anchor_error(dynamics, poses, anchors):
     if len(anchors) != len(poses):
         raise ValueError("expected one anchor per contact")
     residuals = []
@@ -90,9 +97,7 @@ def estimate_fixed_contact_position(dynamics, state, anchors, *, damping):
     error = np.concatenate(residuals)
     if not np.isfinite(error).all():
         raise ValueError("invalid contact pose residual")
-    q = state.q.copy()
-    q[7:] += _joint_correction(jacobian[:, 6:], error, damping)
-    return replace(state, q=q)
+    return error
 
 
 def _force_basis(value, nv):
