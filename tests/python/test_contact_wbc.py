@@ -2466,3 +2466,77 @@ def test_contact_trial_rejects_invalid_axis_radii(bad):
 
     with pytest.raises(ValueError, match="CoM radius"):
         trial("tube", steps=1, com_radius=bad)
+
+
+@pytest.mark.parametrize("mode, offset", [("axis_random", 3264), ("axis_check", 3360),
+                                          ("reserve_guard", 3168)])
+def test_axis_studies_isolate_vertical_tube_and_mpc_gain(mode, offset, monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    names = ["guard3_70", "z395", "z395_w2", "quad275"]
+    rows = list(study.compare(14, recovery=mode, cycles=2, selected=names))
+    assert [r["profile"] for r in rows] == names
+    assert all(r["case"] == offset+14 for r in rows)
+    assert all(r["restart_spike_steps"] == rows[0]["restart_spike_steps"] for r in rows)
+    assert len(rows[0]["restart_spike_steps"]) == 2
+    assert ("loss_start_step" in rows[0]) == (mode != "axis_random")
+    assert calls[0]["com_radius"] == .00398
+    assert [c["torque_step_weight"] for c in calls] == [1.5, 1.5, 2., 2.]
+    assert [c["position_feedback_curve"] for c in calls] == ["linear"]*3 + ["quadratic"]
+    assert [c["position_feedback_ramp"] for c in calls] == [.003]*3 + [.00275]
+    for c in calls[1:]:
+        assert c["com_radius"] == (.00398, .00398, .00395)
+        assert c["periodic_feedback"] == calls[0]["periodic_feedback"]
+        np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+
+
+def test_contact_trial_distinguishes_quadratic_replans():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    options = dict(steps=4, position_feedback_curve="quadratic", position_feedback_ramp=.00275)
+    row = trial("tube", reference="mpc", **options)
+    assert row["position_feedback_curve"] == "quadratic"
+    assert row["position_feedback_ramp_m"] == .00275
+    with pytest.raises(ValueError, match="mpc reference"):
+        trial("tube", **options)
+
+
+def test_named_step_weights_follow_actuator_order_and_replay_keeps_axis_peaks(monkeypatch):
+    pytest.importorskip("pinocchio")
+    import compare_contact_wbc as demo
+
+    controllers = []
+    def capture(*args, **kwargs):
+        controllers.append(TubeContactWBC(*args, **kwargs))
+        return controllers[-1]
+
+    monkeypatch.setattr(demo, "TubeContactWBC", capture)
+    frames = []
+    row = demo.trial("tube", steps=30, frames=frames, torque_step_weight=2.,
+                     joint_step_weights=[("right_ankle_joint", "1.5"), ("left_elbow_joint", 4.)])
+    assert row["joint_step_weights"] == {"right_ankle_joint": 1.5, "left_elbow_joint": 4.}
+    assert row["torque_step_weight"] == 2.
+    expected = [row["joint_step_weights"].get(k, 2.) for k in row["joint_names"]]
+    np.testing.assert_array_equal(controllers[0].torque_step_weight, expected)
+    for key, peak in zip(("tubeX", "tubeY", "tubeZ"), row["filtered_reference_axis_peak_mm"], strict=True):
+        frame = next(f for f in frames if f["step"] == row["peak_steps"][key])
+        assert frame[key] == max(f[key] for f in frames[1:])
+        assert frame[key] == pytest.approx(peak, abs=5.01e-9)
+    json.dumps(row, allow_nan=False)
+
+
+def test_named_step_weights_reject_ambiguous_and_invalid_overrides():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+
+    name = "left_ankle_joint"
+    for bad in [[("root_joint", 1.)], [(name, 1.)]*2, [(name, -1.)], [(name, np.nan)],
+                [(name, [1.])], [(name, True)]]:
+        with pytest.raises(ValueError):
+            trial("tube", steps=1, joint_step_weights=bad)
+    with pytest.raises(ValueError, match="bounded controller"):
+        trial("weighted", steps=1, joint_step_weights=[(name, 1.)])

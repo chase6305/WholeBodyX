@@ -36,6 +36,7 @@ class Profile:
     sigma_scale: float = 1.
     innovation_limit: float | None = None
     torque_step_weight: float = 3.
+    joint_step_weights: tuple = ()
     torque_curvature_weight: float = 0.
     joint_rates: tuple = KNEES
     position_stride: int = 1
@@ -49,6 +50,7 @@ class Profile:
     stabilization_rate: float | None = None
     bias_limit: float | None = None
     feedback_ramp: float | None = None
+    feedback_curve: str = "linear"
     innovation_cap: float | None = None
     resume_delay: int = 0
 
@@ -249,7 +251,23 @@ RESERVE_TIMING = {
     "ramp3_70": _RAMP3,
     "guard3_70": replace(_RAMP3, joint_radii=tuple((name, .347) for name, _ in UPPER_RADII)),
 }
+_Z395 = replace(RESERVE_TIMING["guard3_70"], radius=(.00398, .00398, .00395))
+_Z395_W2 = replace(_Z395, torque_step_weight=2.)
+_QUAD275 = replace(_Z395_W2, feedback_curve="quadratic", feedback_ramp=.00275)
+_ANKLES = (("left_ankle_joint", 1.5), ("right_ankle_joint", 1.5))
+AXIS_PROFILES = {
+    "guard3_70": RESERVE_TIMING["guard3_70"],
+    "z395": _Z395,
+    "z395_w2": _Z395_W2,
+    "quad275": _QUAD275,
+    "light275": replace(_QUAD275, torque_step_weight=1.5),
+    "ankle275": replace(_QUAD275, joint_step_weights=_ANKLES),
+    "split275": replace(_QUAD275, joint_step_weights=_ANKLES + tuple(
+        (name, 4.) for name, _ in UPPER_RADII)),
+}
 RECOVERY_PROFILES = {
+    "axis_random": AXIS_PROFILES,
+    "axis_check": AXIS_PROFILES,
     "reserve_guard": RESERVE_TIMING,
     "reserve_validation": RESERVE_TIMING,
     "reserve_timing": RESERVE_TIMING,
@@ -266,6 +284,8 @@ RECOVERY_PROFILES = {
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "axis_random": (34, 476801, 915391),
+    "axis_check": (35, 842159, 757811),
     "reserve_guard": (33, 785981, 687101),
     "reserve_validation": (32, 917047, 538777),
     "reserve_random": (31, 241429, 174007),
@@ -424,6 +444,10 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             raise ValueError("unknown recovery dataset")
         block, force_seed, position_seed = RECOVERY_SEEDS[recovery]
         profiles = RECOVERY_PROFILES.get(recovery, RECOVERY)
+        # Allow explicit comparisons on historical inputs without adding
+        # extra trials to the default reserve studies.
+        if selected is not None and profiles is RESERVE_TIMING:
+            profiles = {**profiles, **AXIS_PROFILES}
         sensors, study = 100, "recovery_"+recovery
         jitter, loss_block = True, None if recovery == "jitter" else 160
     elif outage is not None:
@@ -499,13 +523,13 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
     phased = recovery in (
         "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
-        "reserve_timing", "reserve_validation", "reserve_guard",
+        "reserve_timing", "reserve_validation", "reserve_guard", "axis_check",
     )
     if phased:
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
-    restart_spike = recovery in ("restart", "reserve_random") or phased
+    restart_spike = recovery in ("restart", "reserve_random", "axis_random") or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -540,7 +564,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         frames = [] if html is not None else None
         # Match the fraction of a fixed position error left after 100 ms.
         feedback = .1 if config.period == .1 else 1.-.9**(config.period/.1)
-        # With a ramp the original gain applies at half the ramp width.
+        # Both curves share the same saturated gain.
         if config.feedback_ramp is not None:
             feedback *= 2.
         encoder = None
@@ -567,7 +591,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
-            position_feedback_ramp=config.feedback_ramp,
+            position_feedback_ramp=config.feedback_ramp, position_feedback_curve=config.feedback_curve,
             early_replan_error=config.early_error, early_replan_mode=config.early_mode,
             min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
@@ -577,7 +601,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             tracking_schedule=tracking_schedule, resume_delay=config.resume_delay,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
             torque_curvature_weight=config.torque_curvature_weight,
-            torque_step_limit=.5, torque_step_weight=config.torque_step_weight, projection_start="crossed",
+            torque_step_limit=.5, torque_step_weight=config.torque_step_weight,
+            joint_step_weights=config.joint_step_weights, projection_start="crossed",
             projection_solver=projection_solver, contact_reserve=config.reserve,
             joint_velocity_error=None if clean else config.velocity_error,
             encoder_filter=sensor, com_reference_alpha=config.reference_alpha,

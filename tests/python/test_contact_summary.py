@@ -112,3 +112,23 @@ def test_tightest_observed_bounds_keep_excesses_and_ignore_censored_peaks():
         dict(case=3, peak=.351, limit=.35, margin=-.001)
     )
     assert limits["com"] == dict(case=2, peak=1., limit=4., margin=3.)
+
+
+def test_axis_margins_use_outer_limit_and_worst_completed_case_per_axis():
+    rows = [sample(name, case, com_axis_radii_m=[.00398, .00398, .00395],
+                   reference_axis_peak_mm=[.1, 2., 3.], filtered_reference_axis_peak_mm=[.2, 3., 3.96])
+            for case in (3, 2, 1) for name in ("a", "b")]
+    rows[0]["filtered_reference_axis_peak_mm"] = [.1, 4.01, 3.]
+    rows[-2].update(status="stopped", completed_steps=200,
+                    filtered_reference_axis_peak_mm=[5., 5., 5.])
+    profiles = summarize(rows, "a", "b")["profiles"]
+    bounds = profiles["a"]["axis_bounds_mm"]
+    assert bounds["com"]["x"]["case"] == 2
+    assert bounds["filtered_com"]["y"] == pytest.approx(dict(case=3, peak=4.01, limit=4., margin=-.01))
+    assert bounds["filtered_com"]["z"] == pytest.approx(dict(case=2, peak=3.96, limit=4., margin=.04))
+    assert profiles["b"]["axis_bounds_mm"]["filtered_com"]["z"]["case"] == 1
+    legacy = summarize([sample(n, 1) for n in ("a", "b")], "a", "b")
+    assert legacy["profiles"]["a"]["axis_bounds_mm"] == {}
+    rows[2]["reference_axis_peak_mm"] = [3.]
+    mixed = summarize(rows, "a", "b")["profiles"]["a"]["axis_bounds_mm"]
+    assert set(mixed) == {"filtered_com"}

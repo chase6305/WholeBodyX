@@ -161,6 +161,22 @@ class _JointMeasurements:
         return measured
 
 
+def _joint_values(names, default, overrides):
+    """Expand named overrides in actuator order, rejecting ambiguous inputs."""
+    values = np.full(len(names), float(default))
+    seen = set()
+    for name, value in overrides:
+        if name not in names or name in seen:
+            raise ValueError(f"unknown or repeated actuated joint: {name}")
+        if isinstance(value, str):  # joint overrides from argparse
+            value = float(value)
+        if np.ndim(value) or np.asarray(value).dtype.kind not in "iuf" or not np.isfinite(value):
+            raise ValueError(f"expected a finite scalar for {name}")
+        values[names.index(name)] = value
+        seen.add(name)
+    return values
+
+
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
           push=(0., 3., 0.), push_start=2., push_duration=.2, budget=(0., 5., 0.),
           posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
@@ -168,6 +184,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
           com_observer_gain=None, com_kalman_alpha=None, com_tracking_rate=None, jerk_preview=False,
           contact_reserve=None, periodic_feedback=1., position_feedback_ramp=None,
+          position_feedback_curve="linear",
           periodic_velocity_feedback=None, replan_period=.1, frames=None,
           joint_velocity_noise=None, joint_position_noise=None, projection_start="active",
           projection_solver="python", posture_decay_rate=None, com_decay_rate=None,
@@ -175,7 +192,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
           early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None,
           propagate_after=None, stabilization_rate=None, joint_radii=(), tracking_schedule=None,
-          resume_delay=0):
+          resume_delay=0, joint_step_weights=()):
     if tracking_schedule is not None and (backend == "weighted" or not callable(tracking_schedule)):
         raise ValueError("tracking_schedule requires a callable and a bounded controller")
     if type(resume_delay) is not int or resume_delay < 0 or (resume_delay and propagate_after is None):
@@ -240,14 +257,14 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if demo.planner is not None:
         demo.reference_manager = CoMReferenceManager(
             demo.planner, periodic_feedback=periodic_feedback, replan_period=replan_period,
-            position_feedback_ramp=position_feedback_ramp,
+            position_feedback_ramp=position_feedback_ramp, position_feedback_curve=position_feedback_curve,
             periodic_velocity_feedback=periodic_velocity_feedback, early_replan_error=early_replan_error,
             min_replan_period=min_replan_period, early_replan_mode=early_replan_mode,
         )
     elif early_replan_error is not None or min_replan_period is not None or early_replan_mode != "absolute":
         raise ValueError("early replanning requires the mpc reference")
     elif (periodic_feedback != 1. or periodic_velocity_feedback is not None or replan_period != .1
-          or position_feedback_ramp is not None):
+          or position_feedback_ramp is not None or position_feedback_curve != "linear"):
         raise ValueError("changing periodic feedback or replan_period requires the mpc reference")
 
     joint_names = [None]*robot.na
@@ -258,29 +275,24 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if joint_radii:
         if posture_radius is None or backend == "weighted":
             raise ValueError("joint_radii requires a posture radius and a bounded controller")
-        planning_radius = np.full(robot.na, float(posture_radius))
-        seen = set()
-        for name, radius in joint_radii:
-            if name not in joint_names or name in seen:
-                raise ValueError(f"unknown or repeated actuated joint: {name}")
-            if not 0. <= radius <= posture_radius:
-                raise ValueError("joint radius must be inside the outer posture radius")
-            planning_radius[joint_names.index(name)] = radius
-            seen.add(name)
+        planning_radius = _joint_values(joint_names, posture_radius, joint_radii)
+        if (planning_radius < 0.).any() or (planning_radius > posture_radius).any():
+            raise ValueError("joint radius must be inside the outer posture radius")
+    step_weights = torque_step_weight
+    if joint_step_weights:
+        if backend == "weighted":
+            raise ValueError("joint_step_weights requires a bounded controller")
+        joint_step_weights = tuple(joint_step_weights)
+        step_weights = _joint_values(joint_names, torque_step_weight, joint_step_weights)
+        if (step_weights < 0.).any():
+            raise ValueError("joint_step_weights must be nonnegative")
     if joint_rates:
         if posture_rate is None or np.ndim(posture_rate):
             raise ValueError("joint_rates requires a scalar posture_rate")
         if (np.asarray(posture_rate).dtype.kind not in "iuf" or
                 not np.isfinite(posture_rate) or posture_rate <= 0.):
             raise ValueError("posture_rate must be positive and finite")
-        rates = np.full(robot.na, float(posture_rate))
-        seen = set()
-        for name, rate in joint_rates:
-            if name not in joint_names or name in seen:
-                raise ValueError(f"unknown or repeated actuated joint: {name}")
-            rates[joint_names.index(name)] = float(rate)
-            seen.add(name)
-        posture_rate = rates
+        posture_rate = _joint_values(joint_names, posture_rate, joint_rates)
 
     def external_force(state):
         if start <= round(state.stamp/dt) % period < stop:
@@ -306,7 +318,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                           joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
                           torque_curvature_weight=torque_curvature_weight,
-                          torque_step_weight=torque_step_weight, com_bias_limit=com_bias_limit,
+                          torque_step_weight=step_weights, com_bias_limit=com_bias_limit,
                           com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                           com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
                           projection_start=projection_start, projection_solver=projection_solver, **extras)
@@ -444,7 +456,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 # Observe the independent plant relative to the same local
                 # reference as the QP, before any subsequent MPC replan.
                 dv = terms.com_velocity-(requested.velocity+dt*requested.acceleration)
-                peak_filtered = np.maximum(peak_filtered, np.abs(com-local+dv/controller.com_rate))
+                filtered_com = np.abs(com-local+dv/controller.com_rate)
+                peak_filtered = np.maximum(peak_filtered, filtered_com)
                 if rates is not None:
                     z = state.q[7:]-demo.state.q[7:] + state.v[6:]/controller.posture_rate
                     filtered_posture = np.abs(z)
@@ -510,6 +523,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 if reserve > max_reserve:
                     peaks.append("reserve")
                     max_reserve = reserve
+            if frames is not None and backend == "tube":
+                for field, value in zip(("tubeX", "tubeY", "tubeZ"), filtered_com):
+                    packet_data[field] = round(float(value)*1000., 8)
+                    if value > packet_peaks.get(field, -1.):
+                        peaks.append(field)
+                        packet_peaks[field] = value
             if frames is not None and plan_update is not None:
                 # Use the previous plan at this exact sample, before propagation.
                 # A reused plan has no discontinuity, even when tracking error grows.
@@ -545,6 +564,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     finally:
         if not plant.stops:
             plant.stop()
+    if joint_step_weights:
+        results["joint_step_weights"] = {name: float(value) for name, value in joint_step_weights}
     if joint_radii:
         results["joint_radii_rad"] = dict(joint_radii)
     if propagate_after is not None:
@@ -573,6 +594,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                            early_replans=demo.reference_manager.early_replans)
         if position_feedback_ramp is not None:
             results["position_feedback_ramp_m"] = demo.reference_manager.position_feedback_ramp
+            if position_feedback_curve != "linear":
+                results["position_feedback_curve"] = demo.reference_manager.position_feedback_curve
         if periodic_velocity_feedback is not None:
             results["periodic_velocity_feedback"] = demo.reference_manager.periodic_velocity_feedback
         results.update(periodic_feedback=demo.reference_manager.periodic_feedback,
@@ -651,6 +674,8 @@ if __name__ == "__main__":
                         help="maximum change per joint in N m after the first command, except weighted")
     parser.add_argument("--torque-step-weight", type=float, default=0.,
                         help="weight on squared torque changes for all except weighted")
+    parser.add_argument("--joint-step-weight", dest="joint_step_weights", nargs=2, action="append",
+                        metavar=("JOINT", "WEIGHT"), help="override --torque-step-weight by joint, repeatable")
     parser.add_argument("--torque-curvature-weight", type=float, default=0.,
                         help="penalize squared second differences of torque, except weighted")
     parser.add_argument("--com-bias-limit", type=float,

@@ -252,7 +252,8 @@ const pushMid = Math.ceil((pushStep+pushEnd)/2);
 const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
-const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
+const tubeAxis = {tubeX:0,tubeY:1,tubeZ:2};
+const unit = {tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
   angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹", residual:"mm", jump:"µm"};
 // Only recorded samples are available when a long replay is decimated.
 if (runs.some(run=>run.report.scheduled_ticks!=null)) {
@@ -270,9 +271,10 @@ if (runs.some(run=>run.report.scheduled_ticks!=null)) {
     }
   }
 }
-if (runs.some(run=>run.report.peak_steps?.age!=null || run.report.peak_steps?.jump!=null)) {
+{
   for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
       ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","质心响应速率"],
+      ["tubeX","滤波质心 X"],["tubeY","滤波质心 Y"],["tubeZ","滤波质心 Z"],
       ["residual","规划前水平误差"],["jump","重规划位置修正"]]) {
     if (!runs.some(r=>r.report.peak_steps?.[field]!=null)) continue;
     const button=document.createElement("button");
@@ -513,6 +515,9 @@ function robot(f, pushing) {
 }
 let limits, chartWidth=0;
 const margin=46;
+function axisRadius(r) {
+  return 1000*(r.com_axis_radii_m?.[tubeAxis[key]] ?? r.com_radius_m ?? 0);
+}
 function rescale() {
   let lo=key==="tracking"?Infinity:0, hi=0;
   for (const run of runs) for (const f of run.frames) {
@@ -528,6 +533,7 @@ function rescale() {
     hi=Math.max(hi,v,key==="shift"?f.goal:0);
   }
   if (key==="filtered" && parameters.posture_radius_rad!=null) hi=Math.max(hi,parameters.posture_radius_rad);
+  if (key in tubeAxis) for (const run of runs) hi=Math.max(hi,axisRadius(run.report));
   const raw=Math.max(hi-lo,.00001)/4, scale=10**Math.floor(Math.log10(raw));
   const delta=[1,2,2.5,5,10].find(n=>n*scale>=raw)*scale;
   limits=[Math.floor(lo/delta),Math.ceil(hi/delta)||1,delta];
@@ -557,8 +563,9 @@ function chart(frame, stale) {
     for (let i=0;i+pushStep<end;i+=period)
       g.fillRect(X(i+pushStep),top,X(Math.min(end,i+pushEnd))-X(i+pushStep),bottom-top);
   }
-  if (key==="filtered" && parameters.posture_radius_rad!=null) {
-    const bound=parameters.outer_posture_radius_rad ?? parameters.posture_radius_rad;
+  if ((key==="filtered" && parameters.posture_radius_rad!=null) || key in tubeAxis) {
+    const bound=key in tubeAxis ? axisRadius(selected.report) :
+      parameters.outer_posture_radius_rad ?? parameters.posture_radius_rad;
     g.setLineDash([4,4]); g.strokeStyle="#a4332c"; g.beginPath();
     g.moveTo(X(0),Y(bound)); g.lineTo(X(end),Y(bound)); g.stroke(); g.setLineDash([]);
   }
@@ -610,6 +617,8 @@ function draw() {
   else if (rate!=null) extra.push(rate+" s⁻¹");
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
+  if (r.joint_step_weights) extra.push("单独设置 "+Object.keys(r.joint_step_weights).length+
+    " 个关节的变化权重 · "+[...new Set(Object.values(r.joint_step_weights))].join(" / "));
   if (r.peak_contact_reserve!=null) {
     const policy = r.reserve_start_age_steps==null ? "按角度采样时间调整" :
       "角度时龄超过 "+r.reserve_start_age_steps+" 步后用 "+r.reserve_ramp_steps+" 步升至上限";
@@ -618,6 +627,7 @@ function draw() {
   else if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
   if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · "+
     (r.com_kalman_alpha!=null ? "卡尔曼 α "+r.com_kalman_alpha : r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));
+  if (r.position_feedback_curve==="quadratic") extra.push("二次位置反馈增益");
   if (r.position_feedback_ramp_m!=null) extra.push("水平误差达到 "+r.position_feedback_ramp_m*1000+" mm 时使用最大位置反馈");
   if (f.refresh!=null) {
     const reason={initial:"首次规划",early:"提前重规划",periodic:"周期重规划",reused:"沿用规划",
@@ -661,12 +671,13 @@ function draw() {
   $("right").textContent=!stale && f.normal ? f.normal[1].toFixed(1)+" N" : "—";
   $("fault").textContent=r.detail ? selected.name+"在 "+seconds(r.completed_steps)+" s 停止。"+r.detail : "";
   $("reading").textContent=stale ? "已停止" : f[key]==null ? "—" :
-      f[key].toFixed(key==="torque"?2:key==="filtered"?6:3)+" "+unit[key];
+      f[key].toFixed(key==="torque"?2:key==="filtered"?6:key in tubeAxis?5:3)+" "+unit[key];
   $("reading").style.color=selected.color;
   const index={torque:0,motion:1,change:2,curvature:3}[key];
   const jointIndex=f[key+"Joint"] ?? f.joints?.[index];
   const joint=!stale && jointIndex!=null ? r.joint_names[jointIndex] : "";
-  $("hint").textContent=joint ? jointName(joint) : key==="shift" ? "虚线为原始参考" :
+  $("hint").textContent=joint ? jointName(joint) :
+    key in tubeAxis ? "虚线为当前方案规划半径 "+Number(axisRadius(r).toFixed(4))+" mm" : key==="shift" ? "虚线为原始参考" :
     (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
   $("hint").title=joint;
   $("peak").disabled=!r.peak_steps || r.peak_steps[key]==null;

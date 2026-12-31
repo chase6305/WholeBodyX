@@ -50,6 +50,8 @@ def summarize(rows, baseline, candidate):
         stopped, excesses, over = [], [], []
         checked = 0
         tightest = {}
+        axis_bounds = {}
+        unlabeled = set()
         for case, row in sorted(group.items()):
             excess = observed_excesses(row)
             if excess is None:
@@ -62,6 +64,17 @@ def summarize(rows, baseline, candidate):
                 margin = limit-peak
                 if metric not in tightest or margin < tightest[metric]["margin"]:
                     tightest[metric] = dict(case=case, peak=peak, limit=limit, margin=margin)
+            for metric, field in (("com", "reference_axis_peak_mm"),
+                                  ("filtered_com", "filtered_reference_axis_peak_mm")):
+                # Legacy summaries may only contain a maximum without axis labels.
+                if len(row[field]) != 3:
+                    unlabeled.add(metric)
+                    continue
+                axes = axis_bounds.setdefault(metric, {})
+                limit = tightest[metric]["limit"]
+                for axis, peak in zip("xyz", row[field]):
+                    if axis not in axes or peak > axes[axis]["peak"]:
+                        axes[axis] = dict(case=case, peak=peak, limit=limit, margin=limit-peak)
             if excess:
                 excesses.append(dict(case=case, metrics=excess))
             else:
@@ -70,9 +83,12 @@ def summarize(rows, baseline, candidate):
                 checked += 1
                 if row["peak_measured_velocity_error_rad_s"] > row["joint_velocity_error_rad_s"]:
                     over.append(case)
+        for metric in unlabeled:
+            axis_bounds.pop(metric, None)
         completed = len(group)-len(stopped)
         profiles[name] = dict(completed=completed, within_bounds=completed-len(excesses),
                               stopped=stopped, excesses=excesses, tightest_bounds=tightest,
+                              axis_bounds_mm=axis_bounds,
                               rate_budget_checked=checked, rate_budget_exceeded=over)
 
     # A net count can hide new failures. Show the direction of every
