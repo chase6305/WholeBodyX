@@ -2540,3 +2540,26 @@ def test_named_step_weights_reject_ambiguous_and_invalid_overrides():
             trial("tube", steps=1, joint_step_weights=bad)
     with pytest.raises(ValueError, match="bounded controller"):
         trial("weighted", steps=1, joint_step_weights=[(name, 1.)])
+
+
+@pytest.mark.parametrize("mode, offset", [("axis_validation", 3456), ("axis_holdout", 3552)])
+def test_early_propagation_changes_only_age_threshold_on_new_inputs(monkeypatch, mode, offset):
+    import compare_contact_tube as study
+    from dataclasses import replace
+
+    assert study.AXIS_PROFILES["early275"] == replace(study.AXIS_PROFILES["split275"], propagate_after=4)
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    assert study.AXIS_PROFILES["prop30"] == replace(study.AXIS_PROFILES["split275"], propagate_after=6)
+    names = ["split275", "early275", "prop30"]
+    rows = list(study.compare(86, recovery=mode, selected=names, cycles=2))
+    assert [r["case"] for r in rows] == [offset+86]*3
+    assert [c["propagate_after"] for c in calls] == [10, 4, 6]
+    assert all(c["resume_delay"] == 10 for c in calls)
+    assert all(r["restart_spike_steps"] == [1120, 2720] for r in rows)
+    expected = {name: 4. for name, _ in study.UPPER_RADII}
+    expected.update(left_ankle_joint=1.5, right_ankle_joint=1.5)
+    for call in calls:
+        assert dict(call["joint_step_weights"]) == expected
+        assert call["torque_step_weight"] == 2.
+    np.testing.assert_array_equal(calls[0]["encoder_filter"].schedule, calls[1]["encoder_filter"].schedule)

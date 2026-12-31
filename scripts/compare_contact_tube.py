@@ -265,7 +265,13 @@ AXIS_PROFILES = {
     "split275": replace(_QUAD275, joint_step_weights=_ANKLES + tuple(
         (name, 4.) for name, _ in UPPER_RADII)),
 }
+# Begin fixed-contact propagation after 20 or 30 ms instead of 50 ms.
+# The 10-tick wait before trusting received angles again is unchanged.
+AXIS_PROFILES["early275"] = replace(AXIS_PROFILES["split275"], propagate_after=4)
+AXIS_PROFILES["prop30"] = replace(AXIS_PROFILES["split275"], propagate_after=6)
 RECOVERY_PROFILES = {
+    "axis_holdout": AXIS_PROFILES,
+    "axis_validation": AXIS_PROFILES,
     "axis_random": AXIS_PROFILES,
     "axis_check": AXIS_PROFILES,
     "reserve_guard": RESERVE_TIMING,
@@ -284,6 +290,8 @@ RECOVERY_PROFILES = {
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "axis_holdout": (37, 562831, 356861),
+    "axis_validation": (36, 931951, 497137),
     "axis_random": (34, 476801, 915391),
     "axis_check": (35, 842159, 757811),
     "reserve_guard": (33, 785981, 687101),
@@ -523,7 +531,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
     phased = recovery in (
         "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
-        "reserve_timing", "reserve_validation", "reserve_guard", "axis_check",
+        "reserve_timing", "reserve_validation", "reserve_guard", "axis_check", "axis_validation", "axis_holdout",
     )
     if phased:
         # Counterbalance amplitude, force-direction family and push
