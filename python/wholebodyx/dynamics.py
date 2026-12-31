@@ -384,7 +384,14 @@ class ContactWBC:
         return formulation
 
     def _formulate(self, state, target_com, dt, target_velocity, target_acceleration):
-        robot = self.robot
+        raw, velocity, acceleration = self._validated_targets(
+            state, dt, target_com, target_velocity, target_acceleration
+        )
+        task = self._com_task_position(state, raw)
+        return self._assemble_contact_qp(state, dt, raw, velocity, acceleration, task)
+
+    @staticmethod
+    def _validated_targets(state, dt, target_com, target_velocity, target_acceleration):
         if not np.isfinite(dt) or not 0 < dt <= 0.02:
             raise ValueError("dt must be in (0, 0.02]")
         end = float(state.stamp) + float(dt)
@@ -399,7 +406,11 @@ class ContactWBC:
             if value.shape != (3,) or not np.isfinite(value).all():
                 raise ValueError("CoM feedforward must be a finite 3-vector")
             references.append(value)
-        target_velocity, target_acceleration = references
+        return target_com, references[0], references[1]
+
+    def _assemble_contact_qp(self, state, dt, target_com, target_velocity, target_acceleration, task_position):
+        """Keep the raw target for constraints and the soft position for the objective."""
+        robot = self.robot
         terms = robot.terms(state)
         (
             mass,
@@ -427,7 +438,7 @@ class ContactWBC:
         kp, kd = self._com_task_gains(dt)
         desired_com_acceleration = (
             target_acceleration
-            + kp * (self._com_task_position(state, target_com) - com)
+            + kp * (task_position - com)
             + kd * (target_velocity - com_velocity)
             - com_drift
         )

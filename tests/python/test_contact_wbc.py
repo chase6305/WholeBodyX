@@ -2586,3 +2586,35 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     assert all(r["joint_step_weights"] == {"left_ankle_joint": 1.5} for r in rows[1:])
     assert all("com_axis_radii_m" not in r for r in rows[:-1])
     assert rows[-1]["com_axis_radii_m"] == [.00398, .00398, .00395]
+
+
+@pytest.mark.parametrize("smoothing", [{"com_reference_alpha": .4}, {"com_reference_kernel": (.2, .3, .5)}])
+def test_tube_solve_prepares_one_soft_reference_and_keeps_raw_bounds(stance, monkeypatch, smoothing):
+    robot, state = stance
+    goal = robot.terms(state).com
+    controller = TubeContactWBC(robot, state, com_radius=.004, **smoothing)
+    controller.solve(state, goal)
+    state = DynamicsState(state.q, state.v, .005)
+    shifted = goal + [0., .0001, 0.]
+    velocity = np.array([.0002, 0., 0.])
+    expected = controller.formulate(state, shifted, target_velocity=velocity).problem
+    prepare = controller._soft_reference
+    solve = controller._solve_formulation
+    calls = []
+
+    def track(*args):
+        calls.append(args)
+        return prepare(*args)
+
+    def compare(s, dt, form):
+        for field in ("hessian", "gradient", "constraint", "lower", "upper"):
+            np.testing.assert_array_equal(getattr(form.problem, field), getattr(expected, field))
+        return solve(s, dt, form)
+
+    monkeypatch.setattr(controller, "_soft_reference", track)
+    monkeypatch.setattr(controller, "_solve_formulation", compare)
+    with pytest.raises(ValueError, match="feedforward"):
+        controller.solve(state, shifted, target_velocity=[0.])
+    controller.solve(state, shifted, target_velocity=velocity)
+    assert len(calls) == 1
+    np.testing.assert_array_equal(calls[0][1], shifted)

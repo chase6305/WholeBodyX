@@ -886,12 +886,13 @@ class TubeContactWBC(RobustContactWBC):
         if self.com_reference_alpha == 1. and self._tail is None:
             return super().solve(state, target_com, dt, target_velocity=target_velocity,
                                  target_acceleration=target_acceleration)
-        formulation = self.formulate(state, target_com, dt, target_velocity=target_velocity,
-                                     target_acceleration=target_acceleration)
-        raw = np.asarray(target_com, dtype=float)
+        raw, velocity, acceleration = self._validated_targets(
+            state, dt, target_com, target_velocity, target_acceleration
+        )
+        # Form the task and its pending corrections together. Only a
+        # successful solve may commit them to the next control interval.
         position, pending = self._soft_reference(state, raw)
-        velocity = 0. if target_velocity is None else np.asarray(target_velocity, dtype=float)
-        acceleration = 0. if target_acceleration is None else np.asarray(target_acceleration, dtype=float)
+        formulation, _ = self._assemble_contact_qp(state, dt, raw, velocity, acceleration, position)
         with np.errstate(over="raise", invalid="raise"):
             origin = position if self._tail is None else raw
             predicted = origin + dt*(velocity + .5*dt*acceleration)
