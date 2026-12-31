@@ -80,7 +80,7 @@ class _JointMeasurements:
 
     def __init__(self, plant, noise, steps, na, position_noise=None, *, damping=None,
                  position_damping=None, anchors=None, encoder_filter=None,
-                 propagate_after=None, stabilization_rate=None):
+                 propagate_after=None, stabilization_rate=None, resume_delay=0):
         def checked(value, name):
             if value is None:
                 return None
@@ -93,6 +93,10 @@ class _JointMeasurements:
         self.tracker = None
         self.propagate_after = propagate_after
         self.propagated = 0
+        self.resume_delay = resume_delay
+        self.remaining = 0
+        self.waiting = False
+        self.waited = 0
         if propagate_after is not None:
             if type(propagate_after) is not int or propagate_after < 0 or not hasattr(encoder_filter, "age_steps"):
                 raise ValueError("propagate_after requires a packet stream and a nonnegative tick count")
@@ -128,6 +132,15 @@ class _JointMeasurements:
             measured = self.encoder_filter.update(measured)
         if self.tracker is not None:
             propagate = self.encoder_filter.age_steps > self.propagate_after
+            # Give late packets time to revise the encoder estimate before
+            # using angles again. Rates and packet fusion never stop.
+            if propagate:
+                self.remaining = self.resume_delay
+            self.waiting = not propagate and self.remaining > 0
+            if self.waiting:
+                self.remaining -= 1
+                self.waited += 1
+                propagate = True
             measured = self.tracker.update(measured, propagate=propagate)
             self.propagated += int(propagate)
         else:
@@ -161,9 +174,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           contact_velocity_damping=None, contact_position_damping=None, encoder_filter=None,
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
           early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None,
-          propagate_after=None, stabilization_rate=None, joint_radii=(), tracking_schedule=None):
+          propagate_after=None, stabilization_rate=None, joint_radii=(), tracking_schedule=None,
+          resume_delay=0):
     if tracking_schedule is not None and (backend == "weighted" or not callable(tracking_schedule)):
         raise ValueError("tracking_schedule requires a callable and a bounded controller")
+    if type(resume_delay) is not int or resume_delay < 0 or (resume_delay and propagate_after is None):
+        raise ValueError("resume_delay requires propagation and a nonnegative tick count")
     if stabilization_rate is not None and propagate_after is None:
         raise ValueError("stabilization_rate requires propagate_after")
     if propagate_after is not None and encoder_filter is None:
@@ -299,7 +315,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         driver = _JointMeasurements(plant, joint_velocity_noise, steps, robot.na, joint_position_noise,
                                     damping=contact_velocity_damping, anchors=controller.anchors,
                                     position_damping=contact_position_damping, encoder_filter=encoder_filter,
-                                    propagate_after=propagate_after, stabilization_rate=stabilization_rate)
+                                    propagate_after=propagate_after, stabilization_rate=stabilization_rate,
+                                    resume_delay=resume_delay)
     loop = TorqueControlLoop(driver, robot, controller, dt)
     loop.reset()
     requested = None
@@ -463,6 +480,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 age = encoder_filter.age_steps*dt*1000.
                 reserve = 100.*controller.contact_reserve
                 packet_data = dict(age=round(age, 6), reserve=round(reserve, 6))
+                if resume_delay:
+                    packet_data["waiting"] = driver.waiting
                 if tracking_schedule is not None:
                     packet_data["tracking"] = controller.com_tracking_rate
                 # Sensor errors belong to the observation that produced
@@ -524,6 +543,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if propagate_after is not None:
         results.update(propagate_after_steps=propagate_after, propagated_samples=driver.propagated,
                        stabilization_rate=stabilization_rate)
+    if resume_delay:
+        results.update(resume_delay_steps=resume_delay, waiting_steps=driver.waited)
     if driver is not plant and driver.values:
         results["rms_measured_position_error_rad"] = np.sqrt(driver.squared_position/driver.values)
         results["rms_measured_velocity_error_rad_s"] = np.sqrt(driver.squared_velocity/driver.values)

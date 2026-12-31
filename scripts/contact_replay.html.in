@@ -231,7 +231,7 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
-  capped4:"#32539a",capped5:"#008445",smooth4:"#7047ac",smooth5:"#ab5b00",ramp4:"#2965c8",ramp5:"#ac4036",bounded150:"#008675",step150:"#2965c8",joint50:"#ac4036",guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
+  settled4:"#654798",capped4:"#32539a",capped5:"#008445",smooth4:"#7047ac",smooth5:"#ab5b00",ramp4:"#2965c8",ramp5:"#ac4036",bounded150:"#008675",step150:"#2965c8",joint50:"#ac4036",guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
   model8:"#2965c8",model10:"#008675",model12:"#b35c18",
   fixed60:"#2965c8",ramp20:"#008675",inner:"#b35c18",
   window4:"#b35c18",window6:"#963d98",
@@ -281,7 +281,8 @@ if (runs.some(run=>run.report.peak_steps?.age!=null || run.report.peak_steps?.ju
     $("signals").append(button);
   }
 }
-let selected = runs.find(r=>r.report.profile==="capped4" && r.report.observed_excesses?.length===0) ||
+let selected = runs.find(r=>r.report.profile==="settled4" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="capped4" && r.report.observed_excesses?.length===0) ||
   runs.find(r=>r.report.profile==="smooth5" && r.report.observed_excesses?.length===0) ||
   runs.find(r=>r.report.profile==="ramp5" && r.report.observed_excesses?.length===0) ||
                runs.find(r=>r.report.profile==="guard44" && r.report.status==="completed") ||
@@ -591,6 +592,7 @@ function draw() {
     extra.push("实测超限 · "+r.observed_excesses.map(x=>labels[x] ?? x).join("、"));
   }
   if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
+  if (r.resume_delay_steps!=null) extra.push("收包后继续外推 "+r.resume_delay_steps+" 步"+(f.waiting?" · 当前等待迟到包":""));
   if (r.innovation_cap_rad!=null) extra.push("角度新息上限 "+r.innovation_cap_rad*1000+" mrad");
   if (r.bias_limit_rad_s!=null) extra.push("测速偏差修正限值 "+r.bias_limit_rad_s+" rad/s · 限幅 "+r.clipped_biases+" 次");
   if (r.joint_radii_rad) extra.push("单关节规划内限 "+Math.min(...Object.values(r.joint_radii_rad))+" rad");

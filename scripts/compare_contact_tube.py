@@ -48,6 +48,7 @@ class Profile:
     bias_limit: float | None = None
     feedback_ramp: float | None = None
     innovation_cap: float | None = None
+    resume_delay: int = 0
 
 
 PROFILES = {
@@ -222,7 +223,13 @@ REACQUIRE = {
     "capped4": replace(SHAPING["smooth4"], innovation_cap=.0006),
     "capped5": replace(SHAPING["smooth5"], innovation_cap=.0006),
 }
+SETTLE = {
+    "bounded150": FEEDBACK["bounded150"],
+    "capped4": REACQUIRE["capped4"],
+    "settled4": replace(REACQUIRE["capped4"], resume_delay=MAX_DELAY),
+}
 RECOVERY_SEEDS = {
+    "settle": (27, 609877, 743113),
     "reacquire": (26, 394793, 149173),
     "shaping": (25, 539897, 278801),
     "feedback": (23, 523147, 635021),
@@ -379,7 +386,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             if recovery == "feedback_stress":
                 profiles = {**FEEDBACK, **REACQUIRE}
         elif recovery == "reacquire":
-            profiles = REACQUIRE
+            profiles = {**REACQUIRE, **SETTLE}
+        elif recovery == "settle":
+            profiles = SETTLE
         elif recovery == "shaping":
             profiles = SHAPING
         elif recovery == "effort":
@@ -460,11 +469,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Alternate in pairs so each phase covers both fixed and variable
     # amplitudes. Choose before running the controller, never from its state.
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
-    if recovery in ("feedback_stress", "reacquire"):
+    if recovery in ("feedback_stress", "reacquire", "settle"):
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
-    restart_spike = recovery in ("restart", "feedback_stress", "reacquire")
+    restart_spike = recovery in ("restart", "feedback_stress", "reacquire", "settle")
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -529,7 +538,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=config.posture_radius,
             posture_rate=8., reserve_schedule=reserve_schedule, joint_radii=config.joint_radii,
             propagate_after=config.propagate_after, stabilization_rate=config.stabilization_rate,
-            tracking_schedule=tracking_schedule,
+            tracking_schedule=tracking_schedule, resume_delay=config.resume_delay,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
             torque_curvature_weight=config.torque_curvature_weight,
             torque_step_limit=.5, torque_step_weight=config.torque_step_weight, projection_start="crossed",

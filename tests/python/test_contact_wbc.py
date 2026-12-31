@@ -2321,3 +2321,47 @@ def test_replay_tracks_error_before_refresh_and_actual_mpc_position_jump():
     assert peak["jump"] == pytest.approx(1000.*row["max_replan_position_jump_mm"], abs=1.e-8)
     with pytest.raises(ValueError, match="mpc reference"):
         trial("tube", steps=1, position_feedback_ramp=.005)
+
+
+def test_settling_requires_consecutive_fresh_ticks_but_keeps_fusing(stance):
+    from compare_contact_wbc import trial
+    from contact_packets import PacketStream
+
+    robot, _ = stance
+    # An isolated return cannot clear the wait. The second gap starts
+    # a fresh countdown. Once settled, ordinary fresh ticks do not restart it.
+    schedule = [0, -1, -1, 0, -1, -1, 0, 0, 0, 0]
+    stream = PacketStream(schedule, discard_old=False, position_sigma=.0001,
+                          velocity_sigma=.003, correlation_time=.1)
+    frames = []
+    row = trial("tube", steps=len(schedule), encoder_filter=stream,
+                joint_velocity_noise=np.zeros((len(schedule), robot.na)),
+                contact_position_damping=.003, contact_velocity_damping=.003,
+                propagate_after=1, resume_delay=3, frames=frames)
+    assert row["completed_steps"] == len(schedule)
+    assert row["resume_delay_steps"] == 3 and row["waiting_steps"] == 5
+    assert row["propagated_samples"] == 7
+    assert [i for i, f in enumerate(frames[1:]) if f["waiting"]] == [3, 4, 6, 7, 8]
+    assert stream.received == 6
+
+
+@pytest.mark.parametrize("delay", [-1, 1., True, 1])
+def test_resume_delay_requires_propagation_and_integer_ticks(delay):
+    from compare_contact_wbc import trial
+
+    with pytest.raises(ValueError, match="resume_delay"):
+        trial("tube", steps=1, resume_delay=delay, propagate_after=None if type(delay) is int and delay > 0 else 10)
+
+
+def test_settling_study_pairs_inputs_across_repeated_gaps(monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    rows = list(study.compare(14, recovery="settle", cycles=2))
+    assert [r["profile"] for r in rows] == ["bounded150", "capped4", "settled4"]
+    assert [c["resume_delay"] for c in calls] == [0, 0, study.MAX_DELAY]
+    assert all(row["case"] == 2606 and row["restart_spike_steps"] == [1120, 2720] for row in rows)
+    for c in calls[1:]:
+        np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
