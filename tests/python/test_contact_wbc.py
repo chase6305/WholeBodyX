@@ -2048,3 +2048,27 @@ def test_contact_replay_reports_pre_command_sensor_error_and_post_command_postur
         peak = frames[row["peak_steps"][field]]
         assert peak[field] == pytest.approx(row[metric]*factor, abs=5.1e-8)
         assert 0 <= peak[field+"Joint"] < robot.na
+
+
+def test_aligned_outages_repeat_without_changing_arrival_delays(monkeypatch):
+    import compare_contact_tube as study
+    from contact_packets import fixed_loss_schedule
+
+    for i, start in enumerate((240, 240, 960, 960)):
+        streams = []
+
+        def record(backend, **kw):
+            streams.append(kw["encoder_filter"].schedule)
+            return {}
+
+        monkeypatch.setattr(study, "trial", record)
+        rows = [next(study.compare(i, recovery=mode, cycles=2)) for mode in ("aligned", "fresh")]
+        assert rows[0]["loss_start_step"] == start and "loss_start_step" not in rows[1]
+        assert rows[0]["case"] == rows[1]["case"]
+        missing = np.flatnonzero(streams[0] < 0)
+        np.testing.assert_array_equal(missing, start+np.r_[0:160, 1600:1760])
+        both = (streams[0] >= 0) & (streams[1] >= 0)
+        np.testing.assert_array_equal(streams[0][both], streams[1][both])
+    for start in (0, 1441, True, 1.):
+        with pytest.raises(ValueError, match="start_step"):
+            fixed_loss_schedule(1600, 1, 160, start_step=start)

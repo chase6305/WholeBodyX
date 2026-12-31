@@ -193,6 +193,7 @@ RECOVERY_SEEDS = {
     "repeat": (17, 903191, 298673),
     "fresh": (18, 369253, 625091),
     "jitter": (18, 369253, 625091),
+    "aligned": (18, 369253, 625091),
     "sensitivity": (18, 369253, 625091),
 }
 SPIKES = {
@@ -415,8 +416,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             position[ticks, joints] += .003*rng.choice([-1., 1.], segments)
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
     schedule = None
+    # Alternate in pairs so each phase covers both fixed and variable
+    # amplitudes. Choose before running the controller, never from its state.
+    start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
     if loss_block is not None:
-        schedule = fixed_loss_schedule(steps, 257461+index, loss_block)
+        schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
         schedule = packet_schedule(steps, 257461+index)
     runs = []
@@ -480,6 +484,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
                        clipped_innovations=encoder.filter.clipped_innovations)
         if loss_block is not None:
             row["loss_block_steps"] = loss_block
+        if start_step is not None:
+            row["loss_start_step"] = start_step
         if outage is not None:
             row["outer_posture_radius_rad"] = .35
         if reserve_schedule is not None:

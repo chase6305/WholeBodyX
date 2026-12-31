@@ -70,3 +70,23 @@ def test_inner_planning_radius_keeps_the_common_outer_posture_check():
     profiles = summarize([x, y], "x", "y")["profiles"]
     assert profiles["x"]["within_bounds"] == 1
     assert profiles["y"]["excesses"] == [dict(case=1, metrics=["filtered_posture"])]
+
+
+def test_equal_loss_counts_must_also_match_start_time():
+    x = sample("x", 1, loss_block_steps=160, loss_start_step=240)
+    with pytest.raises(ValueError, match="loss timing"):
+        summarize([x, dict(x, profile="y", loss_start_step=960)], "x", "y")
+
+
+def test_equal_pass_counts_can_hide_opposite_changes():
+    rows = [sample(name, case) for case in (4, 3, 2, 1) for name in ("base", "new")]
+    rows[0].update(peak_filtered_joint_change_rad=.351)
+    rows[1].update(status="stopped", completed_steps=50)
+    rows[2].update(status="stopped", completed_steps=45)
+    rows[5].update(max_torque_change_Nm=.6)
+    rows[7].update(peak_measured_velocity_error_rad_s=.03, joint_velocity_error_rad_s=.018)
+    summary = summarize(rows, "base", "new")
+    assert summary["common_completed"] == [1, 2]
+    assert summary["within_bounds_pairs"] == dict(both=[1], baseline_only=[2],
+                                                   candidate_only=[3], neither=[4])
+    assert summary["profiles"]["new"]["rate_budget_exceeded"] == [1]

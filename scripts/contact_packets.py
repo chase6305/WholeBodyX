@@ -18,7 +18,7 @@ def packet_schedule(steps, seed):
     return lag
 
 
-def fixed_loss_schedule(steps, seed, block):
+def fixed_loss_schedule(steps, seed, block, *, start_step=None):
     """Drop exactly 10% of angle samples, scattered or in equal-length runs."""
     if type(block) is not int or block not in LOSS_BLOCKS:
         raise ValueError(f"loss block must be one of {LOSS_BLOCKS}")
@@ -27,7 +27,11 @@ def fixed_loss_schedule(steps, seed, block):
     rng = np.random.default_rng(seed)
     lag = rng.integers(0, MAX_DELAY+1, size=steps)
     lag[0] = 0
-    if block == 0:
+    if start_step is not None:
+        if block != 160 or type(start_step) is not int or not 1 <= start_step <= 1600-block:
+            raise ValueError("start_step requires a 160-step loss inside each cycle after tick zero")
+        lag.reshape(-1, 1600)[:, start_step:start_step+block] = -1
+    elif block == 0:
         lag[rng.choice(np.arange(1, steps), steps//10, replace=False)] = -1
     else:
         # Leave space after each run so successive blocks cannot coalesce.

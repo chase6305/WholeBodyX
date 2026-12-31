@@ -37,10 +37,13 @@ def summarize(rows, baseline, candidate):
             if left[case][key] != right[case][key]:
                 raise ValueError(f"mismatched {key} in case {case}")
 
+        if left[case].get("loss_start_step") != right[case].get("loss_start_step"):
+            raise ValueError(f"mismatched loss timing in case {case}")
         if left[case].get("dropped_packets") != right[case].get("dropped_packets"):
             raise ValueError(f"mismatched packet loss in case {case}")
     common = set(left)
     profiles = {}
+    passed = {name: set() for name in groups}
     for name, group in groups.items():
         stopped, excesses, over = [], [], []
         checked = 0
@@ -52,6 +55,8 @@ def summarize(rows, baseline, candidate):
                 continue
             if excess:
                 excesses.append(dict(case=case, metrics=excess))
+            else:
+                passed[name].add(case)
             if "peak_measured_velocity_error_rad_s" in row and row.get("joint_velocity_error_rad_s") is not None:
                 checked += 1
                 if row["peak_measured_velocity_error_rad_s"] > row["joint_velocity_error_rad_s"]:
@@ -61,6 +66,11 @@ def summarize(rows, baseline, candidate):
                               stopped=stopped, excesses=excesses,
                               rate_budget_checked=checked, rate_budget_exceeded=over)
 
+    # A net count can hide new failures. Show the direction of every
+    # change against the common physical limits, independent of rate noise.
+    a_ok, b_ok = passed.values()
+    outcomes = dict(both=sorted(a_ok & b_ok), baseline_only=sorted(a_ok-b_ok),
+                    candidate_only=sorted(b_ok-a_ok), neither=sorted(set(left)-a_ok-b_ok))
     paired = {}
     for key in ("replans", "com_rms_mm", "rms_torque_change_Nm", "rms_torque_curvature_Nm",
                 "rms_measured_position_error_rad", "rms_measured_velocity_error_rad_s"):
@@ -76,7 +86,8 @@ def summarize(rows, baseline, candidate):
         timing["loss_block_steps"] = block
     return dict(study=study, requested_steps=steps, position_sigma_rad=noise,
                 **timing, baseline=baseline, candidate=candidate,
-                cases=len(left), profiles=profiles, common_completed=sorted(common), paired_means=paired)
+                cases=len(left), profiles=profiles, within_bounds_pairs=outcomes,
+                common_completed=sorted(common), paired_means=paired)
 
 
 if __name__ == "__main__":
