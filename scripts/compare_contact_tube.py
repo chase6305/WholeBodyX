@@ -37,6 +37,7 @@ class Profile:
     innovation_limit: float | None = None
     torque_step_weight: float = 3.
     joint_step_weights: tuple = ()
+    joint_step_pairs: tuple = ()
     torque_curvature_weight: float = 0.
     joint_rates: tuple = KNEES
     position_stride: int = 1
@@ -269,7 +270,29 @@ AXIS_PROFILES = {
 # The 10-tick wait before trusting received angles again is unchanged.
 AXIS_PROFILES["early275"] = replace(AXIS_PROFILES["split275"], propagate_after=4)
 AXIS_PROFILES["prop30"] = replace(AXIS_PROFILES["split275"], propagate_after=6)
+
+
+def _hip_roll_pair(coefficient):
+    return replace(AXIS_PROFILES["prop30"], joint_step_pairs=(
+        ("left_hip_roll_joint", "right_hip_roll_joint", coefficient),
+    ))
+
+
+_ROLL50 = _hip_roll_pair(-.5)
+PAIR_PROFILES = {
+    "prop30": AXIS_PROFILES["prop30"],
+    "roll30": _hip_roll_pair(-.3),
+    "roll50": _ROLL50,
+    "roll70": _hip_roll_pair(-.7),
+    "plain260": replace(AXIS_PROFILES["prop30"], feedback_ramp=.0026),
+    "roll260": replace(_ROLL50, feedback_ramp=.0026),
+    "roll240": replace(_ROLL50, feedback_ramp=.0024),
+    "drift80": replace(_ROLL50, early_error=.00008),
+}
 RECOVERY_PROFILES = {
+    "pair_holdout": PAIR_PROFILES,
+    "pair_random": PAIR_PROFILES,
+    "pair_check": PAIR_PROFILES,
     "axis_holdout": AXIS_PROFILES,
     "axis_validation": AXIS_PROFILES,
     "axis_random": AXIS_PROFILES,
@@ -290,6 +313,9 @@ RECOVERY_PROFILES = {
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "pair_holdout": (40, 240349, 474089),
+    "pair_check": (39, 347929, 951413),
+    "pair_random": (38, 620651, 301663),
     "axis_holdout": (37, 562831, 356861),
     "axis_validation": (36, 931951, 497137),
     "axis_random": (34, 476801, 915391),
@@ -454,8 +480,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         profiles = RECOVERY_PROFILES.get(recovery, RECOVERY)
         # Allow explicit comparisons on historical inputs without adding
         # extra trials to the default reserve studies.
-        if selected is not None and profiles is RESERVE_TIMING:
-            profiles = {**profiles, **AXIS_PROFILES}
+        if selected is not None and (profiles is RESERVE_TIMING or profiles is AXIS_PROFILES):
+            profiles = {**profiles, **AXIS_PROFILES, **PAIR_PROFILES}
         sensors, study = 100, "recovery_"+recovery
         jitter, loss_block = True, None if recovery == "jitter" else 160
     elif outage is not None:
@@ -531,13 +557,14 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
     phased = recovery in (
         "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
-        "reserve_timing", "reserve_validation", "reserve_guard", "axis_check", "axis_validation", "axis_holdout",
+        "reserve_timing", "reserve_validation", "reserve_guard", "axis_check", "axis_validation",
+        "axis_holdout", "pair_check",
     )
     if phased:
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
-    restart_spike = recovery in ("restart", "reserve_random", "axis_random") or phased
+    restart_spike = recovery in ("restart", "reserve_random", "axis_random", "pair_random", "pair_holdout") or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -568,6 +595,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             position[ticks, joints] += .003*rng.choice([-1., 1.], segments)
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
     runs = []
+    trace_pair = None
+    if html is not None and any(c.joint_step_pairs for c in profiles.values()):
+        trace_pair = next(c.joint_step_pairs[0][:2] for c in profiles.values() if c.joint_step_pairs)
     for name, config in profiles.items():
         frames = [] if html is not None else None
         # Match the fraction of a fixed position error left after 100 ms.
@@ -610,7 +640,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],
             torque_curvature_weight=config.torque_curvature_weight,
             torque_step_limit=.5, torque_step_weight=config.torque_step_weight,
-            joint_step_weights=config.joint_step_weights, projection_start="crossed",
+            joint_step_weights=config.joint_step_weights, joint_step_pairs=config.joint_step_pairs,
+            trace_pair=trace_pair,
+            projection_start="crossed",
             projection_solver=projection_solver, contact_reserve=config.reserve,
             joint_velocity_error=None if clean else config.velocity_error,
             encoder_filter=sensor, com_reference_alpha=config.reference_alpha,

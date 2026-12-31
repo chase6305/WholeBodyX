@@ -132,3 +132,25 @@ def test_axis_margins_use_outer_limit_and_worst_completed_case_per_axis():
     rows[2]["reference_axis_peak_mm"] = [3.]
     mixed = summarize(rows, "a", "b")["profiles"]["a"]["axis_bounds_mm"]
     assert set(mixed) == {"filtered_com"}
+
+
+def test_joint_step_means_pair_by_name_over_common_completions():
+    rows = [
+        sample("a", 1, rms_joint_torque_change_Nm={"hip": 0., "knee": 3.}, rms_all_torque_change_Nm=2.),
+        sample("b", 1, rms_joint_torque_change_Nm={"knee": 2., "hip": 1.}, rms_all_torque_change_Nm=1.),
+        sample("a", 2, rms_joint_torque_change_Nm={"knee": 5., "hip": 0.}, rms_all_torque_change_Nm=4.),
+        sample("b", 2, rms_joint_torque_change_Nm={"knee": 4., "hip": 1.}, rms_all_torque_change_Nm=2.),
+        sample("a", 3, status="stopped", completed_steps=1),
+        sample("b", 3),
+    ]
+    result = summarize(rows, "a", "b")
+    assert result["paired_means"]["rms_all_torque_change_Nm"]["change_percent"] == -50.
+    assert result["paired_joint_changes_Nm"] == {
+        "knee": dict(baseline=4., candidate=3., change_percent=-25.),
+        "hip": dict(baseline=0., candidate=1., change_percent=None),
+    }
+    rows[1]["rms_joint_torque_change_Nm"] = {"ankle": 2., "hip": 1.}
+    with pytest.raises(ValueError, match="actuator names"):
+        summarize(rows, "a", "b")
+    del rows[1]["rms_joint_torque_change_Nm"]
+    assert summarize(rows, "a", "b")["paired_joint_changes_Nm"] == {}

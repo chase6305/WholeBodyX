@@ -192,7 +192,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
           com_reference_alpha=1., early_replan_error=None, min_replan_period=None,
           early_replan_mode="absolute", com_reference_kernel=None, reserve_schedule=None,
           propagate_after=None, stabilization_rate=None, joint_radii=(), tracking_schedule=None,
-          resume_delay=0, joint_step_weights=()):
+          resume_delay=0, joint_step_weights=(), joint_step_pairs=(), trace_pair=None):
     if tracking_schedule is not None and (backend == "weighted" or not callable(tracking_schedule)):
         raise ValueError("tracking_schedule requires a callable and a bounded controller")
     if type(resume_delay) is not int or resume_delay < 0 or (resume_delay and propagate_after is None):
@@ -271,6 +271,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     for name, joint in zip(robot.model.names, robot.model.joints):
         if joint.idx_v >= 6:
             joint_names[joint.idx_v-6] = name
+    pair_indices = None
+    if trace_pair is not None:
+        if len(trace_pair) != 2 or trace_pair[0] == trace_pair[1] or any(k not in joint_names for k in trace_pair):
+            raise ValueError("trace_pair requires two distinct actuated joint names")
+        pair_indices = tuple(joint_names.index(k) for k in trace_pair)
     planning_radius = posture_radius
     if joint_radii:
         if posture_radius is None or backend == "weighted":
@@ -286,6 +291,16 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         step_weights = _joint_values(joint_names, torque_step_weight, joint_step_weights)
         if (step_weights < 0.).any():
             raise ValueError("joint_step_weights must be nonnegative")
+    step_pairs = []
+    if joint_step_pairs:
+        if backend == "weighted":
+            raise ValueError("joint_step_pairs requires a bounded controller")
+        for first, second, rho in joint_step_pairs:
+            if first not in joint_names or second not in joint_names:
+                raise ValueError("joint_step_pairs requires two actuated joint names")
+            if isinstance(rho, str):
+                rho = float(rho)
+            step_pairs.append((joint_names.index(first), joint_names.index(second), rho))
     if joint_rates:
         if posture_rate is None or np.ndim(posture_rate):
             raise ValueError("joint_rates requires a scalar posture_rate")
@@ -318,7 +333,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                           joint_velocity_error=joint_velocity_error,
                           torque_step_limit=torque_step_limit,
                           torque_curvature_weight=torque_curvature_weight,
-                          torque_step_weight=step_weights, com_bias_limit=com_bias_limit,
+                          torque_step_weight=step_weights, torque_step_pairs=step_pairs,
+                          com_bias_limit=com_bias_limit,
                           com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                           com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,
                           projection_start=projection_start, projection_solver=projection_solver, **extras)
@@ -430,6 +446,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     last_torque = last_step = None
     max_curvature = curvature_squared = 0.
     max_change = change_squared = 0.
+    joint_change_squared = np.zeros(robot.na)
     peak_reference = np.zeros(3)
     peak_filtered = np.zeros(3)
     peak_filtered_joint = 0.
@@ -480,6 +497,16 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             change = curvature = None
             if last_torque is not None:
                 step = result.command.torque-last_torque
+                joint_change_squared += step*step
+                if frames is not None and pair_indices is not None:
+                    # Orthogonal sum and difference preserve squared magnitude.
+                    i, j = pair_indices
+                    for field, value in (("pairSum", step[i]+step[j]), ("pairDiff", step[i]-step[j])):
+                        value = abs(float(value))*2.**-.5
+                        packet_data[field] = round(value, 8)
+                        if value > packet_peaks.get(field, -1.):
+                            peaks.append(field)
+                            packet_peaks[field] = value
                 if last_step is not None:
                     second = abs(step-last_step)
                     curvature = float(second.max())
@@ -499,7 +526,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 # Snapshot only accepted commands, including the last one before a fault.
                 age = encoder_filter.age_steps*dt*1000.
                 reserve = 100.*controller.contact_reserve
-                packet_data = dict(age=round(age, 6), reserve=round(reserve, 6))
+                packet_data.update(age=round(age, 6), reserve=round(reserve, 6))
                 if resume_delay:
                     packet_data["waiting"] = driver.waiting
                 if tracking_schedule is not None:
@@ -564,6 +591,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     finally:
         if not plant.stops:
             plant.stop()
+    if trace_pair is not None and frames is not None:
+        results["trace_pair"] = list(trace_pair)
+    if step_pairs:
+        results["joint_step_pairs"] = [[joint_names[i], joint_names[j], rho]
+                                       for i, j, rho in controller.torque_step_pairs]
     if joint_step_weights:
         results["joint_step_weights"] = {name: float(value) for name, value in joint_step_weights}
     if joint_radii:
@@ -609,7 +641,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         results.update(max_torque_curvature_Nm=max_curvature,
                        rms_torque_curvature_Nm=np.sqrt(curvature_squared/(plant.steps-2)))
     if plant.steps >= 2:
-        results.update(max_torque_change_Nm=max_change,
+        # Keep the original RMS of the maximum change and report how the
+        # same changes are distributed across all actuators.
+        means = joint_change_squared/(plant.steps-1)
+        results.update(rms_all_torque_change_Nm=float(np.sqrt(means.mean())),
+                       rms_joint_torque_change_Nm=dict(zip(joint_names, np.sqrt(means).tolist())),
+                       max_torque_change_Nm=max_change,
                        rms_torque_change_Nm=np.sqrt(change_squared/(plant.steps-1)))
     if plant.steps:
         if backend == "tube":
@@ -680,6 +717,9 @@ if __name__ == "__main__":
                         help="weight on squared torque changes for all except weighted")
     parser.add_argument("--joint-step-weight", dest="joint_step_weights", nargs=2, action="append",
                         metavar=("JOINT", "WEIGHT"), help="override --torque-step-weight by joint except weighted, repeatable")
+    parser.add_argument("--joint-step-pair", dest="joint_step_pairs", nargs=3, action="append",
+                        metavar=("FIRST", "SECOND", "RHO"),
+                        help="couple torque changes of two actuators with coefficient in [-1,1], repeatable")
     parser.add_argument("--torque-curvature-weight", type=float, default=0.,
                         help="penalize squared second differences of torque, except weighted")
     parser.add_argument("--com-bias-limit", type=float,
@@ -719,14 +759,14 @@ if __name__ == "__main__":
         parser.error("quadratic feedback requires --position-feedback-ramp")
     if options["position_feedback_ramp"] is not None and options["reference"] != "mpc":
         parser.error("--position-feedback-ramp requires --reference mpc")
-    if selected == "weighted" and options["joint_step_weights"]:
-        parser.error("--joint-step-weight requires a bounded controller")
+    if selected == "weighted" and (options["joint_step_weights"] or options["joint_step_pairs"]):
+        parser.error("joint torque change costs require a bounded controller")
     html = options.pop("html")
     runs = []
     for name in (CONTROLLERS if selected == "all" else (selected,)):
         frames = [] if html is not None else None
         # The weighted baseline has no torque-difference cost.
-        config = dict(options, joint_step_weights=()) if name == "weighted" else options
+        config = dict(options, joint_step_weights=(), joint_step_pairs=()) if name == "weighted" else options
         report = trial(name, **config, frames=frames)
         print(json.dumps(report, allow_nan=False), flush=True)
         if frames is not None:

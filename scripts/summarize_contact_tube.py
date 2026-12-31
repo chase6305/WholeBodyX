@@ -8,6 +8,10 @@ import sys
 from compare_contact_tube import observed_bounds, observed_excesses
 
 
+def _comparison(a, b):
+    return dict(baseline=a, candidate=b, change_percent=100*(b/a-1) if a else None)
+
+
 def summarize(rows, baseline, candidate):
     """Report all stops and excesses, averaging metrics only on common completions."""
     if baseline == candidate:
@@ -98,10 +102,21 @@ def summarize(rows, baseline, candidate):
                     candidate_only=sorted(b_ok-a_ok), neither=sorted(set(left)-a_ok-b_ok))
     paired = {}
     for key in ("replans", "com_rms_mm", "rms_torque_change_Nm", "rms_torque_curvature_Nm",
-                "rms_measured_position_error_rad", "rms_measured_velocity_error_rad_s"):
+                "rms_all_torque_change_Nm", "rms_measured_position_error_rad", "rms_measured_velocity_error_rad_s"):
         if common and all(key in group[i] for group in groups.values() for i in common):
             a, b = (mean(group[i][key] for i in common) for group in groups.values())
-            paired[key] = dict(baseline=a, candidate=b, change_percent=100*(b/a-1) if a else None)
+            paired[key] = _comparison(a, b)
+    # Never average different actuator sets or mix new telemetry with
+    # legacy records over a smaller subset than the main comparison.
+    joint_key = "rms_joint_torque_change_Nm"
+    joints = {}
+    if common and all(joint_key in g[i] for g in groups.values() for i in common):
+        names = left[min(common)][joint_key].keys()
+        if any(g[i][joint_key].keys() != names for g in groups.values() for i in common):
+            raise ValueError("mismatched torque actuator names")
+        for name in names:
+            a, b = (mean(g[i][joint_key][name] for i in common) for g in groups.values())
+            joints[name] = _comparison(a, b)
     study, steps, noise, max_lag, block = studies.pop()
     if max_lag is not None and lags:
         raise ValueError("do not mix fixed and variable position lag")
@@ -112,7 +127,7 @@ def summarize(rows, baseline, candidate):
     return dict(study=study, requested_steps=steps, position_sigma_rad=noise,
                 **timing, baseline=baseline, candidate=candidate,
                 cases=len(left), profiles=profiles, within_bounds_pairs=outcomes,
-                common_completed=sorted(common), paired_means=paired)
+                common_completed=sorted(common), paired_means=paired, paired_joint_changes_Nm=joints)
 
 
 if __name__ == "__main__":

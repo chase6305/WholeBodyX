@@ -412,6 +412,39 @@ def _observer_gains(gain, kalman_alpha):
     return gains
 
 
+def _build_step_metric(weights, pairs):
+    """Disjoint 2x2 blocks keep the incremental torque cost convex."""
+    entries = []
+    used = set()
+    try:
+        pairs = tuple(pairs)
+    except TypeError as exc:
+        raise ValueError("torque_step_pairs must contain (i, j, coefficient) triples") from exc
+    if not pairs:
+        return (), None
+    metric = np.diag(weights)
+    for pair in pairs:
+        try:
+            i, j, rho = pair
+        except (TypeError, ValueError) as exc:
+            raise ValueError("torque_step_pairs must contain (i, j, coefficient) triples") from exc
+        for index in (i, j):
+            if (not isinstance(index, (int, np.integer)) or isinstance(index, bool)
+                    or not 0 <= index < len(weights) or index in used):
+                raise ValueError("torque_step_pairs require distinct, disjoint actuator indices")
+            if weights[index] == 0.:
+                raise ValueError("torque_step_pairs require positive weights for paired actuators")
+            used.add(index)
+        coefficient = np.asarray(rho)
+        if coefficient.ndim or coefficient.dtype.kind not in "iuf" or not -1. <= float(rho) <= 1.:
+            raise ValueError("torque_step_pairs coefficients must be real scalars in [-1, 1]")
+        # Avoid overflow in the product of two otherwise representable weights.
+        scale = weights[i] if weights[i] == weights[j] else sqrt(weights[i])*sqrt(weights[j])
+        metric[i, j] = metric[j, i] = float(rho)*scale
+        entries.append((int(i), int(j), float(rho)))
+    return tuple(entries), _immutable(metric)
+
+
 class RobustContactWBC(ContactWBC):
     """Weighted inverse dynamics with discrete braking and bounded external forces.
 
@@ -431,7 +464,11 @@ class RobustContactWBC(ContactWBC):
     contact reactions and task feedback still use the measured state.
     torque_step_limit bounds each actuator's change in N m per command.
     torque_step_weight penalizes squared changes in the weighted objective.
-    Both use the last successful solve. The first command after reset
+    Optional torque_step_pairs contains disjoint (i, j, rho) triples in
+    zero-based actuator order. For weighted increments u_i = sqrt(w_i)
+    times the torque change, a pair adds rho*u_i*u_j to the half-squared
+    cost, with -1 <= rho <= 1. Negative rho favors same-sign changes.
+    Both the limit and the cost use the last successful solve. The first command after reset
     uses initial_torque if supplied and omits both terms otherwise.
     torque_curvature_weight penalizes squared second differences in
     command order, starting with two available torques (initial_torque
@@ -462,6 +499,7 @@ class RobustContactWBC(ContactWBC):
                  posture_radius=None, posture_rate=None,
                  posture_decay_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
+                 torque_step_pairs=(),
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
                  projection_solver="python"):
@@ -507,6 +545,8 @@ class RobustContactWBC(ContactWBC):
         if self._step_indices is not None and np.any(
                 weights > np.finfo(float).max/self._scale[self._step_indices]**2-curvature):
             raise ValueError("torque_step_weight plus torque_curvature_weight overflows the scaled QP")
+        self._torque_step_pairs, self._step_metric = _build_step_metric(weights, torque_step_pairs)
+        self._torque_slice = slice(dynamics.nv, dynamics.nv+dynamics.na)
         if initial_torque is not None:
             if np.asarray(initial_torque).dtype.kind not in "iuf":
                 raise ValueError("initial_torque must be a real vector")
@@ -546,6 +586,7 @@ class RobustContactWBC(ContactWBC):
     com_bias_limit = property(lambda self: self._com_bias_limit)
     initial_torque = property(lambda self: self._initial_torque)
     torque_step_limit = property(lambda self: self._torque_step_limit)
+    torque_step_pairs = property(lambda self: self._torque_step_pairs)
     torque_step_weight = property(lambda self: self._torque_step_weight)
     torque_curvature_weight = property(lambda self: self._torque_curvature_weight)
     force_basis = property(lambda self: self._force_basis)
@@ -630,8 +671,13 @@ class RobustContactWBC(ContactWBC):
         indices = self._step_indices
         if self._last_torque is not None and indices is not None:
             with np.errstate(over="raise", invalid="raise"):
-                hessian[indices, indices] += self.torque_step_weight
-                gradient[indices] -= self.torque_step_weight*self._last_torque
+                if self._step_metric is None:
+                    hessian[indices, indices] += self.torque_step_weight
+                    gradient[indices] -= self.torque_step_weight*self._last_torque
+                else:
+                    block = self._torque_slice
+                    hessian[block, block] += self._step_metric
+                    gradient[block] -= self._step_metric @ self._last_torque
                 if self._previous_torque is not None:
                     predicted = 2.*self._last_torque-self._previous_torque
                     hessian[indices, indices] += self.torque_curvature_weight
@@ -813,6 +859,7 @@ class TubeContactWBC(RobustContactWBC):
                  force_basis=None, posture_radius=None, posture_rate=None,
                  posture_decay_rate=None, joint_velocity_error=None,
                  torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
+                 torque_step_pairs=(),
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
                  projection_solver="python", com_reference_alpha=1., com_reference_kernel=None):
@@ -820,7 +867,7 @@ class TubeContactWBC(RobustContactWBC):
                          posture_radius=posture_radius, posture_rate=posture_rate,
                          posture_decay_rate=posture_decay_rate, joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
-                         torque_curvature_weight=torque_curvature_weight,
+                         torque_curvature_weight=torque_curvature_weight, torque_step_pairs=torque_step_pairs,
                          initial_torque=initial_torque, com_bias_limit=com_bias_limit,
                          com_bias_alpha=com_bias_alpha, com_observer_gain=com_observer_gain,
                          com_tracking_rate=com_tracking_rate, com_kalman_alpha=com_kalman_alpha,

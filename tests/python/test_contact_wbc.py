@@ -2576,6 +2576,7 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
         "--position-feedback-ramp", ".00275", "--position-feedback-curve", "quadratic",
         "--com-axis-radii", ".00398", ".00398", ".00395",
         "--torque-step-weight", "2", "--joint-step-weight", "left_ankle_joint", "1.5",
+        "--joint-step-pair", "left_hip_roll_joint", "right_hip_roll_joint", "-0.5",
     ])
     monkeypatch.setattr(sys, "path", sys.path.copy())
     runpy.run_path(str(script), run_name="__main__")
@@ -2583,6 +2584,9 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     assert [r["backend"] for r in rows] == ["weighted", "robust", "priority", "tube"]
     assert all(r["position_feedback_curve"] == "quadratic" for r in rows)
     assert "joint_step_weights" not in rows[0]
+    assert "joint_step_pairs" not in rows[0]
+    assert all(r["joint_step_pairs"] == [["left_hip_roll_joint", "right_hip_roll_joint", -.5]]
+               for r in rows[1:])
     assert all(r["joint_step_weights"] == {"left_ankle_joint": 1.5} for r in rows[1:])
     assert all("com_axis_radii_m" not in r for r in rows[:-1])
     assert rows[-1]["com_axis_radii_m"] == [.00398, .00398, .00395]
@@ -2618,3 +2622,109 @@ def test_tube_solve_prepares_one_soft_reference_and_keeps_raw_bounds(stance, mon
     controller.solve(state, shifted, target_velocity=velocity)
     assert len(calls) == 1
     np.testing.assert_array_equal(calls[0][1], shifted)
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_torque_pairs_preserve_bounds_and_use_last_successful_command(stance, kind):
+    robot, state = stance
+    target = robot.terms(state).com
+    weights = np.ones(robot.na)
+    weights[1], weights[6] = 4., 9.
+    pairs = [[1, 6, -.5], [0, 5, 1.], [2, 7, -1.]]
+    kwargs = {"com_radius": .02} if kind is TubeContactWBC else {}
+    plain = kind(robot, state, torque_step_limit=.2, **kwargs)
+    coupled = kind(robot, state, torque_step_limit=.2, torque_step_weight=weights,
+                   torque_step_pairs=pairs, torque_curvature_weight=.1, **kwargs)
+    pairs[0][2] = 2.
+    assert coupled.torque_step_pairs[0] == (1, 6, -.5)
+    initial = coupled.solve(state, target).command.torque
+    np.testing.assert_allclose(plain.solve(state, target).command.torque, initial)
+    before = plain.formulate(state, target).problem
+    after = coupled.formulate(state, target).problem
+    for field in ("constraint", "lower", "upper"):
+        np.testing.assert_array_equal(getattr(before, field), getattr(after, field))
+    block = slice(robot.nv, robot.nv+robot.na)
+    metric = np.diag(weights)
+    metric[1, 6] = metric[6, 1] = -3.
+    metric[0, 5] = metric[5, 0] = 1.
+    metric[2, 7] = metric[7, 2] = -1.
+    np.testing.assert_allclose((after.hessian-before.hessian)[block, block], metric)
+    np.testing.assert_allclose((after.gradient-before.gradient)[block], -metric @ initial)
+    changed = coupled.solve(state, target+[0., .005, 0.]).command.torque
+    assert np.max(abs(changed-initial)) <= .2+1e-8
+    third = coupled.formulate(state, target).problem
+    np.testing.assert_allclose((third.gradient-before.gradient)[block],
+                               -metric @ changed-.1*(2.*changed-initial))
+    coupled.reset()
+    np.testing.assert_array_equal(coupled.formulate(state, target).problem.hessian, before.hessian)
+
+
+def test_reject_invalid_torque_pairs(stance):
+    bad = [None, [0], [(1, 2)], [(0, 0, .5)], [(0, 1, .1), (1, 2, .2)]]
+    bad.extend([[(i, 1, .5)] for i in (False, -1, .1, 19, "0")])
+    bad.extend([[(0, 1, rho)] for rho in (True, np.nan, np.inf, -1.01, 1.1, [.5], "1")])
+    for pairs in bad:
+        with pytest.raises(ValueError, match="torque_step_pairs"):
+            RobustContactWBC(*stance, torque_step_weight=1., torque_step_pairs=pairs)
+    with pytest.raises(ValueError, match="positive weights"):
+        RobustContactWBC(*stance, torque_step_pairs=[(0, 1, .5)])
+
+
+def test_named_torque_pairs_report_actual_joint_changes(monkeypatch):
+    pytest.importorskip("pinocchio")
+    import compare_contact_wbc as demo
+
+    commands = []
+    solve = TubeContactWBC.solve
+
+    def capture(controller, *args, **kwargs):
+        result = solve(controller, *args, **kwargs)
+        commands.append(result.command.torque.copy())
+        return result
+
+    monkeypatch.setattr(TubeContactWBC, "solve", capture)
+    pair = ["left_hip_roll_joint", "right_hip_roll_joint", "-0.5"]
+    frames = []
+    row = demo.trial("tube", steps=30, torque_step_weight=2., joint_step_pairs=[pair],
+                     trace_pair=pair[:2], frames=frames)
+    assert row["joint_step_pairs"] == [[*pair[:2], -.5]]
+    changes = np.diff(commands, axis=0)
+    assert row["trace_pair"] == pair[:2]
+    left, right = (row["joint_names"].index(name) for name in pair[:2])
+    for key, sign in (("pairSum", 1.), ("pairDiff", -1.)):
+        signal = abs(changes[:, left]+sign*changes[:, right])/np.sqrt(2.)
+        np.testing.assert_allclose([f[key] for f in frames[2:]], signal, atol=5.01e-9)
+        assert row["peak_steps"][key] == int(signal.argmax())+2
+    per_joint = np.sqrt(np.mean(changes**2, axis=0))
+    assert row["rms_joint_torque_change_Nm"] == pytest.approx(dict(zip(row["joint_names"], per_joint)))
+    assert row["rms_all_torque_change_Nm"] == pytest.approx(np.sqrt(np.mean(changes**2)))
+    assert row["rms_torque_change_Nm"] == pytest.approx(np.sqrt(np.mean(np.max(abs(changes), axis=1)**2)))
+    assert "rms_all_torque_change_Nm" not in demo.trial("tube", steps=1)
+    with pytest.raises(ValueError, match="actuated joint"):
+        demo.trial("tube", steps=1, joint_step_pairs=[("root_joint", pair[1], .2)])
+    with pytest.raises(ValueError, match="bounded controller"):
+        demo.trial("weighted", steps=1, joint_step_pairs=[pair])
+
+
+@pytest.mark.parametrize("mode, offset", [
+    ("pair_random", 3648), ("pair_check", 3744), ("pair_holdout", 3840), ("axis_check", 3360),
+])
+def test_bilateral_profiles_pair_noise_and_isolate_feedback_distance(mode, offset, monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    names = ["prop30", "roll50", "plain260", "roll260"]
+    rows = list(study.compare(14, cycles=2, recovery=mode, selected=names))
+    assert [r["profile"] for r in rows] == names
+    pair = (("left_hip_roll_joint", "right_hip_roll_joint", -.5),)
+    assert [c["joint_step_pairs"] for c in calls] == [(), pair, (), pair]
+    assert [c["position_feedback_ramp"] for c in calls] == [.00275]*2+[.0026]*2
+    for row, c in zip(rows, calls):
+        assert row["case"] == offset+14
+        assert row["restart_spike_steps"] == rows[0]["restart_spike_steps"]
+        assert ("loss_start_step" in row) == (mode not in ("pair_random", "pair_holdout"))
+        assert c["torque_step_limit"] == .5
+        assert c["propagate_after"] == 6
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+        np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
