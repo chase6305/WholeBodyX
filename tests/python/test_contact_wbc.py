@@ -2728,3 +2728,20 @@ def test_bilateral_profiles_pair_noise_and_isolate_feedback_distance(mode, offse
         assert c["propagate_after"] == 6
         np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
         np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
+
+
+def test_shoulder_profile_tightens_only_roll_radii_and_delays_reacquisition(monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    rows = list(study.compare(74, cycles=2, recovery="pair_validation", selected=["roll260", "shoulder337"]))
+    base, guard = calls
+    assert [r["case"] for r in rows] == [4010, 4010]
+    assert "loss_start_step" not in rows[0]
+    assert rows[0]["restart_spike_steps"] == rows[1]["restart_spike_steps"]
+    assert (base["resume_delay"], guard["resume_delay"]) == (10, 20)
+    assert dict(guard["joint_radii"]) == dict(base["joint_radii"],
+                                              left_shoulder_roll_joint=.337, right_shoulder_roll_joint=.337)
+    assert guard["joint_step_pairs"] == base["joint_step_pairs"]
+    assert guard["posture_radius"] == base["posture_radius"] == .35

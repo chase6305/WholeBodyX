@@ -289,7 +289,15 @@ PAIR_PROFILES = {
     "roll240": replace(_ROLL50, feedback_ramp=.0024),
     "drift80": replace(_ROLL50, early_error=.00008),
 }
+# H1 starts with neutral shoulders. Keep 3 mrad inside the tighter
+# 0.34 rad shoulder roll limits while angle packets are unavailable.
+PAIR_PROFILES["shoulder337"] = replace(
+    PAIR_PROFILES["roll260"], resume_delay=20,
+    joint_radii=tuple((name, .337 if name.endswith("shoulder_roll_joint") else radius)
+                      for name, radius in _ROLL50.joint_radii),
+)
 RECOVERY_PROFILES = {
+    "pair_validation": PAIR_PROFILES,
     "pair_holdout": PAIR_PROFILES,
     "pair_random": PAIR_PROFILES,
     "pair_check": PAIR_PROFILES,
@@ -313,6 +321,7 @@ RECOVERY_PROFILES = {
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "pair_validation": (41, 657163, 536311),
     "pair_holdout": (40, 240349, 474089),
     "pair_check": (39, 347929, 951413),
     "pair_random": (38, 620651, 301663),
@@ -564,7 +573,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
-    restart_spike = recovery in ("restart", "reserve_random", "axis_random", "pair_random", "pair_holdout") or phased
+    restart_spike = recovery in ("restart", "reserve_random", "axis_random", "pair_random", "pair_holdout",
+                                 "pair_validation") or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
