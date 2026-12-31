@@ -182,19 +182,24 @@ UPPER_RADII = tuple(
 ) + (("torso_joint", .3495),)
 _SLOW = replace(WINDOW["window6"], tracking_rate=44.)
 _CARRY = replace(_SLOW, position_damping=.003, joint_radii=UPPER_RADII, propagate_after=MAX_DELAY)
+_SCHEDULED = replace(_CARRY, stabilization_rate=10., tracking_rate=48., age_tracking=True)
 RECOVERY = {
     "window6": WINDOW["window6"],
     "slow44": _SLOW,
     "carry44": _CARRY,
     "correct44": replace(_CARRY, stabilization_rate=10.),
     "correct48": replace(_CARRY, stabilization_rate=10., tracking_rate=48.),
-    "scheduled44": replace(_CARRY, stabilization_rate=10., tracking_rate=48., age_tracking=True),
+    "scheduled44": _SCHEDULED,
+    # Allow 1 mrad for drift on joints unconstrained by the two feet.
+    # Keep the independent 0.35 rad check unchanged.
+    "guard44": replace(_SCHEDULED, joint_radii=tuple((name, .349) for name, _ in UPPER_RADII)),
 }
 RECOVERY_SEEDS = {
     "screen": (16, 232393, 823184),
     "repeat": (17, 903191, 298673),
     "fresh": (18, 369253, 625091),
     "confirm": (19, 541843, 746239),
+    "holdout": (20, 628213, 357031),
     "jitter": (18, 369253, 625091),
     "aligned": (18, 369253, 625091),
     "sensitivity": (18, 369253, 625091),

@@ -2004,24 +2004,27 @@ def test_recovery_studies_isolate_feedback_settings_and_keep_packets_paired(monk
         return {}
 
     monkeypatch.setattr(study, "trial", record)
-    for mode, case in (("screen", 1538), ("repeat", 1634), ("fresh", 1730), ("jitter", 1730)):
+    for mode, case in (("screen", 1538), ("repeat", 1634), ("fresh", 1730), ("jitter", 1730),
+                       ("confirm", 1826), ("holdout", 1922)):
         rows = list(study.compare(2, recovery=mode))
         assert [r["profile"] for r in rows] == [
-            "window6", "slow44", "carry44", "correct44", "correct48", "scheduled44"
+            "window6", "slow44", "carry44", "correct44", "correct48", "scheduled44", "guard44"
         ]
         assert all(r["study"] == "recovery_"+mode and r["case"] == case for r in rows)
         assert all(("loss_block_steps" in r) == (mode != "jitter") for r in rows)
-        batch = calls[-6:]
+        batch = calls[-7:]
         for c in batch:
             np.testing.assert_array_equal(c["encoder_filter"].schedule, batch[0]["encoder_filter"].schedule)
             assert c["torque_step_limit"] == .5 and c["posture_radius"] == .35
-        assert [c["com_tracking_rate"] for c in batch] == [48., 44., 44., 44., 48., 48.]
-        assert [c["stabilization_rate"] for c in batch] == [None, None, None, 10., 10., 10.]
-        assert [c["propagate_after"] for c in batch] == [None, None, 10, 10, 10, 10]
-        assert [len(c["joint_radii"]) for c in batch] == [0, 0, 9, 9, 9, 9]
-        assert all(c["tracking_schedule"] is None for c in batch[:-1])
-        assert batch[-1]["tracking_schedule"].stream is batch[-1]["encoder_filter"]
-    assert not np.array_equal(calls[-7]["encoder_filter"].schedule, calls[-1]["encoder_filter"].schedule)
+        assert [c["com_tracking_rate"] for c in batch] == [48., 44., 44., 44., 48., 48., 48.]
+        assert [c["stabilization_rate"] for c in batch] == [None, None, None, 10., 10., 10., 10.]
+        assert [c["propagate_after"] for c in batch] == [None, None, 10, 10, 10, 10, 10]
+        assert [len(c["joint_radii"]) for c in batch] == [0, 0, 9, 9, 9, 9, 9]
+        assert all(c["tracking_schedule"] is None for c in batch[:-2])
+        for c, radius in zip(batch[-2:], (.3495, .349)):
+            assert c["tracking_schedule"].stream is c["encoder_filter"]
+            assert all(value == radius for _, value in c["joint_radii"])
+    assert not np.array_equal(calls[-8]["encoder_filter"].schedule, calls[-1]["encoder_filter"].schedule)
     list(study.compare(2, recovery="sensitivity"))
     assert [c["stabilization_rate"] for c in calls[-3:]] == [8., 10., 12.]
     with pytest.raises(ValueError, match="only one"):
@@ -2098,3 +2101,62 @@ def test_tracking_rate_can_change_without_resetting_torque_history(stance, kind)
         assert controller.com_tracking_rate == 44.
     controller.com_tracking_rate = None
     assert controller.com_tracking_rate is None
+
+
+def test_tracker_matches_first_nonzero_defect_and_retries_after_failed_rate_fit(stance, monkeypatch):
+    from dataclasses import replace
+    from wholebodyx import FixedContactTracker
+    import wholebodyx.contact_tracking as tracking
+
+    robot, initial = stance
+    anchors = robot.terms(initial).contact_poses
+    dt, damping = .005, .003
+    tracker = FixedContactTracker(robot, anchors, position_damping=damping,
+                                  velocity_damping=damping, stabilization_rate=10.)
+    start = tracker.update(initial)
+    assert not np.any(start.v)
+    sample = replace(initial, stamp=dt, v=np.linspace(-.3, .3, robot.nv))
+
+    # With zero initial twist and drift, compute the first nonzero
+    # integration error using full dynamics and independent SVD solves.
+    def fit(j, rhs):
+        matrix = np.vstack([j[:, 6:], damping*np.eye(robot.na)])
+        return np.linalg.lstsq(matrix, np.r_[rhs, np.zeros(robot.na)], rcond=None)[0]
+
+    j0 = robot.terms(start).contact_jacobian
+    v = sample.v.copy()
+    v[6:] += fit(j0, -j0@v)
+    q = robot.pin.integrate(robot.model, start.q, .5*dt*v)
+    predicted = robot.terms(replace(sample, q=q))
+    j1 = predicted.contact_jacobian
+    residual = np.concatenate([robot.pin.log6(a.inverse()*b).vector
+                               for a, b in zip(anchors, predicted.contact_poses)])
+    twist = (j1-j0)@v
+    offset = residual-.5*dt*(j1@v)+.5*dt*twist
+    assert np.linalg.norm(twist) > 1.e-7
+    q[:7] = sample.q[:7]
+    terms = robot.terms(replace(sample, q=q))
+    delta = np.concatenate([robot.pin.log6(a.inverse()*b).vector
+                            for a, b in zip(terms.contact_poses, anchors)])
+    q[7:] += fit(terms.contact_jacobian, delta+offset)
+    j = robot.terms(replace(sample, q=q)).contact_jacobian
+    expected = sample.v.copy()
+    expected[6:] += fit(j, twist-j@sample.v)
+
+    correction = tracking._joint_correction
+    calls = 0
+
+    def fail_last(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise ArithmeticError("final rate fit")
+        return correction(*args)
+
+    with monkeypatch.context() as context:
+        context.setattr(tracking, "_joint_correction", fail_last)
+        with pytest.raises(ArithmeticError, match="final rate fit"):
+            tracker.update(sample, propagate=True)
+    result = tracker.update(sample, propagate=True)
+    np.testing.assert_allclose(result.q, q, atol=2.e-12, rtol=0.)
+    np.testing.assert_allclose(result.v, expected, atol=2.e-12, rtol=0.)
