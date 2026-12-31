@@ -58,8 +58,10 @@ class CoMReferenceManager:
     use measured position and velocity. The default is full feedback.
 
     Optional position_feedback_ramp (metres) scales the scheduled
-    position gain linearly from zero to periodic_feedback as the largest
-    absolute horizontal error increases from zero to that distance.
+    position gain from zero to periodic_feedback as the largest absolute
+    horizontal error increases from zero to that distance. The default
+    position_feedback_curve="linear" uses the capped error fraction.
+    "quadratic" squares this fraction, attenuating small corrections.
     The velocity gain is independent. Early updates apply elapsed-time
     scaling after the ramp. Recovery still uses the measured state.
 
@@ -75,7 +77,8 @@ class CoMReferenceManager:
 
     def __init__(self, planner, *, replan_period=0.1, tracking_tolerance=0.03,
                  periodic_feedback=1., periodic_velocity_feedback=None, position_feedback_ramp=None,
-                 early_replan_error=None, min_replan_period=None, early_replan_mode="absolute"):
+                 position_feedback_curve="linear", early_replan_error=None,
+                 min_replan_period=None, early_replan_mode="absolute"):
         if not all(
             callable(getattr(planner, name, None)) for name in ("plan", "reset", "validate_plan")
         ):
@@ -110,6 +113,11 @@ class CoMReferenceManager:
             if ramp.ndim or ramp.dtype.kind not in "iuf" or not 0. < float(ramp) <= self.tracking_tolerance:
                 raise ValueError("position_feedback_ramp must be positive and within tracking_tolerance")
             position_feedback_ramp = float(ramp)
+        if not isinstance(position_feedback_curve, str) or position_feedback_curve not in ("linear", "quadratic"):
+            raise ValueError("position_feedback_curve must be linear or quadratic")
+        if position_feedback_curve != "linear" and position_feedback_ramp is None:
+            raise ValueError("quadratic position_feedback_curve requires position_feedback_ramp")
+        self._position_feedback_curve = position_feedback_curve
         self._position_feedback_ramp = position_feedback_ramp
         self._periodic_feedback = _feedback(periodic_feedback, "periodic_feedback")
         self._periodic_velocity_feedback = (
@@ -129,6 +137,10 @@ class CoMReferenceManager:
     @property
     def position_feedback_ramp(self):
         return self._position_feedback_ramp
+
+    @property
+    def position_feedback_curve(self):
+        return self._position_feedback_curve
 
     @property
     def periodic_velocity_feedback(self):
@@ -156,7 +168,8 @@ class CoMReferenceManager:
             return measured
         gain = self.periodic_feedback
         if ramp is not None:
-            gain *= min(float(np.max(np.abs(dp))), ramp) / ramp
+            scale = min(float(np.max(np.abs(dp))), ramp) / ramp
+            gain *= scale*scale if self.position_feedback_curve == "quadratic" else scale
         return CoMState(
             np.r_[position + _elapsed_gain(gain, fraction) * dp, measured.position[2]],
             np.r_[velocity + _elapsed_gain(self.periodic_velocity_feedback, fraction) * dv, measured.velocity[2]],
