@@ -2025,6 +2025,16 @@ def test_recovery_studies_isolate_feedback_settings_and_keep_packets_paired(monk
             assert c["tracking_schedule"].stream is c["encoder_filter"]
             assert all(value == radius for _, value in c["joint_radii"])
     assert not np.array_equal(calls[-8]["encoder_filter"].schedule, calls[-1]["encoder_filter"].schedule)
+    rows = list(study.compare(2, recovery="effort"))
+    assert [r["profile"] for r in rows] == ["guard44", "step150", "curve50", "joint50"]
+    assert all(r["case"] == 2018 for r in rows)
+    batch = calls[-4:]
+    assert [(c["torque_step_weight"], c["torque_curvature_weight"]) for c in batch] == [
+        (1., 0.), (1.5, 0.), (1., .5), (1.5, .5)
+    ]
+    for c in batch:
+        assert c["torque_step_limit"] == .5 and c["joint_radii"] == batch[0]["joint_radii"]
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, batch[0]["encoder_filter"].schedule)
     list(study.compare(2, recovery="sensitivity"))
     assert [c["stabilization_rate"] for c in calls[-3:]] == [8., 10., 12.]
     with pytest.raises(ValueError, match="only one"):

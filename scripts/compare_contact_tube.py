@@ -194,12 +194,21 @@ RECOVERY = {
     # Keep the independent 0.35 rad check unchanged.
     "guard44": replace(_SCHEDULED, joint_radii=tuple((name, .349) for name, _ in UPPER_RADII)),
 }
+# Cross the two torque costs on the same guarded estimator and hard limits.
+_GUARD = RECOVERY["guard44"]
+RECOVERY_EFFORT = {
+    "guard44": _GUARD,
+    "step150": replace(_GUARD, torque_step_weight=1.5),
+    "curve50": replace(_GUARD, torque_curvature_weight=.5),
+    "joint50": replace(_GUARD, torque_step_weight=1.5, torque_curvature_weight=.5),
+}
 RECOVERY_SEEDS = {
     "screen": (16, 232393, 823184),
     "repeat": (17, 903191, 298673),
     "fresh": (18, 369253, 625091),
     "confirm": (19, 541843, 746239),
     "holdout": (20, 628213, 357031),
+    "effort": (21, 753023, 821227),
     "jitter": (18, 369253, 625091),
     "aligned": (18, 369253, 625091),
     "sensitivity": (18, 369253, 625091),
@@ -333,7 +342,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             raise ValueError("unknown recovery dataset")
         block, force_seed, position_seed = RECOVERY_SEEDS[recovery]
         profiles, sensors, study = RECOVERY, 100, "recovery_"+recovery
-        if recovery == "sensitivity":
+        if recovery == "effort":
+            profiles = RECOVERY_EFFORT
+        elif recovery == "sensitivity":
             profiles = {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)}
         jitter, loss_block = True, None if recovery == "jitter" else 160
     elif outage is not None:
