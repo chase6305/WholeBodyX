@@ -282,6 +282,9 @@ class ContactWBC:
     sole wrenches. Each contact contributes six [force; moment] coordinates.
     """
 
+    # Subclasses can reserve trailing task rows in the single QP copy.
+    _extra_constraint_rows = 0
+
     def __init__(self, dynamics, initial, friction=0.6):
         if not np.isfinite(friction) or friction <= 0:
             raise ValueError("friction must be positive")
@@ -305,13 +308,17 @@ class ContactWBC:
             self._physical_wrench_constraint[row : row + len(cone), 6 * foot : 6 * foot + 6] = cone
             row += len(cone)
         self._planning_wrench_constraint = self._physical_wrench_constraint.copy()
-        rows = self._cone_start + row
+        self._cone_rows = slice(self._cone_start, self._cone_start + row)
+        rows = self._cone_rows.stop + self._extra_constraint_rows
         self._constraint_template = np.zeros((rows, decision_count))
         self._constraint_template[self._bounds_start : self._cone_start, : nv + na] = np.eye(
             nv + na
         )
         self._lower_template, self._upper_template = np.zeros(rows), np.zeros(rows)
-        self._lower_template[self._cone_start :] = -np.inf
+        self._acceleration_rows = slice(self._bounds_start, self._bounds_start + nv)
+        self._lower_template[self._acceleration_rows] = -40.
+        self._upper_template[self._acceleration_rows] = 40.
+        self._lower_template[self._cone_rows] = -np.inf
         self._scale = np.r_[np.ones(nv), np.full(na, 50.0), np.full(nc, 300.0)]
         self._update_contact_cone()
         ContactWBC.reset(self)
@@ -345,7 +352,7 @@ class ContactWBC:
 
     def _update_contact_cone(self):
         start = self.robot.nv + self.robot.na
-        self._constraint_template[self._cone_start :, start:] = self._planning_wrench_constraint
+        self._constraint_template[self._cone_rows, start:] = self._planning_wrench_constraint
 
     def contact_violation(self, wrench):
         """Check actual local sole wrenches using the controller's contact bounds."""
@@ -456,7 +463,7 @@ class ContactWBC:
         lower, upper = self._lower_template.copy(), self._upper_template.copy()
         lower[:nv] = upper[:nv] = -bias
         lower[nv : nv + nc] = upper[nv : nv + nc] = contact_rhs
-        acceleration_lower, acceleration_upper = np.full(nv, -40.0), np.full(nv, 40.0)
+        acceleration_lower, acceleration_upper = lower[self._acceleration_rows], upper[self._acceleration_rows]
         v_min, v_max = self._joint_velocity_bounds(state)
         velocity = np.minimum(robot.model.velocityLimit[6:], 2.0)
         acceleration_lower[6:] = np.maximum(acceleration_lower[6:], (-velocity - v_min) / dt)
@@ -484,13 +491,11 @@ class ContactWBC:
         acceleration_upper[6:] = np.minimum(
             acceleration_upper[6:], (upper_speed - v_max) / dt
         )
-        lower[self._bounds_start : self._bounds_start + nv] = acceleration_lower
-        upper[self._bounds_start : self._bounds_start + nv] = acceleration_upper
         lower[self._bounds_start + nv : self._cone_start] = -robot.model.effortLimit[6:]
         upper[self._bounds_start + nv : self._cone_start] = robot.model.effortLimit[6:]
         constraint, lower, upper = self._contact_constraints(
             state, dt, terms, constraint, lower, upper,
-            (target_com, target_velocity, target_acceleration),
+            (target_com, target_velocity, target_acceleration), (v_min, v_max),
         )
         self._contact_objective(hessian, gradient)
         problem = QuadraticProgram(hessian, gradient, constraint, lower, upper)
@@ -516,7 +521,7 @@ class ContactWBC:
     def _contact_objective(self, hessian, gradient):
         """Let specialized controllers add costs before freezing the QP."""
 
-    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
+    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference, velocity_bounds):
         """Let specialized controllers add tasks or tighten physical bounds."""
         return constraint, lower, upper
 

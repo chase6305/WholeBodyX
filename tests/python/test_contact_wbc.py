@@ -2379,3 +2379,25 @@ def test_larger_planning_cone_reserve_keeps_the_other_settings(mode):
     assert profiles["margin4"].reserve == .045
     assert profiles["cone75"] == replace(profiles["margin4"], reserve=.075)
     assert profiles["timed75"] == replace(profiles["margin4"], reserve_ceiling=.075)
+
+
+def test_tube_template_separates_contact_cone_updates_from_task_rows(stance):
+    robot, state = stance
+    reference = robot.terms(state).com
+    options = dict(posture_radius=.35, posture_rate=8., joint_velocity_error=.018)
+    tube = TubeContactWBC(robot, state, com_radius=.004, **options)
+    robust = RobustContactWBC(robot, state, **options)
+    first = tube.formulate(state, reference).problem
+    saved = first.constraint.copy()
+    for reserve in (.045, .075, .045):
+        tube.contact_reserve = robust.contact_reserve = reserve
+        full = tube.formulate(state, reference).problem
+        base = robust.formulate(state, reference).problem
+        for field in ("constraint", "lower", "upper"):
+            values = getattr(full, field)
+            np.testing.assert_array_equal(values[:-3], getattr(base, field))
+            np.testing.assert_array_equal(values[-3:], getattr(first, field)[-3:])
+        np.testing.assert_array_equal(full.constraint[-3:, :robot.nv], robot.terms(state).com_jacobian)
+        assert not full.constraint[-3:, robot.nv:].any()
+        assert not np.array_equal(full.constraint, saved)
+        np.testing.assert_array_equal(first.constraint, saved)

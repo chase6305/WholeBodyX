@@ -637,11 +637,11 @@ class RobustContactWBC(ContactWBC):
                     hessian[indices, indices] += self.torque_curvature_weight
                     gradient[indices] -= self.torque_curvature_weight*predicted
 
-    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
+    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference, velocity_bounds):
         robot = self.robot
         model, nv = robot.model, robot.nv
         q = state.q[7:]
-        v_min, v_max = self._joint_velocity_bounds(state)
+        v_min, v_max = velocity_bounds
         low, high = model.lowerPositionLimit[7:], model.upperPositionLimit[7:]
         if self.posture_radius is not None:
             low = np.maximum(low, self.nominal[7:]-self.posture_radius)
@@ -807,6 +807,8 @@ class TubeContactWBC(RobustContactWBC):
     velocity/acceleration feedforward always use the supplied reference.
     """
 
+    _extra_constraint_rows = 3
+
     def __init__(self, dynamics, initial, friction=.6, *, com_radius, com_rate=8., com_decay_rate=None,
                  force_basis=None, posture_radius=None, posture_rate=None,
                  posture_decay_rate=None, joint_velocity_error=None,
@@ -897,7 +899,7 @@ class TubeContactWBC(RobustContactWBC):
         self._next_reference = (result.command.valid_until, float(dt), predicted, pending)
         return result
 
-    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference):
+    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference, velocity_bounds):
         position, velocity, acceleration = reference
         kp, kd = self._tube_gains(self.com_rate, dt, self.com_decay_rate)
         with np.errstate(over="raise", invalid="raise"):
@@ -908,12 +910,12 @@ class TubeContactWBC(RobustContactWBC):
                 low, high = target-width, target+width
             except FloatingPointError as exc:
                 raise ValueError("unrepresentable com_radius or tracking target") from exc
-        rows = np.zeros((3, constraint.shape[1]))
-        rows[:, :self.robot.nv] = terms.com_jacobian
-        # Include these rows before applying the support of the force box.
+        # The template already has three zero rows after the wrench cone.
+        # Populate them before applying the support of the force box.
+        constraint[-3:, :self.robot.nv] = terms.com_jacobian
+        lower[-3:], upper[-3:] = low, high
         matrix, lo, hi = super()._contact_constraints(
-            state, dt, terms, np.concatenate((constraint, rows)), np.concatenate((lower, low)),
-            np.concatenate((upper, high)), reference
+            state, dt, terms, constraint, lower, upper, reference, velocity_bounds
         )
         if (lo[-3:] > hi[-3:]).any():
             raise RuntimeError("CoM tube is too narrow for the force bounds")
