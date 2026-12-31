@@ -2565,7 +2565,7 @@ def test_early_propagation_changes_only_age_threshold_on_new_inputs(monkeypatch,
     np.testing.assert_array_equal(calls[0]["encoder_filter"].schedule, calls[1]["encoder_filter"].schedule)
 
 
-def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, capsys):
+def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, capsys, tmp_path):
     pytest.importorskip("pinocchio")
     import runpy
     import sys
@@ -2577,6 +2577,7 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
         "--com-axis-radii", ".00398", ".00398", ".00395",
         "--torque-step-weight", "2", "--joint-step-weight", "left_ankle_joint", "1.5",
         "--joint-step-pair", "left_hip_roll_joint", "right_hip_roll_joint", "-0.5",
+        "--html", str(tmp_path / "pair.html"),
     ])
     monkeypatch.setattr(sys, "path", sys.path.copy())
     runpy.run_path(str(script), run_name="__main__")
@@ -2585,6 +2586,8 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     assert all(r["position_feedback_curve"] == "quadratic" for r in rows)
     assert "joint_step_weights" not in rows[0]
     assert "joint_step_pairs" not in rows[0]
+    assert all(r["trace_pair"] == ["left_hip_roll_joint", "right_hip_roll_joint"] for r in rows)
+    assert all({"pairSum", "pairDiff"} <= r["peak_steps"].keys() for r in rows)
     assert all(r["joint_step_pairs"] == [["left_hip_roll_joint", "right_hip_roll_joint", -.5]]
                for r in rows[1:])
     assert all(r["joint_step_weights"] == {"left_ankle_joint": 1.5} for r in rows[1:])

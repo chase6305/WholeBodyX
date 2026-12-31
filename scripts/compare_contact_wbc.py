@@ -762,6 +762,8 @@ if __name__ == "__main__":
     if selected == "weighted" and (options["joint_step_weights"] or options["joint_step_pairs"]):
         parser.error("joint torque change costs require a bounded controller")
     html = options.pop("html")
+    if html is not None and options["joint_step_pairs"]:
+        options["trace_pair"] = options["joint_step_pairs"][0][:2]
     runs = []
     for name in (CONTROLLERS if selected == "all" else (selected,)):
         frames = [] if html is not None else None
