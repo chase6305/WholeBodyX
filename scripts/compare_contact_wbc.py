@@ -208,7 +208,10 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             raise ValueError("com_bias_limit must be finite and nonnegative")
     if posture_radius is not None and (not np.isfinite(posture_radius) or posture_radius < 0.):
         raise ValueError("posture radius must be finite and nonnegative")
-    if not np.isfinite(com_radius) or com_radius < 0.:
+    com_radii = np.asarray(com_radius)
+    if com_radii.shape not in ((), (3,)) or com_radii.dtype.kind not in "iuf":
+        raise ValueError("CoM radius must be a real scalar or three-vector")
+    if not np.isfinite(com_radii).all() or (com_radii < 0.).any():
         raise ValueError("CoM radius must be finite and nonnegative")
     push, budget = np.asarray(push, dtype=float), np.asarray(budget, dtype=float)
     if push.shape != (3,) or budget.shape != (3,) or not np.isfinite([push, budget]).all():
@@ -404,7 +407,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             results.get("joint_velocity_error_rad_s"), list):
         results.update(joint_names=joint_names)
     if backend == "tube":
-        results.update(com_radius_m=com_radius, com_rate_per_s=com_rate)
+        results["com_rate_per_s"] = com_rate
+        if com_radii.ndim:
+            results["com_axis_radii_m"] = controller.com_radius.tolist()
+        else:
+            results["com_radius_m"] = float(com_radii)
     peak_error = squared = torque = contact = violation = motion = shift = 0.
     cycle_squared = 0.
     cycle_rms = []
@@ -664,14 +671,20 @@ if __name__ == "__main__":
     observer.add_argument("--com-observer-gain", type=float,
                         help="position observer in (0,1], requires --com-bias-limit and default alpha")
     parser.add_argument("--contact-reserve", type=float, help="shrink contact cones by a fraction in [0, .75]")
-    parser.add_argument("--com-radius", type=float, default=.004,
-                        help="CoM position radius per axis in m for tube")
+    radii = parser.add_mutually_exclusive_group()
+    radii.add_argument("--com-radius", type=float, default=.004,
+                       help="common CoM position radius in m for tube")
+    radii.add_argument("--com-axis-radii", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                       help="world-axis CoM position radii in m for tube")
     parser.add_argument("--com-rate", type=float, default=8.,
                         help="CoM tracking response rate in 1/s for tube")
     parser.add_argument("--com-decay-rate", type=float,
                         help="filtered CoM error contraction rate in 1/s for tube")
     parser.add_argument("--html", type=Path, help="write an offline comparison and pose replay")
     options = vars(parser.parse_args())
+    axis_radii = options.pop("com_axis_radii")
+    if axis_radii is not None:
+        options["com_radius"] = axis_radii
     selected = options.pop("backend")
     html = options.pop("html")
     runs = []

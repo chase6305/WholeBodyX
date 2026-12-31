@@ -23,7 +23,7 @@ class Profile:
     posture_decay: float | None
     damping: float | None = None
     reserve: float = .02
-    radius: float = .004
+    radius: float | tuple[float, float, float] = .004
     velocity_error: float = .015
     tracking_rate: float = 32.
     period: float = .1

@@ -651,6 +651,8 @@ function draw() {
   if (r.posture_decay_rate_per_s!=null) extra.push("关节收缩 "+r.posture_decay_rate_per_s+" s⁻¹");
   if (r.com_decay_rate_per_s!=null) extra.push("质心收缩 "+r.com_decay_rate_per_s+" s⁻¹");
   if (r.jerk_preview) extra.push("加加速度前馈");
+  if (r.com_axis_radii_m) extra.push("质心规划半径 X / Y / Z · "+
+    r.com_axis_radii_m.map(v=>Number((1000*v).toFixed(3))).join(" / ")+" mm");
   if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
   $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :
       (extra.join(" · ") || "拖动旋转视角");

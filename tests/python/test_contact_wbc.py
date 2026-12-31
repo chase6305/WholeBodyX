@@ -2436,3 +2436,33 @@ def test_reserve_timing_pairs_inputs_across_control_profiles(mode, offset, monke
         assert rows[0]["restart_spike_steps"] == [1120, 2720]
     else:
         assert "loss_start_step" not in rows[0]
+
+
+def test_contact_trial_axis_radii_preserve_scalar_replay_and_outer_bounds():
+    pytest.importorskip("pinocchio")
+    from compare_contact_wbc import trial
+    from compare_contact_tube import observed_excesses
+
+    scalar = trial("tube", steps=4, com_radius=.004)
+    vector = trial("tube", steps=4, com_radius=[.004]*3)
+    assert vector.pop("com_axis_radii_m") == [.004]*3
+    assert scalar.pop("com_radius_m") == .004
+    assert vector == scalar
+    radii = np.array([.00398, .00398, .0039])
+    row = trial("tube", steps=4, com_radius=radii, torque_step_limit=.5,
+                posture_radius=.35, posture_rate=8.)
+    assert row["com_axis_radii_m"] == radii.tolist()
+    assert "com_radius_m" not in row
+    row["filtered_reference_axis_peak_mm"] = [0., 0., 3.99]
+    assert observed_excesses(row) == []
+    row["filtered_reference_axis_peak_mm"][2] = 4.01
+    assert observed_excesses(row) == ["filtered_com"]
+
+
+@pytest.mark.parametrize("bad", [True, "1", [1., 2.], [[1., 2., 3.]], [1., 1., -1.],
+                                 [1., np.nan, 1.], [np.inf, 1., 1.]])
+def test_contact_trial_rejects_invalid_axis_radii(bad):
+    from compare_contact_wbc import trial
+
+    with pytest.raises(ValueError, match="CoM radius"):
+        trial("tube", steps=1, com_radius=bad)
