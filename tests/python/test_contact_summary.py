@@ -78,6 +78,12 @@ def test_equal_loss_counts_must_also_match_start_time():
         summarize([x, dict(x, profile="y", loss_start_step=960)], "x", "y")
 
 
+def test_restart_spikes_must_share_the_same_sampling_times():
+    x = sample("x", 1, restart_spike_steps=[250, 1900])
+    with pytest.raises(ValueError, match="restart spikes"):
+        summarize([x, dict(x, profile="y", restart_spike_steps=[250, 1901])], "x", "y")
+
+
 def test_equal_pass_counts_can_hide_opposite_changes():
     rows = [sample(name, case) for case in (4, 3, 2, 1) for name in ("base", "new")]
     rows[0].update(peak_filtered_joint_change_rad=.351)

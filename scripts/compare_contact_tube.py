@@ -45,6 +45,7 @@ class Profile:
     joint_radii: tuple = ()
     propagate_after: int | None = None
     stabilization_rate: float | None = None
+    bias_limit: float | None = None
 
 
 PROFILES = {
@@ -201,6 +202,7 @@ RECOVERY_EFFORT = {
     "step150": replace(_GUARD, torque_step_weight=1.5),
     "curve50": replace(_GUARD, torque_curvature_weight=.5),
     "joint50": replace(_GUARD, torque_step_weight=1.5, torque_curvature_weight=.5),
+    "bounded150": replace(_GUARD, torque_step_weight=1.5, bias_limit=.009),
 }
 RECOVERY_SEEDS = {
     "screen": (16, 232393, 823184),
@@ -209,6 +211,7 @@ RECOVERY_SEEDS = {
     "confirm": (19, 541843, 746239),
     "holdout": (20, 628213, 357031),
     "effort": (21, 753023, 821227),
+    "restart": (22, 718681, 133979),
     "jitter": (18, 369253, 625091),
     "aligned": (18, 369253, 625091),
     "sensitivity": (18, 369253, 625091),
@@ -351,6 +354,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         profiles, sensors, study = RECOVERY, 100, "recovery_"+recovery
         if recovery == "effort":
             profiles = RECOVERY_EFFORT
+        elif recovery == "restart":
+            profiles = {k: RECOVERY_EFFORT[k] for k in ("step150", "bounded150")}
         elif recovery == "sensitivity":
             profiles = {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)}
         jitter, loss_block = True, None if recovery == "jitter" else 160
@@ -421,6 +426,14 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     options = scenario(index, seed=force_seed)
     velocity = options.pop("joint_velocity_noise")
     steps = len(velocity)*cycles
+    schedule = None
+    # Alternate in pairs so each phase covers both fixed and variable
+    # amplitudes. Choose before running the controller, never from its state.
+    start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
+    if loss_block is not None:
+        schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
+    elif jitter:
+        schedule = packet_schedule(steps, 257461+index)
     sigma = 0. if clean else 1.e-5
     # Repeat the force episode each cycle with fresh, paired sensor noise.
     if not clean:
@@ -438,17 +451,14 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             rng = np.random.default_rng(43204+index)
             segments = steps//200
             ticks = np.arange(segments)*200+rng.integers(1, 199, segments)
+            if recovery == "restart":
+                # Move that second's glitch to the first *sample* after
+                # each outage. Transport delays may reorder arrivals.
+                resumed = np.flatnonzero((schedule[:-1] < 0) & (schedule[1:] >= 0))+1
+                ticks[resumed//200] = resumed
             joints = rng.integers(0, position.shape[1], segments)
             position[ticks, joints] += .003*rng.choice([-1., 1.], segments)
         options.update(joint_velocity_noise=velocity, joint_position_noise=position)
-    schedule = None
-    # Alternate in pairs so each phase covers both fixed and variable
-    # amplitudes. Choose before running the controller, never from its state.
-    start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
-    if loss_block is not None:
-        schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
-    elif jitter:
-        schedule = packet_schedule(steps, 257461+index)
     runs = []
     for name, config in profiles.items():
         frames = [] if html is not None else None
@@ -457,7 +467,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         encoder = None
         if config.fusion:
             noise = dict(position_sigma=sigma*config.sigma_scale, velocity_sigma=.003,
-                         correlation_time=-.005/np.log(.95), innovation_limit=config.innovation_limit)
+                         correlation_time=-.005/np.log(.95), innovation_limit=config.innovation_limit,
+                         bias_limit=config.bias_limit)
             if jitter:
                 encoder = PacketStream(schedule, discard_old=name.startswith("discard"), **noise)
             else:
@@ -510,8 +521,12 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
                        max_position_lag_steps=MAX_DELAY, dropped_packets=int(np.sum(schedule < 0)),
                        received_packets=encoder.received, discarded_packets=encoder.discarded,
                        clipped_innovations=encoder.filter.clipped_innovations)
+        if config.bias_limit is not None:
+            row.update(bias_limit_rad_s=config.bias_limit, clipped_biases=encoder.filter.clipped_biases)
         if loss_block is not None:
             row["loss_block_steps"] = loss_block
+        if recovery == "restart":
+            row["restart_spike_steps"] = resumed.tolist()
         if start_step is not None:
             row["loss_start_step"] = start_step
         if outage is not None:

@@ -2026,11 +2026,11 @@ def test_recovery_studies_isolate_feedback_settings_and_keep_packets_paired(monk
             assert all(value == radius for _, value in c["joint_radii"])
     assert not np.array_equal(calls[-8]["encoder_filter"].schedule, calls[-1]["encoder_filter"].schedule)
     rows = list(study.compare(2, recovery="effort"))
-    assert [r["profile"] for r in rows] == ["guard44", "step150", "curve50", "joint50"]
+    assert [r["profile"] for r in rows] == ["guard44", "step150", "curve50", "joint50", "bounded150"]
     assert all(r["case"] == 2018 for r in rows)
-    batch = calls[-4:]
+    batch = calls[-5:]
     assert [(c["torque_step_weight"], c["torque_curvature_weight"]) for c in batch] == [
-        (1., 0.), (1.5, 0.), (1., .5), (1.5, .5)
+        (1., 0.), (1.5, 0.), (1., .5), (1.5, .5), (1.5, 0.)
     ]
     for c in batch:
         assert c["torque_step_limit"] == .5 and c["joint_radii"] == batch[0]["joint_radii"]
@@ -2170,3 +2170,29 @@ def test_tracker_matches_first_nonzero_defect_and_retries_after_failed_rate_fit(
     result = tracker.update(sample, propagate=True)
     np.testing.assert_allclose(result.q, q, atol=2.e-12, rtol=0.)
     np.testing.assert_allclose(result.v, expected, atol=2.e-12, rtol=0.)
+
+
+def test_restart_uses_the_first_resumed_sample_and_paired_glitches(monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+
+    def record(backend, **kw):
+        calls.append(kw)
+        return {}
+
+    monkeypatch.setattr(study, "trial", record)
+    rows = list(study.compare(2, recovery="restart", cycles=2))
+    assert [row["profile"] for row in rows] == ["step150", "bounded150"]
+    assert "bias_limit_rad_s" not in rows[0]
+    assert rows[1]["bias_limit_rad_s"] == .009
+    for row, kwargs in zip(rows, calls):
+        assert row["case"] == 2114
+        loss = kwargs["encoder_filter"].schedule < 0
+        resumed = np.flatnonzero(loss[:-1] & ~loss[1:])+1
+        assert len(resumed) == 2 and row["restart_spike_steps"] == resumed.tolist()
+        angles = kwargs["joint_position_noise"]
+        glitches = abs(angles) > .002
+        assert glitches[resumed].any(axis=1).all()
+        assert (glitches.reshape(16, -1).sum(axis=1) == 1).all()
+        np.testing.assert_array_equal(angles, calls[0]["joint_position_noise"])

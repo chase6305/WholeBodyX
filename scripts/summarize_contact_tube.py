@@ -37,6 +37,8 @@ def summarize(rows, baseline, candidate):
             if left[case][key] != right[case][key]:
                 raise ValueError(f"mismatched {key} in case {case}")
 
+        if left[case].get("restart_spike_steps") != right[case].get("restart_spike_steps"):
+            raise ValueError(f"mismatched restart spikes in case {case}")
         if left[case].get("loss_start_step") != right[case].get("loss_start_step"):
             raise ValueError(f"mismatched loss timing in case {case}")
         if left[case].get("dropped_packets") != right[case].get("dropped_packets"):

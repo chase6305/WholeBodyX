@@ -311,3 +311,63 @@ def test_tracking_schedule_uses_latest_sample_and_recovers_at_half_speed():
     np.testing.assert_allclose(rates[51:132], np.linspace(44., 48., 81))
     assert rates[-1] == 48. and schedule.minimum == 44.
     assert schedule.active_ticks == 120
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, [.01], np.nan, np.inf])
+def test_rate_bias_limit_must_be_a_positive_finite_scalar(limit):
+    from wholebodyx import BufferedJointEncoderFilter
+
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1, bias_limit=limit)
+    with pytest.raises(ValueError, match="bias_limit"):
+        JointEncoderFilter(**settings)
+    with pytest.raises(ValueError, match="bias_limit"):
+        BufferedJointEncoderFilter(max_delay_steps=2, **settings)
+
+
+def test_bounded_bias_propagates_and_late_packets_replace_clip_history():
+    from wholebodyx import BufferedJointEncoderFilter
+
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1, bias_limit=.009)
+    direct = JointEncoderFilter(**settings)
+    replay = BufferedJointEncoderFilter(max_delay_steps=2, **settings)
+    initial = sample(0., [0., 0.], [0., 0.])
+    spike = sample(.005, [.01, -.01], [0., 0.])
+    current = sample(.01, [0., 0.], [.02, -.02])
+    for estimator in (direct, replay):
+        estimator.update(initial)
+        assert estimator.clipped_biases == 0
+    out = direct.update(spike)
+    np.testing.assert_allclose(out.v[6:], [.009, -.009], atol=1.e-14)
+    expected = direct.update(current, position_available=False)
+    np.testing.assert_allclose(expected.v[6:]-current.v[6:], out.v[6:]*np.exp(-.005/.1))
+    replay.update(spike, position_available=False)
+    assert replay.clipped_biases == 0
+    result = replay.update(current, position_available=False, delayed_positions=[(spike.stamp, spike.q[7:])])
+    np.testing.assert_array_equal(expected.q, result.q)
+    np.testing.assert_array_equal(expected.v, result.v)
+    assert replay.clipped_biases == direct.clipped_biases == 2
+    assert replay.clipped_innovations == direct.clipped_innovations == 0
+    with pytest.raises(ValueError, match="duplicate"):
+        replay.update(sample(.015, [0., 0.], [0., 0.]), delayed_positions=[(spike.stamp, spike.q[7:])])
+    assert replay.clipped_biases == 2
+    replay.reset()
+    direct.reset()
+    assert replay.clipped_biases == direct.clipped_biases == 0
+
+
+def test_bias_cap_limits_rate_correction_after_a_spike_at_reacquisition():
+    settings = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1, innovation_limit=4.)
+    unbounded = JointEncoderFilter(**settings)
+    bounded = JointEncoderFilter(**settings, bias_limit=.009)
+    peaks = []
+    for estimator in (unbounded, bounded):
+        speeds = []
+        for tick in range(200):
+            q = .003 if tick == 161 else 0.
+            state = sample(.005*tick, [q], [0.])
+            result = estimator.update(state, position_available=tick == 0 or tick > 160)
+            speeds.append(abs(result.v[-1]))
+        peaks.append(max(speeds))
+    assert peaks[0] > .018
+    assert peaks[1] <= .009
+    assert bounded.clipped_biases > 0

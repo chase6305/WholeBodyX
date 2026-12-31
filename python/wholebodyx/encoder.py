@@ -24,6 +24,7 @@ class _Posterior(NamedTuple):
     bias: np.ndarray
     covariance: tuple
     clipped: int
+    bias_clips: int = 0
 
     def apply(self, measured):
         q, v = measured.q.copy(), measured.v.copy()
@@ -54,13 +55,20 @@ class JointEncoderFilter:
     residual. Covariance follows the nominal model even when clipping.
     This can reduce the influence of isolated spikes, but can also slow
     recovery from model errors. The first sample is passed through.
+
+    Optional bias_limit (rad/s) bounds the inferred rate correction per
+    joint after each angle update. The limited posterior is also used
+    for propagation. This leaves the nominal covariance unchanged and
+    does not bound the actual error of the corrected velocity.
     """
 
-    def __init__(self, *, position_sigma, velocity_sigma, correlation_time, innovation_limit=None):
+    def __init__(self, *, position_sigma, velocity_sigma, correlation_time, innovation_limit=None,
+                 bias_limit=None):
         position = _scale(position_sigma, "position_sigma")
         velocity = _scale(velocity_sigma, "velocity_sigma")
         self._tau = _scale(correlation_time, "correlation_time")
         self._limit = None if innovation_limit is None else _scale(innovation_limit, "innovation_limit")
+        self._bias_limit = None if bias_limit is None else _scale(bias_limit, "bias_limit")
         self._r = position*position
         self._s = velocity*velocity
         if not (0. < self._r and 0. < self._s and isfinite(self._r) and isfinite(self._s)):
@@ -71,6 +79,11 @@ class JointEncoderFilter:
     def clipped_innovations(self):
         """Number of scalar joint residuals limited since reset."""
         return self._last.clipped if self._last is not None else 0
+
+    @property
+    def clipped_biases(self):
+        """Number of scalar rate corrections limited since reset."""
+        return self._last.bias_clips if self._last is not None else 0
 
     def reset(self):
         """Forget both the prior sample and the inferred velocity error."""
@@ -109,6 +122,7 @@ class JointEncoderFilter:
         h = .5*dt
         rho = exp(-dt/self._tau)
         cov, total, gains = self._covariance(last.covariance, dt, rho, angles is not None)
+        bias_clips = last.bias_clips
         prior = rho*last.bias
         predicted = last.position+h*(last.velocity+velocity-prior)
         if angles is not None:
@@ -122,12 +136,20 @@ class JointEncoderFilter:
                 clipped = int(np.count_nonzero(np.abs(innovation) > bound))
                 np.clip(innovation, -bound, bound, out=innovation)
             bias = prior+kb*innovation
+            if self._bias_limit is not None:
+                if not np.isfinite(bias).all():
+                    raise ArithmeticError("nonfinite encoder bias")
+                limit = self._bias_limit
+                count = int(np.count_nonzero(np.abs(bias) > limit))
+                if count:
+                    bias_clips += count
+                    np.clip(bias, -limit, limit, out=bias)
             position = predicted+kq*innovation
         else:
             position = predicted
             bias = prior
             clipped = 0
-        return _Posterior(measured.stamp, position, velocity-bias, bias, cov, last.clipped+clipped)
+        return _Posterior(measured.stamp, position, velocity-bias, bias, cov, last.clipped+clipped, bias_clips)
 
     def _covariance(self, covariance, dt, rho, position_available):
         h = .5*dt
@@ -205,22 +227,30 @@ class BufferedJointEncoderFilter:
     Only the current estimate is returned. Earlier commands and base
     estimates are never revised. Storage and worst-case work per tick
     scale with max_delay_steps times the joint count. Reset after a gap
-    in the rate stream. This class does not provide a hard error bound.
+    in the rate stream. Both innovation_limit and bias_limit have the
+    same units and meaning as in JointEncoderFilter. They apply at each
+    original sample time during replay. Neither is a hard error bound.
     """
 
     def __init__(self, *, max_delay_steps, position_sigma, velocity_sigma, correlation_time,
-                 innovation_limit=None):
+                 innovation_limit=None, bias_limit=None):
         if type(max_delay_steps) is not int or max_delay_steps < 1:
             raise ValueError("max_delay_steps must be a positive integer")
         self._capacity = max_delay_steps
         self._model = JointEncoderFilter(position_sigma=position_sigma, velocity_sigma=velocity_sigma,
-                                         correlation_time=correlation_time, innovation_limit=innovation_limit)
+                                         correlation_time=correlation_time, innovation_limit=innovation_limit,
+                                         bias_limit=bias_limit)
         self.reset()
 
     @property
     def clipped_innovations(self):
         """Clips in the current chronological reconstruction, excluding superseded passes."""
         return self._current.clipped if self._current is not None else 0
+
+    @property
+    def clipped_biases(self):
+        """Bias clips in the latest reconstruction, excluding superseded passes."""
+        return self._current.bias_clips if self._current is not None else 0
 
     def reset(self):
         self._history = []
