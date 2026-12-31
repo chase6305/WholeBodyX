@@ -2245,7 +2245,7 @@ def test_mpc_feedback_comparison_pairs_recovery_inputs_and_balances_phases(monke
     monkeypatch.setattr(study, "trial", record)
     counts = Counter()
     for i in range(96):
-        rows = list(study.compare(i, recovery="feedback_stress"))
+        rows = list(study.compare(i, recovery="feedback_stress", selected=list(study.FEEDBACK)))
         assert [r["profile"] for r in rows] == ["bounded150", "ramp4", "ramp5"]
         assert all(row["case"] == 2304+i for row in rows)
         start = rows[0]["loss_start_step"]
@@ -2261,6 +2261,23 @@ def test_mpc_feedback_comparison_pairs_recovery_inputs_and_balances_phases(monke
     assert len(counts) == 24 and set(counts.values()) == {4}
     rows = list(study.compare(0, recovery="feedback"))
     assert all(r["case"] == 2208 and "restart_spike_steps" not in r for r in rows)
+
+
+@pytest.mark.parametrize("mode, block", [("feedback_stress", 24), ("reacquire", 26)])
+def test_reacquisition_profiles_share_stress_inputs_and_keep_physical_limits(monkeypatch, mode, block):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    rows = list(study.compare(63, recovery=mode, selected=list(study.REACQUIRE)))
+    assert [row["profile"] for row in rows] == ["bounded150", "smooth4", "capped4", "capped5"]
+    assert all(row["case"] == 96*block+63 and row["restart_spike_steps"] == [1120] for row in rows)
+    assert [r.get("innovation_cap_rad") for r in rows] == [None, None, .0006, .0006]
+    for c in calls:
+        np.testing.assert_array_equal(c["joint_position_noise"], calls[0]["joint_position_noise"])
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+        assert c["contact_reserve"] == .045 and c["torque_step_limit"] == .5
+        assert c["joint_velocity_error"] == .018 and c["com_radius"] == .00398
 
 
 def test_shaping_pairs_feedback_with_a_longer_unit_sum_kernel(monkeypatch):

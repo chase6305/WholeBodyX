@@ -371,3 +371,54 @@ def test_bias_cap_limits_rate_correction_after_a_spike_at_reacquisition():
     assert peaks[0] > .018
     assert peaks[1] <= .009
     assert bounded.clipped_biases > 0
+
+
+@pytest.mark.parametrize("cap", [0., -1., True, np.inf, np.nan, [1.]])
+def test_innovation_cap_requires_positive_finite_radians(cap):
+    from wholebodyx import BufferedJointEncoderFilter
+
+    kw = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1, innovation_cap=cap)
+    with pytest.raises(ValueError, match="innovation_cap"):
+        JointEncoderFilter(**kw)
+    with pytest.raises(ValueError, match="innovation_cap"):
+        BufferedJointEncoderFilter(max_delay_steps=2, **kw)
+
+
+@pytest.mark.parametrize("sigma_limit", [None, 4.])
+def test_innovation_cap_during_reacquisition_and_late_replay(sigma_limit):
+    from wholebodyx import BufferedJointEncoderFilter
+
+    kw = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1,
+              innovation_limit=sigma_limit)
+    reference = JointEncoderFilter(**kw)
+    capped = JointEncoderFilter(**kw, innovation_cap=.0006)
+    replay = BufferedJointEncoderFilter(max_delay_steps=2, **kw, innovation_cap=.0006)
+    for i in range(161):
+        state = sample(.005*i, [0., 0.], [0., 0.])
+        for f in (reference, capped, replay):
+            f.update(state, position_available=i == 0)
+    spike = sample(.805, [.003, -.003], [0., 0.])
+    expected = reference.update(sample(.805, [.0006, -.0006], [0., 0.]))
+    actual = capped.update(spike)
+    assert reference.clipped_innovations == 0 and capped.clipped_innovations == 2
+    np.testing.assert_array_equal(actual.q, expected.q)
+    np.testing.assert_array_equal(actual.v, expected.v)
+    replay.update(spike, position_available=False)
+    current = sample(.81, [0., 0.], [0., 0.])
+    direct = capped.update(current, position_available=False)
+    later = replay.update(current, position_available=False, delayed_positions=[(spike.stamp, spike.q[7:])])
+    np.testing.assert_array_equal(later.q, direct.q)
+    np.testing.assert_array_equal(later.v, direct.v)
+    assert replay.clipped_innovations == 2
+
+
+def test_standard_deviation_limit_still_applies_below_absolute_cap():
+    kw = dict(position_sigma=.0001, velocity_sigma=.003, correlation_time=.1, innovation_limit=2.)
+    a, b = JointEncoderFilter(**kw), JointEncoderFilter(**kw, innovation_cap=.0006)
+    for f in (a, b):
+        f.update(sample(0., [0., 0.], [0., 0.]))
+    spike = sample(.005, [.003, -.003], [0., 0.])
+    x, y = a.update(spike), b.update(spike)
+    np.testing.assert_array_equal(x.q, y.q)
+    np.testing.assert_array_equal(x.v, y.v)
+    assert b.clipped_innovations == a.clipped_innovations == 2

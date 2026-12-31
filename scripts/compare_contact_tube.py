@@ -47,6 +47,7 @@ class Profile:
     stabilization_rate: float | None = None
     bias_limit: float | None = None
     feedback_ramp: float | None = None
+    innovation_cap: float | None = None
 
 
 PROFILES = {
@@ -215,7 +216,14 @@ SHAPING = {
     "smooth4": replace(FEEDBACK["ramp4"], reference_kernel=(.1,)*10),
     "smooth5": replace(FEEDBACK["ramp5"], reference_kernel=(.1,)*10),
 }
+REACQUIRE = {
+    "bounded150": FEEDBACK["bounded150"],
+    "smooth4": SHAPING["smooth4"],
+    "capped4": replace(SHAPING["smooth4"], innovation_cap=.0006),
+    "capped5": replace(SHAPING["smooth5"], innovation_cap=.0006),
+}
 RECOVERY_SEEDS = {
+    "reacquire": (26, 394793, 149173),
     "shaping": (25, 539897, 278801),
     "feedback": (23, 523147, 635021),
     "feedback_stress": (24, 382823, 137927),
@@ -368,6 +376,10 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         profiles, sensors, study = RECOVERY, 100, "recovery_"+recovery
         if recovery in ("feedback", "feedback_stress"):
             profiles = FEEDBACK
+            if recovery == "feedback_stress":
+                profiles = {**FEEDBACK, **REACQUIRE}
+        elif recovery == "reacquire":
+            profiles = REACQUIRE
         elif recovery == "shaping":
             profiles = SHAPING
         elif recovery == "effort":
@@ -448,11 +460,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Alternate in pairs so each phase covers both fixed and variable
     # amplitudes. Choose before running the controller, never from its state.
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
-    if recovery == "feedback_stress":
+    if recovery in ("feedback_stress", "reacquire"):
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
-    restart_spike = recovery in ("restart", "feedback_stress")
+    restart_spike = recovery in ("restart", "feedback_stress", "reacquire")
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -494,7 +506,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if config.fusion:
             noise = dict(position_sigma=sigma*config.sigma_scale, velocity_sigma=.003,
                          correlation_time=-.005/np.log(.95), innovation_limit=config.innovation_limit,
-                         bias_limit=config.bias_limit)
+                         bias_limit=config.bias_limit, innovation_cap=config.innovation_cap)
             if jitter:
                 encoder = PacketStream(schedule, discard_old=name.startswith("discard"), **noise)
             else:
@@ -548,6 +560,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
                        max_position_lag_steps=MAX_DELAY, dropped_packets=int(np.sum(schedule < 0)),
                        received_packets=encoder.received, discarded_packets=encoder.discarded,
                        clipped_innovations=encoder.filter.clipped_innovations)
+        if config.innovation_cap is not None:
+            row["innovation_cap_rad"] = config.innovation_cap
         if config.bias_limit is not None:
             row.update(bias_limit_rad_s=config.bias_limit, clipped_biases=encoder.filter.clipped_biases)
         if loss_block is not None:

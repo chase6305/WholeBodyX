@@ -51,7 +51,9 @@ class JointEncoderFilter:
     provide a deterministic error bound or detect slipping contacts.
 
     Optional innovation_limit clips each position residual in units of
-    its predicted standard deviation. Both updates use that same limited
+    its predicted standard deviation. Optional innovation_cap (rad) limits
+    the same residual even when uncertainty grows during an outage. With
+    both set the smaller bound applies. Both updates use the same limited
     residual. Covariance follows the nominal model even when clipping.
     This can reduce the influence of isolated spikes, but can also slow
     recovery from model errors. The first sample is passed through.
@@ -63,11 +65,12 @@ class JointEncoderFilter:
     """
 
     def __init__(self, *, position_sigma, velocity_sigma, correlation_time, innovation_limit=None,
-                 bias_limit=None):
+                 bias_limit=None, innovation_cap=None):
         position = _scale(position_sigma, "position_sigma")
         velocity = _scale(velocity_sigma, "velocity_sigma")
         self._tau = _scale(correlation_time, "correlation_time")
         self._limit = None if innovation_limit is None else _scale(innovation_limit, "innovation_limit")
+        self._cap = None if innovation_cap is None else _scale(innovation_cap, "innovation_cap")
         self._bias_limit = None if bias_limit is None else _scale(bias_limit, "bias_limit")
         self._r = position*position
         self._s = velocity*velocity
@@ -129,10 +132,12 @@ class JointEncoderFilter:
             kq, kb = gains
             innovation = angles-predicted
             clipped = 0
-            if self._limit is not None:
+            if self._limit is not None or self._cap is not None:
                 if not np.isfinite(innovation).all():
                     raise ArithmeticError("nonfinite encoder innovation")
-                bound = self._limit*sqrt(total)
+                bound = self._limit*sqrt(total) if self._limit is not None else np.inf
+                if self._cap is not None:
+                    bound = min(bound, self._cap)
                 clipped = int(np.count_nonzero(np.abs(innovation) > bound))
                 np.clip(innovation, -bound, bound, out=innovation)
             bias = prior+kb*innovation
@@ -227,19 +232,19 @@ class BufferedJointEncoderFilter:
     Only the current estimate is returned. Earlier commands and base
     estimates are never revised. Storage and worst-case work per tick
     scale with max_delay_steps times the joint count. Reset after a gap
-    in the rate stream. Both innovation_limit and bias_limit have the
+    in the rate stream. The innovation and bias limits have the
     same units and meaning as in JointEncoderFilter. They apply at each
-    original sample time during replay. Neither is a hard error bound.
+    original sample time during replay. None is a hard error bound.
     """
 
     def __init__(self, *, max_delay_steps, position_sigma, velocity_sigma, correlation_time,
-                 innovation_limit=None, bias_limit=None):
+                 innovation_limit=None, bias_limit=None, innovation_cap=None):
         if type(max_delay_steps) is not int or max_delay_steps < 1:
             raise ValueError("max_delay_steps must be a positive integer")
         self._capacity = max_delay_steps
         self._model = JointEncoderFilter(position_sigma=position_sigma, velocity_sigma=velocity_sigma,
                                          correlation_time=correlation_time, innovation_limit=innovation_limit,
-                                         bias_limit=bias_limit)
+                                         bias_limit=bias_limit, innovation_cap=innovation_cap)
         self.reset()
 
     @property
