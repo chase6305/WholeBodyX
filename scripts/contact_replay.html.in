@@ -231,7 +231,7 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
-  scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
+  guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
   model8:"#2965c8",model10:"#008675",model12:"#b35c18",
   fixed60:"#2965c8",ramp20:"#008675",inner:"#b35c18",
   window4:"#b35c18",window6:"#963d98",
@@ -253,10 +253,26 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const unit = {error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
-  angleError:"mrad", rateError:"mrad/s", filtered:"rad"};
+  angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹"};
+// Only recorded samples are available when a long replay is decimated.
+if (runs.some(run=>run.report.scheduled_ticks!=null)) {
+  for (const run of runs) {
+    const r=run.report;
+    if (!r.peak_steps) continue;
+    let minimum=Infinity;
+    for (const f of run.frames) {
+      if (!f.step) continue;
+      if (r.scheduled_ticks==null) f.tracking=r.com_tracking_rate_per_s;
+      if (f.tracking!=null && f.tracking<minimum) {
+        minimum=f.tracking;
+        r.peak_steps.tracking=f.step;
+      }
+    }
+  }
+}
 if (runs.some(run=>run.report.peak_steps?.age!=null)) {
   for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
-      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"]]) {
+      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","质心响应速率"]]) {
     if (!runs.some(r=>r.report.peak_steps?.[field]!=null)) continue;
     const button=document.createElement("button");
     button.dataset.key=field;
@@ -264,7 +280,8 @@ if (runs.some(run=>run.report.peak_steps?.age!=null)) {
     $("signals").append(button);
   }
 }
-let selected = runs.find(r=>r.report.profile==="correct44" && r.report.status==="completed") ||
+let selected = runs.find(r=>r.report.profile==="guard44" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="correct44" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="predicted" && r.report.status==="completed") ||
                runs.find(r=>r.report.profile==="fused48" && r.report.status==="completed") ||
@@ -486,8 +503,15 @@ function robot(f, pushing) {
 let limits, chartWidth=0;
 const margin=46;
 function rescale() {
-  let lo=0, hi=0;
+  let lo=key==="tracking"?Infinity:0, hi=0;
   for (const run of runs) for (const f of run.frames) {
+    if (key==="tracking") {
+      if (f.tracking!=null) {
+        lo=Math.min(lo,f.tracking-.25);
+        hi=Math.max(hi,f.tracking+.25);
+      }
+      continue;
+    }
     const v=f[key]||0;
     lo=Math.min(lo,v,key==="shift"?f.goal:0);
     hi=Math.max(hi,v,key==="shift"?f.goal:0);
@@ -620,7 +644,9 @@ function draw() {
     (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
   $("hint").title=joint;
   $("peak").disabled=!r.peak_steps || r.peak_steps[key]==null;
-  $("peak").title=$("peak").disabled ? "" : "绝对值峰值位于 "+seconds(r.peak_steps[key])+" s";
+  $("peak").textContent=key==="tracking"?"定位最低速率":"定位峰值";
+  $("peak").title=$("peak").disabled ? "" :
+    (key==="tracking"?"回放采样最低速率位于 ":"绝对值峰值位于 ")+seconds(r.peak_steps[key])+" s";
   robot(f,pushing); chart(f,stale);
 }
 function pause() {
