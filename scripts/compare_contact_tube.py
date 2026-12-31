@@ -39,7 +39,7 @@ class Profile:
     torque_curvature_weight: float = 0.
     joint_rates: tuple = KNEES
     position_stride: int = 1
-    age_reserve: bool = False
+    reserve_ceiling: float | None = None
     age_tracking: bool = False
     posture_radius: float = .35
     joint_radii: tuple = ()
@@ -176,8 +176,8 @@ WINDOW = {
 OUTAGE = {
     "window6": WINDOW["window6"],
     "fixed60": replace(WINDOW["window6"], reserve=.06),
-    "ramp20": replace(WINDOW["window6"], age_reserve=True),
-    "inner": replace(WINDOW["window6"], age_reserve=True, posture_radius=.346),
+    "ramp20": replace(WINDOW["window6"], reserve_ceiling=.06),
+    "inner": replace(WINDOW["window6"], reserve_ceiling=.06, posture_radius=.346),
 }
 UPPER_RADII = tuple(
     (f"{side}_{joint}_joint", .3495)
@@ -232,7 +232,11 @@ SETTLE = {
 }
 # Tighten only the planning contact cones. Forward simulation continues to
 # check the original physical support polygon.
-CONE_CHECK = {**SETTLE, "cone75": replace(SETTLE["margin4"], reserve=.075)}
+CONE_CHECK = {
+    **SETTLE,
+    "cone75": replace(SETTLE["margin4"], reserve=.075),
+    "timed75": replace(SETTLE["margin4"], reserve_ceiling=.075),
+}
 RECOVERY_PROFILES = {
     "feedback": FEEDBACK,
     "feedback_stress": {**FEEDBACK, **REACQUIRE},
@@ -531,7 +535,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         sensor = _PositionDelay(lag, name, encoder) if lag else encoder
         if multirate:
             sensor = _SparsePosition(name, config.position_stride, encoder)
-        reserve_schedule = AgeReserve(encoder) if config.age_reserve else None
+        reserve_schedule = (AgeReserve(encoder, ceiling=config.reserve_ceiling)
+                            if config.reserve_ceiling is not None else None)
         tracking_schedule = AgeTrackingRate(encoder) if config.age_tracking else None
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,

@@ -2378,3 +2378,4 @@ def test_larger_planning_cone_reserve_keeps_the_other_settings(mode):
     profiles = study.RECOVERY_PROFILES[mode]
     assert profiles["margin4"].reserve == .045
     assert profiles["cone75"] == replace(profiles["margin4"], reserve=.075)
+    assert profiles["timed75"] == replace(profiles["margin4"], reserve_ceiling=.075)

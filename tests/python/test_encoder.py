@@ -276,12 +276,13 @@ def test_packet_stream_discards_only_older_arrivals_and_does_not_peek():
     assert [s.discarded for s in streams] == [1, 0]
 
 
-def test_reserve_ramp_uses_freshest_arrived_angle_and_recovers_gradually():
+@pytest.mark.parametrize("ceiling", [.06, .075])
+def test_reserve_ramp_uses_freshest_arrived_angle_and_recovers_gradually(ceiling):
     from contact_packets import AgeReserve, PacketStream
 
     stream = PacketStream([0, 3, 1]+[-1]*33+[0]*21, discard_old=False,
                           position_sigma=.0001, velocity_sigma=.003, correlation_time=.1)
-    reserve = AgeReserve(stream)
+    reserve = AgeReserve(stream, ceiling=ceiling)
     ages, values = [], []
     for i in range(57):
         stream.update(sample(.005*i, [0.], [0.]))
@@ -290,10 +291,10 @@ def test_reserve_ramp_uses_freshest_arrived_angle_and_recovers_gradually():
     # At step 4 an older packet arrives but the newest sample is still step 2.
     assert ages[:5] == [0, 1, 2, 1, 2]
     assert values[:13] == [.045]*13
-    np.testing.assert_allclose(values[12:33], np.linspace(.045, .06, 21))
-    assert values[32:36] == [.06]*4
-    np.testing.assert_allclose(values[35:56], np.linspace(.06, .045, 21))
-    assert reserve.peak_reserve == .06 and reserve.active_ticks == 42
+    np.testing.assert_allclose(values[12:33], np.linspace(.045, ceiling, 21))
+    assert values[32:36] == [ceiling]*4
+    np.testing.assert_allclose(values[35:56], np.linspace(ceiling, .045, 21))
+    assert reserve.peak_reserve == ceiling and reserve.active_ticks == 42
 
 
 def test_tracking_schedule_uses_latest_sample_and_recovers_at_half_speed():

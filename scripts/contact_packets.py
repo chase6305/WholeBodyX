@@ -91,8 +91,11 @@ class AgeReserve:
     freshest received timestamp matters, never the future loss schedule.
     """
 
-    def __init__(self, stream):
+    def __init__(self, stream, *, ceiling=.06):
+        if not .045 <= ceiling <= .75:
+            raise ValueError("ceiling must be between the nominal reserve and 0.75")
         self.stream = stream
+        self.extra = ceiling-.045
         self.level = 0
         self.peak_reserve = .045
         self.active_ticks = 0
@@ -102,7 +105,7 @@ class AgeReserve:
         # At 200 Hz allow the usual 50 ms delay, then ramp over 100 ms.
         self.level = max(self.level-1, min(20, age-MAX_DELAY), 0)
         self.active_ticks += int(self.level > 0)
-        reserve = .045 + .015*(self.level/20)
+        reserve = .045 + self.extra*(self.level/20)
         self.peak_reserve = max(self.peak_reserve, reserve)
         return reserve
 
