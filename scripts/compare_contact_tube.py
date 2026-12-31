@@ -294,7 +294,7 @@ class _PositionDelay:
         return replace(state, q=pose, v=velocity)
 
 
-def observed_excesses(row):
+def observed_bounds(row):
     """Check actual trajectories against the study's outer bounds, after simulation.
 
     None means the run stopped before a full assessment. The 4 mm outer
@@ -303,13 +303,20 @@ def observed_excesses(row):
     if row.get("status") != "completed" or row["completed_steps"] != row["requested_steps"]:
         return None
     posture_limit = row.get("outer_posture_radius_rad", row["posture_radius_rad"])
-    checks = (
+    return (
         ("com", max(row["reference_axis_peak_mm"]), 4.),
         ("filtered_com", max(row["filtered_reference_axis_peak_mm"]), 4.),
         ("posture", row["peak_joint_change_rad"], posture_limit),
         ("filtered_posture", row["peak_filtered_joint_change_rad"], posture_limit),
         ("torque_step", row.get("max_torque_change_Nm", 0.), row["torque_step_limit_Nm"]),
     )
+
+
+def observed_excesses(row):
+    """Names of exceeded outer bounds, or None for an incomplete trajectory."""
+    checks = observed_bounds(row)
+    if checks is None:
+        return None
     return [name for name, peak, limit in checks if not peak <= limit+1.e-9]
 
 

@@ -5,7 +5,7 @@ import json
 from statistics import mean
 import sys
 
-from compare_contact_tube import observed_excesses
+from compare_contact_tube import observed_bounds, observed_excesses
 
 
 def summarize(rows, baseline, candidate):
@@ -47,12 +47,19 @@ def summarize(rows, baseline, candidate):
     for name, group in groups.items():
         stopped, excesses, over = [], [], []
         checked = 0
+        tightest = {}
         for case, row in sorted(group.items()):
             excess = observed_excesses(row)
             if excess is None:
                 stopped.append(dict(case=case, steps=row["completed_steps"], detail=row.get("detail", "")))
                 common.discard(case)
                 continue
+            # Compare physical slack, not the planner's inner radius.
+            # Sorted cases make ties reproducible even for shuffled JSONL.
+            for metric, peak, limit in observed_bounds(row):
+                margin = limit-peak
+                if metric not in tightest or margin < tightest[metric]["margin"]:
+                    tightest[metric] = dict(case=case, peak=peak, limit=limit, margin=margin)
             if excess:
                 excesses.append(dict(case=case, metrics=excess))
             else:
@@ -63,7 +70,7 @@ def summarize(rows, baseline, candidate):
                     over.append(case)
         completed = len(group)-len(stopped)
         profiles[name] = dict(completed=completed, within_bounds=completed-len(excesses),
-                              stopped=stopped, excesses=excesses,
+                              stopped=stopped, excesses=excesses, tightest_bounds=tightest,
                               rate_budget_checked=checked, rate_budget_exceeded=over)
 
     # A net count can hide new failures. Show the direction of every

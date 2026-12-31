@@ -90,3 +90,19 @@ def test_equal_pass_counts_can_hide_opposite_changes():
     assert summary["within_bounds_pairs"] == dict(both=[1], baseline_only=[2],
                                                    candidate_only=[3], neither=[4])
     assert summary["profiles"]["new"]["rate_budget_exceeded"] == [1]
+
+
+def test_tightest_observed_bounds_keep_excesses_and_ignore_censored_peaks():
+    rows = [sample(name, case, posture_radius_rad=.346, outer_posture_radius_rad=.35)
+            for case in (3, 2, 1) for name in ("a", "b")]
+    for row in rows:
+        if row["profile"] == "b" or row["case"] == 1:
+            row.update(status="stopped", completed_steps=42, peak_filtered_joint_change_rad=.4)
+    rows[0].update(peak_filtered_joint_change_rad=.351)
+    profiles = summarize(rows, "a", "b")["profiles"]
+    assert profiles["b"]["tightest_bounds"] == {}
+    limits = profiles["a"]["tightest_bounds"]
+    assert limits["filtered_posture"] == pytest.approx(
+        dict(case=3, peak=.351, limit=.35, margin=-.001)
+    )
+    assert limits["com"] == dict(case=2, peak=1., limit=4., margin=3.)
