@@ -2401,3 +2401,33 @@ def test_tube_template_separates_contact_cone_updates_from_task_rows(stance):
         assert not full.constraint[-3:, robot.nv:].any()
         assert not np.array_equal(full.constraint, saved)
         np.testing.assert_array_equal(first.constraint, saved)
+
+
+@pytest.mark.parametrize("mode, offset", [
+    ("reserve_timing", 2880), ("reserve_random", 2976), ("reserve_validation", 3072),
+])
+def test_reserve_timing_pairs_inputs_across_control_profiles(mode, offset, monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    rows = list(study.compare(14, recovery=mode, cycles=2))
+    assert all(r["case"] == offset+14 for r in rows)
+    assert [r["profile"] for r in rows] == ["margin4", "timed75", "late75", "late70", "ramp3_70"]
+    assert calls[0]["reserve_schedule"] is None
+    assert rows[1]["reserve_start_age_steps"] == 10 and rows[1]["reserve_ramp_steps"] == 20
+    assert rows[2]["reserve_start_age_steps"] == 100 and rows[2]["reserve_ramp_steps"] == 25
+    assert len(rows[0]["restart_spike_steps"]) == 2
+    for row, call in zip(rows, calls):
+        assert row["restart_spike_steps"] == rows[0]["restart_spike_steps"]
+        assert call["contact_reserve"] == .045
+        np.testing.assert_array_equal(call["joint_position_noise"], calls[0]["joint_position_noise"])
+        np.testing.assert_array_equal(call["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+    assert [c["position_feedback_ramp"] for c in calls] == [.004]*4 + [.003]
+    for c, ceiling in zip(calls[1:], (.075, .075, .07, .07)):
+        c["encoder_filter"].step = 200
+        assert c["reserve_schedule"]() == pytest.approx(ceiling)
+    if mode != "reserve_random":
+        assert rows[0]["restart_spike_steps"] == [1120, 2720]
+    else:
+        assert "loss_start_step" not in rows[0]

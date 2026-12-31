@@ -231,7 +231,7 @@ Object.assign(colors,{
   fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
   held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
   reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
-  timed75:"#12639b",cone75:"#825592",margin4:"#b55300",settled4:"#654798",capped4:"#32539a",capped5:"#008445",smooth4:"#7047ac",smooth5:"#ab5b00",ramp4:"#2965c8",ramp5:"#ac4036",bounded150:"#008675",step150:"#2965c8",joint50:"#ac4036",guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
+  ramp3_70:"#0c765a",late70:"#856222",late75:"#b64239",timed75:"#12639b",cone75:"#825592",margin4:"#b55300",settled4:"#654798",capped4:"#32539a",capped5:"#008445",smooth4:"#7047ac",smooth5:"#ab5b00",ramp4:"#2965c8",ramp5:"#ac4036",bounded150:"#008675",step150:"#2965c8",joint50:"#ac4036",guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
   model8:"#2965c8",model10:"#008675",model12:"#b35c18",
   fixed60:"#2965c8",ramp20:"#008675",inner:"#b35c18",
   window4:"#b35c18",window6:"#963d98",
@@ -281,7 +281,9 @@ if (runs.some(run=>run.report.peak_steps?.age!=null || run.report.peak_steps?.ju
     $("signals").append(button);
   }
 }
-let selected = runs.find(r=>r.report.profile==="timed75" && r.report.observed_excesses?.length===0) ||
+let selected = runs.find(r=>r.report.profile==="ramp3_70" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="late75" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="timed75" && r.report.observed_excesses?.length===0) ||
   runs.find(r=>r.report.profile==="cone75" && r.report.observed_excesses?.length===0) ||
   runs.find(r=>r.report.profile==="margin4" && r.report.observed_excesses?.length===0) ||
   runs.find(r=>r.report.profile==="settled4" && r.report.observed_excesses?.length===0) ||
@@ -607,7 +609,11 @@ function draw() {
   else if (rate!=null) extra.push(rate+" s⁻¹");
   if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
   if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
-  if (r.peak_contact_reserve!=null) extra.push("接触裕量 "+(f.reserve??100*r.contact_reserve)+"% · 按角度采样时间调整");
+  if (r.peak_contact_reserve!=null) {
+    const policy = r.reserve_start_age_steps==null ? "按角度采样时间调整" :
+      "角度时龄超过 "+r.reserve_start_age_steps+" 步后用 "+r.reserve_ramp_steps+" 步升至上限";
+    extra.push("接触裕量 "+(f.reserve??100*r.contact_reserve)+"% · "+policy);
+  }
   else if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
   if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · "+
     (r.com_kalman_alpha!=null ? "卡尔曼 α "+r.com_kalman_alpha : r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));

@@ -423,3 +423,30 @@ def test_standard_deviation_limit_still_applies_below_absolute_cap():
     np.testing.assert_array_equal(x.q, y.q)
     np.testing.assert_array_equal(x.v, y.v)
     assert b.clipped_innovations == a.clipped_innovations == 2
+
+
+def test_late_reserve_ramp_follows_age_after_release_and_new_loss():
+    from types import SimpleNamespace
+    from contact_packets import AgeReserve
+
+    stream = SimpleNamespace(age_steps=0)
+    ramp = AgeReserve(stream, ceiling=.075, start_age=100, ramp_steps=25)
+    values = []
+    for age in [0, 100, 101, 124, 125, 160, 0, 1, 2, 123, 124, 125]+[0]*26:
+        stream.age_steps = age
+        values.append(ramp())
+    np.testing.assert_allclose(values[:12], [.045, .045, .0462, .0738, .075, .075,
+                                             .0738, .0726, .0714, .0726, .0738, .075])
+    np.testing.assert_allclose(values[11:37], np.linspace(.075, .045, 26))
+    assert values[-1] == .045 and ramp.peak_reserve == .075
+
+
+@pytest.mark.parametrize("name, value", [
+    ("start_age", -1), ("start_age", True), ("start_age", 10.),
+    ("ramp_steps", 0), ("ramp_steps", False), ("ramp_steps", 1.5),
+])
+def test_reserve_timing_rejects_invalid_tick_counts(name, value):
+    from contact_packets import AgeReserve
+
+    with pytest.raises(ValueError, match=name):
+        AgeReserve(None, **{name: value})

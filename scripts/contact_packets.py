@@ -89,9 +89,17 @@ class AgeReserve:
 
     Call once per control tick after reading the PacketStream. Only the
     freshest received timestamp matters, never the future loss schedule.
+    Hold the nominal reserve through start_age, then rise to the ceiling
+    over ramp_steps. Defaults at 200 Hz allow 50 ms and rise over 100 ms.
     """
 
-    def __init__(self, stream, *, ceiling=.06):
+    def __init__(self, stream, *, ceiling=.06, start_age=MAX_DELAY, ramp_steps=20):
+        if type(start_age) is not int or start_age < 0:
+            raise ValueError("start_age must be a nonnegative tick count")
+        if type(ramp_steps) is not int or ramp_steps <= 0:
+            raise ValueError("ramp_steps must be a positive tick count")
+        self.start_age = start_age
+        self.ramp_steps = ramp_steps
         if not .045 <= ceiling <= .75:
             raise ValueError("ceiling must be between the nominal reserve and 0.75")
         self.stream = stream
@@ -102,10 +110,10 @@ class AgeReserve:
 
     def __call__(self):
         age = self.stream.age_steps
-        # At 200 Hz allow the usual 50 ms delay, then ramp over 100 ms.
-        self.level = max(self.level-1, min(20, age-MAX_DELAY), 0)
+        # A fresh arrival can lower the level by at most one tick.
+        self.level = max(self.level-1, min(self.ramp_steps, age-self.start_age), 0)
         self.active_ticks += int(self.level > 0)
-        reserve = .045 + self.extra*(self.level/20)
+        reserve = .045 + self.extra*(self.level/self.ramp_steps)
         self.peak_reserve = max(self.peak_reserve, reserve)
         return reserve
 

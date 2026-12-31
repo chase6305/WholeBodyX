@@ -40,6 +40,8 @@ class Profile:
     joint_rates: tuple = KNEES
     position_stride: int = 1
     reserve_ceiling: float | None = None
+    reserve_start_age: int = MAX_DELAY
+    reserve_ramp_steps: int = 20
     age_tracking: bool = False
     posture_radius: float = .35
     joint_radii: tuple = ()
@@ -237,19 +239,33 @@ CONE_CHECK = {
     "cone75": replace(SETTLE["margin4"], reserve=.075),
     "timed75": replace(SETTLE["margin4"], reserve_ceiling=.075),
 }
+_LATE = replace(CONE_CHECK["timed75"], reserve_start_age=100, reserve_ramp_steps=25)
+RESERVE_TIMING = {
+    "margin4": SETTLE["margin4"],
+    "timed75": CONE_CHECK["timed75"],
+    "late75": _LATE,
+    "late70": replace(_LATE, reserve_ceiling=.07),
+    "ramp3_70": replace(_LATE, reserve_ceiling=.07, feedback_ramp=.003),
+}
 RECOVERY_PROFILES = {
+    "reserve_validation": RESERVE_TIMING,
+    "reserve_timing": RESERVE_TIMING,
+    "reserve_random": RESERVE_TIMING,
     "feedback": FEEDBACK,
     "feedback_stress": {**FEEDBACK, **REACQUIRE},
     "shaping": SHAPING,
     "reacquire": {**REACQUIRE, **SETTLE},
     "settle": SETTLE,
-    "reserve_check": CONE_CHECK,
-    "cone_check": CONE_CHECK,
+    "reserve_check": {**CONE_CHECK, **RESERVE_TIMING},
+    "cone_check": {**CONE_CHECK, **RESERVE_TIMING},
     "effort": RECOVERY_EFFORT,
     "restart": {k: RECOVERY_EFFORT[k] for k in ("step150", "bounded150")},
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "reserve_validation": (32, 917047, 538777),
+    "reserve_random": (31, 241429, 174007),
+    "reserve_timing": (30, 157349, 892951),
     "cone_check": (29, 745301, 394783),
     "reserve_check": (28, 480881, 955349),
     "settle": (27, 609877, 743113),
@@ -477,12 +493,15 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     # Alternate in pairs so each phase covers both fixed and variable
     # amplitudes. Choose before running the controller, never from its state.
     start_step = (240, 960)[index//2 % 2] if recovery == "aligned" else None
-    phased = recovery in ("feedback_stress", "reacquire", "settle", "reserve_check", "cone_check")
+    phased = recovery in (
+        "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
+        "reserve_timing", "reserve_validation",
+    )
     if phased:
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
-    restart_spike = recovery == "restart" or phased
+    restart_spike = recovery in ("restart", "reserve_random") or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -535,8 +554,11 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         sensor = _PositionDelay(lag, name, encoder) if lag else encoder
         if multirate:
             sensor = _SparsePosition(name, config.position_stride, encoder)
-        reserve_schedule = (AgeReserve(encoder, ceiling=config.reserve_ceiling)
-                            if config.reserve_ceiling is not None else None)
+        reserve_schedule = None
+        if config.reserve_ceiling is not None:
+            reserve_schedule = AgeReserve(encoder, ceiling=config.reserve_ceiling,
+                                          start_age=config.reserve_start_age,
+                                          ramp_steps=config.reserve_ramp_steps)
         tracking_schedule = AgeTrackingRate(encoder) if config.age_tracking else None
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
@@ -595,7 +617,9 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             row.update(scheduled_ticks=tracking_schedule.active_ticks,
                        minimum_tracking_rate_per_s=tracking_schedule.minimum)
         if reserve_schedule is not None:
-            row.update(age_reserve_ticks=reserve_schedule.active_ticks,
+            row.update(reserve_start_age_steps=reserve_schedule.start_age,
+                       reserve_ramp_steps=reserve_schedule.ramp_steps,
+                       age_reserve_ticks=reserve_schedule.active_ticks,
                        peak_contact_reserve=reserve_schedule.peak_reserve)
         row["observed_excesses"] = observed_excesses(row)
         if frames is not None:
