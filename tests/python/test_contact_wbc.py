@@ -3037,14 +3037,19 @@ def test_joint_speed_telemetry_uses_accepted_plant_states(stance, monkeypatch):
 
 
 @pytest.mark.parametrize("mode,offset", [("speed_random", 4608), ("speed_validation", 4704),
-                                         ("speed_holdout", 4800)])
+                                         ("speed_holdout", 4800), ("speed_check", 4896)])
 def test_speed_sweep_preserves_disturbances_and_damping(mode, offset, monkeypatch):
     import compare_contact_tube as study
 
     calls = []
     monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
     reports = list(study.compare(14, recovery=mode, cycles=2))
-    if mode == "speed_holdout":
+    if mode == "speed_check":
+        assert [r["profile"] for r in reports] == ["kf18", "kf45", "d285", "d30"]
+        assert [c["position_feedback_ramp"] for c in calls] == [.0026, .0026, .00285, .003]
+        assert [c["joint_speed_damping"] for c in calls] == [None]+[(.45, 8.)]*3
+        assert all(r["loss_start_step"] == 960 for r in reports)
+    elif mode == "speed_holdout":
         assert [r["profile"] for r in reports] == ["kf18", "kf45", "r30", "d30"]
         assert [c["position_feedback_ramp"] for c in calls] == [.0026]*2+[.003]*2
         assert [c["joint_speed_damping"] for c in calls] == [None, (.45, 8.)]*2

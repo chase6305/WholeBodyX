@@ -339,7 +339,14 @@ SPEED_HOLDOUT = {
     "r30": replace(SPEED_PROFILES["kf18"], feedback_ramp=.003),
     "d30": replace(SPEED_PROFILES["kf45"], feedback_ramp=.003),
 }
+SPEED_CHECK = {
+    "kf18": SPEED_PROFILES["kf18"],
+    "kf45": SPEED_PROFILES["kf45"],
+    "d285": replace(SPEED_PROFILES["kf45"], feedback_ramp=.00285),
+    "d30": SPEED_HOLDOUT["d30"],
+}
 RECOVERY_PROFILES = {
+    "speed_check": SPEED_CHECK,
     "speed_holdout": SPEED_HOLDOUT,
     "speed_random": SPEED_PROFILES,
     "speed_validation": SPEED_PROFILES,
@@ -379,6 +386,7 @@ RECOVERY_SEEDS = {
     "speed_random": (48, 513719, 717229),
     "speed_validation": (49, 634781, 631249),
     "speed_holdout": (50, 931747, 314573),
+    "speed_check": (51, 879499, 196613),
     "limit_validation": (44, 326203, 877397),
     "limit_check": (43, 227377, 653281),
     "limit_random": (42, 765229, 302723),
@@ -555,7 +563,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         if selected is not None and (profiles is PAIR_PROFILES or profiles is LIMIT_PROFILES or recovery == "axis_check"):
             profiles = {**profiles, **LIMIT_PROFILES, **RESPONSE_PROFILES}
         if selected is not None and recovery in ("axis_check", "response_validation"):
-            profiles = {**profiles, **SPEED_PROFILES, **SPEED_HOLDOUT,
+            profiles = {**profiles, **SPEED_PROFILES, **SPEED_HOLDOUT, **SPEED_CHECK,
                         "x50d": replace(RESPONSE_PROFILES["x50"], joint_speed_damping=(.8, 10.)),
                         "bias60d": replace(_BIAS60, joint_speed_damping=(.8, 10.))}
         sensors, study = 100, "recovery_"+recovery
@@ -635,7 +643,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     phased = recovery in (
         "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
         "reserve_timing", "reserve_validation", "reserve_guard", "axis_check", "axis_validation",
-        "axis_holdout", "pair_check", "limit_check", "response_check",
+        "axis_holdout", "pair_check", "limit_check", "response_check", "speed_check",
     )
     if phased:
         # Counterbalance amplitude, force-direction family and push
