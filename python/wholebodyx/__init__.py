@@ -2,7 +2,7 @@
 
 from importlib import import_module as _import_module
 
-from .mpc import JointMPC, JointPlan, PlanResult
+from .mpc import FrameTrajectory, JointMPC, JointPlan, JointTrajectory, PlanResult
 from .qp import OSQPSolver, QPResult, QPSolver, QuadraticProgram
 from .runtime import MPCReferenceManager, ReferenceUpdate
 from .types import Controller, JointLimits, LinearTask, Planner, RobotState, VelocityCommand
@@ -22,6 +22,26 @@ _LAZY_EXPORTS = {
     "AsyncMPCReferenceManager": ".async_runtime",
     "VelocitySession": ".execution", "VelocityStep": ".execution",
     "ContactSpec": ".contact",
+    "RobustContactWBC": ".contact_wbc", "PriorityContactWBC": ".contact_wbc",
+    "TubeContactWBC": ".contact_wbc",
+    "JointEncoderFilter": ".encoder", "BufferedJointEncoderFilter": ".encoder",
+    "FixedContactTracker": ".contact_tracking",
+    "estimate_fixed_contact_velocity": ".contact_wbc",
+    "estimate_fixed_contact_position": ".contact_wbc",
+    "HierarchicalWBC": ".task_wbc", "MinimaxWBC": ".task_wbc", "HuberWBC": ".huber_wbc",
+    "TaskScalingWBC": ".task_scaling",
+    "ConstrainedWBC": ".constrained_wbc", "VelocityConstraint": ".constrained_wbc",
+    "IntervalTask": ".interval_task",
+    "SmoothJointMPC": ".preview_mpc", "MoveBlockingMPC": ".preview_mpc",
+    "StoppingJointMPC": ".preview_mpc", "FeedforwardJointMPC": ".preview_mpc",
+    "ReachabilityJointMPC": ".reach_mpc", "KernelJointPredictor": ".prediction",
+    "TubeJointMPC": ".tube_mpc",
+    "MinimaxJointMPC": ".minimax_mpc",
+    "JointCorridor": ".corridor", "CorridorWBC": ".corridor",
+    "CrossEntropyMPC": ".sampling_mpc", "PathIntegralMPC": ".sampling_mpc",
+    "BallObstacle": ".obstacles", "ClearanceCost": ".obstacles",
+    "BrakingBarrierWBC": ".barrier_wbc",
+    "FrameTrackingMPC": ".frame_mpc", "FramePoint": ".points",
     "SparseQuadraticProgram": ".sparse_qp", "SparseJointMPC": ".sparse_mpc",
     "CoMReferenceManager": ".centroidal_runtime", "CoMReferenceUpdate": ".centroidal_runtime",
     "CoMPlan": ".centroidal", "CoMPlanner": ".centroidal", "CoMPreviewMPC": ".centroidal",
@@ -50,8 +70,18 @@ __all__ = [
     "CoMPlan", "CoMPlanner", "CoMPreviewMPC",
     "DynamicsControlResult", "DynamicsController", "DynamicsState", "TorqueCommand",
     "DynamicsTerms", "ContactFormulation",
+    "RobustContactWBC", "PriorityContactWBC", "TubeContactWBC",
+    "JointEncoderFilter", "BufferedJointEncoderFilter",
+    "FixedContactTracker", "estimate_fixed_contact_velocity", "estimate_fixed_contact_position",
     "VelocitySession", "VelocityStep",
     "ContactSpec",
+    "HierarchicalWBC", "MinimaxWBC", "HuberWBC", "TaskScalingWBC",
+    "ConstrainedWBC", "VelocityConstraint", "IntervalTask",
+    "SmoothJointMPC", "MoveBlockingMPC", "StoppingJointMPC", "FeedforwardJointMPC",
+    "CrossEntropyMPC", "PathIntegralMPC", "BallObstacle", "ClearanceCost", "BrakingBarrierWBC",
+    "TubeJointMPC", "ReachabilityJointMPC", "FrameTrackingMPC", "FramePoint",
+    "MinimaxJointMPC", "JointCorridor", "CorridorWBC",
+    "FrameTrajectory", "JointTrajectory", "KernelJointPredictor",
     "SparseQuadraticProgram", "SparseJointMPC",
     "TorqueCommandGate", "TorqueControlLoop", "TorqueCycleResult", "TorqueRobotBackend",
     "FixedContactSimulator",

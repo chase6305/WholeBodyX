@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双轴滑台绕行 · WholeBodyX</title>
+<style>
+* {box-sizing:border-box}
+:root {--ink:#162d36; --sub:#52646b; --line:#d6dfdf; --paper:#fff; --accent:#2f54ba}
+body {margin:0; color:var(--ink); background:#f3f6f5; font:15px/1.65 system-ui,"Noto Sans CJK SC",sans-serif}
+main {width:min(1120px,94%); margin:36px auto}
+header, .heading, .controls, .legend, .metrics, .row {display:flex; align-items:center; gap:14px}
+header, .heading {justify-content:space-between}
+header {font-size:14px; color:var(--sub); border-bottom:1px solid var(--line); padding-bottom:15px}
+header b {color:var(--ink); font:700 20px system-ui}
+h1 {font-size:30px; margin:18px 0 4px}
+h2 {font-size:18px; margin:0 0 10px}
+p {margin:0; color:var(--sub)}
+strong, output, .row, .metrics, code {font-variant-numeric:tabular-nums}
+.panel {border:1px solid var(--line); border-radius:16px; background:var(--paper)}
+.layout {display:grid; grid-template-columns:minmax(0,1fr) 350px; gap:16px; margin:20px 0 14px}
+figure {margin:0; padding:16px 18px 8px; display:flex; flex-direction:column; justify-content:center}
+.legend {font-size:13px; color:var(--sub); flex-wrap:wrap; gap:6px 18px}
+.legend span:before {content:""; display:inline-block; width:17px; border-top:3px solid var(--accent); margin:0 6px 4px 0}
+.legend span:nth-child(2):before {border-top:2px dashed var(--accent)}
+.legend span:nth-child(3):before {width:7px; height:7px; border:1.5px solid var(--ink); margin-bottom:0}
+.legend span:last-child:before {border-top:5px solid #e9b45f}
+svg {display:block; width:100%; font:13px system-ui,"Noto Sans CJK SC",sans-serif}
+aside {padding:22px 18px}
+button {font:inherit; cursor:pointer; color:inherit}
+button:focus-visible, input:focus-visible {outline:3px solid #0f868e; outline-offset:3px}
+.row {display:grid; grid-template-columns:1.55fr .66fr .84fr; width:100%; gap:2px;
+      text-align:right; font-size:14px; padding:12px 10px}
+.row span:first-child {text-align:left}
+.labels {font-size:12px; color:var(--sub); padding-top:0; padding-bottom:4px}
+button.row {border-radius:8px; border:1px solid transparent; background:white; margin:4px 0}
+button.row[aria-pressed=true] {background:var(--tint); border-color:var(--color)}
+button.row:hover {border-color:var(--color)}
+button.row span:first-child {font-weight:650; color:var(--color)}
+button.row span:first-child:before {content:""; display:inline-block; background:var(--color);
+                                     width:9px; height:9px; border-radius:50%; margin-right:7px}
+aside p {font-size:13px; margin-top:10px}
+section {border-top:1px solid var(--line); margin-top:20px; padding-top:16px}
+.metrics {justify-content:space-between; font-size:14px; color:var(--sub); padding:6px 2px}
+.metrics strong {font-size:15px; color:var(--ink)}
+.controls {padding:16px 20px; grid-column:1/-1}
+#play {background:var(--ink); color:white; border:0; border-radius:8px; padding:8px 22px; white-space:nowrap}
+input {width:100%; accent-color:var(--accent); min-width:50px; cursor:pointer}
+output {white-space:nowrap; min-width:93px; text-align:right}
+footer {font-size:13px; color:var(--sub); margin-top:12px}
+@media(max-width:960px) {
+  main {margin:14px auto}
+  .layout {grid-template-columns:1fr; gap:10px}
+  aside {grid-row:3}
+  .legend {font-size:12px; gap:4px 9px}
+  figure {padding:14px 10px 4px}
+  .controls {padding:11px 10px; gap:7px}
+  #play {padding:7px 14px}
+  h1 {font-size:25px}
+}
+@media(max-width:520px) {
+  svg {font-size:21px}
+  .legend span:before {width:12px; margin-right:4px}
+  .legend {font-size:11px}
+  .row {font-size:13px; padding:9px 7px}
+  .labels {font-size:11px}
+  aside {padding:16px 12px}
+}
+</style>
+<main>
+  <header><b>WholeBodyX</b><span>运动学仿真 · <code id="seed"></code></span></header>
+  <h1>双轴滑台绕行</h1>
+  <p id="description"></p>
+  <div class="layout">
+    <figure class="panel">
+      <div class="legend"><span>实际轨迹</span><span>MPC 预测</span><span>制动终点</span><span>预留间隙</span></div>
+      <svg viewBox="0 0 720 530" role="img" aria-label="滑台 XY 平面轨迹，单位为米">
+        <g id="map"></g><g id="routes"></g><g id="cursor"></g><g id="labels"></g>
+      </svg>
+    </figure>
+    <aside class="panel">
+      <h2>选择控制方案</h2>
+      <div class="row labels"><span>本次运行</span><span>到达时间</span><span>最小间隙</span></div>
+      <div id="methods"></div>
+      <p>到达时间按此后始终保持在目标 1 cm 内计算。间隙量到障碍物表面，覆盖两次采样之间的整段运动。</p>
+      <section>
+        <div class="heading"><h2 id="active"></h2></div>
+        <div class="metrics">滑台位置 (m)<strong id="position"></strong></div>
+        <div class="metrics">速度指令 (m/s)<strong id="velocity"></strong></div>
+        <div class="metrics">下一段最小间隙<strong id="gap"></strong></div>
+        <div class="metrics">到目标的距离<strong id="distance"></strong></div>
+        <div class="metrics">全程路径长度<strong id="length"></strong></div>
+      </section>
+    </aside>
+    <div class="controls panel">
+      <button id="play">播放</button>
+      <input id="time" type="range" min="0" step="1" aria-label="回放时间">
+      <output for="time" id="stamp"></output>
+    </div>
+  </div>
+  <footer>空心方块表示从当前命令开始、两轴按相同比例逐步减速到零时的终点。虚线随重规划更新，浅色轨迹展示整次运行。</footer>
+</main>
+<script type="application/json" id="data">__WBX_DATA__</script>
+<script>
+const el = id => document.getElementById(id);
+const {dt, replan, seed, goal, balls, paths, results} = JSON.parse(el("data").textContent);
+const names = {barrier:"制动 WBC", cem:"CEM + WBC", mppi:"MPPI + WBC"};
+const colors = {barrier:"#6d5251", cem:"#007260", mppi:"#3551b2"};
+const frames = paths.cem.velocities.length;
+let active = "mppi", timer = null;
+const time = el("time");
+time.max = frames;
+time.value = Math.min(7, frames);
+el("seed").textContent = "Seed " + seed;
+el("description").textContent = "从左侧起点移向右侧目标。控制周期 " + dt*1000 + " ms，每 "
+  + replan*dt*1000 + " ms 重规划，障碍物外预留 " + balls[0].padding*1000 + " mm。";
+const X = x => 365 + x*320, Y = y => 256 - y*320;
+function draw(parent, tag, attrs, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  if (text) node.textContent = text;
+  el(parent).append(node);
+  return node;
+}
+function line(parent, positions, color, width, attrs={}) {
+  if (positions.length < 2) return;
+  const points = positions.map(([x,y]) => X(x) + "," + Y(y)).join(" ");
+  draw(parent, "polyline", {points, stroke:color, "stroke-width":width,
+    "stroke-linejoin":"round", "stroke-linecap":"round", fill:"none", ...attrs});
+}
+const gray = "#61737c";
+draw("map","rect",{x:X(-1),y:Y(.72),width:640,height:460.8,fill:"#fafcfc",stroke:"#d2dddc"});
+for (let j=-5; j<=5; j++) {
+  const u = j/5, shade = j===0 ? "#cad8d8" : "#e7eded";
+  line("map", [[u,-.72],[u,.72]], shade, 1);
+  draw("map","text",{x:X(u),y:509,fill:gray,"text-anchor":"middle"},u.toFixed(1));
+  if (Math.abs(j)>3) continue;
+  line("map", [[-1,u],[1,u]], shade, 1);
+  draw("map","text",{x:42,y:Y(u)+4,fill:gray,"text-anchor":"end"},u.toFixed(1));
+}
+draw("map","text",{x:43,y:20,fill:gray},"Y (m)");
+draw("map","text",{x:702,y:525,fill:gray,"text-anchor":"end"},"X (m)");
+for (const ball of balls) {
+  const cx = X(ball.center[0]), cy = Y(ball.center[1]);
+  draw("map","circle",{cx,cy,r:320*(ball.radius+ball.padding),fill:"#f8dbab",stroke:"#c48433","stroke-dasharray":"4 4"});
+  draw("map","circle",{cx,cy,r:320*ball.radius,fill:"#fdf1df",stroke:"#dfa256"});
+  draw("map","text",{x:cx,y:cy+5,fill:"#865324","text-anchor":"middle"},"障碍物");
+}
+for (const [point, label] of [[paths.cem.positions[0],"起点"],[goal,"目标"]]) {
+  const cx = X(point[0]), cy = Y(point[1]);
+  draw("map","circle",{cx,cy,r:8,stroke:"#233c42",fill:"white","stroke-width":2});
+  draw("labels","text",{x:cx+(label==="起点"?-28:28),y:cy-19,"paint-order":"stroke",stroke:"white","stroke-width":4,fill:"#233c42","text-anchor":"middle"},label);
+}
+function pair([x,y]) {
+  const fmt = v => Math.abs(v)<.005 ? "0.00" : v.toFixed(2);
+  return "(" + fmt(x) + ", " + fmt(y) + ")";
+}
+function render() {
+  const k = +time.value, path = paths[active], q = path.positions[k], color = colors[active];
+  document.documentElement.style.setProperty("--accent", color);
+  el("stamp").textContent = (k*dt).toFixed(1) + " / " + (frames*dt).toFixed(1) + " s";
+  el("active").textContent = names[active];
+  el("active").style.color = color;
+  el("position").textContent = pair(q);
+  el("velocity").textContent = k<frames ? pair(path.velocities[k]) : "结束";
+  el("gap").textContent = k<frames ? (path.clearance[k]*1000).toFixed(1) + " mm" : "—";
+  el("distance").textContent = (1000*Math.hypot(q[0]-goal[0],q[1]-goal[1])).toFixed(1) + " mm";
+  el("length").textContent = results[active].length_m.toFixed(3) + " m";
+  el("routes").replaceChildren();
+  el("cursor").replaceChildren();
+  for (const name of Object.keys(paths)) {
+    el("choose-"+name).setAttribute("aria-pressed", name===active);
+    line("routes",paths[name].positions,colors[name],4,{opacity:name === active ? .33 : .16});
+  }
+  line("routes",path.positions.slice(0,k+1),color,4);
+  if (k<frames) {
+    if (path.plans.length) {
+      const segment = path.plans[Math.floor(k/replan)].slice(k%replan);
+      line("cursor",segment,color,2,{"stroke-dasharray":"5 6"});
+    }
+    const stop = path.stops[k];
+    line("cursor",[q,stop],"#142e35",1.8);
+    draw("cursor","rect",{x:X(stop[0])-5,y:Y(stop[1])-5,width:10,height:10,fill:"white",stroke:"#142e35","stroke-width":2});
+  }
+  draw("cursor","circle",{cx:X(q[0]),cy:Y(q[1]),r:8,fill:color,stroke:"white","stroke-width":3});
+}
+for (const name of Object.keys(paths)) {
+  const button = document.createElement("button");
+  button.className = "row";
+  button.id = "choose-" + name;
+  button.style.setProperty("--color",colors[name]);
+  button.style.setProperty("--tint",colors[name]+"0d");
+  const r = results[name], arrived = r.settled_s===null ? "未到达" : r.settled_s.toFixed(1)+" s";
+  for (const value of [names[name],arrived,r.min_clearance_mm.toFixed(1)+" mm"]) {
+    const item = document.createElement("span");
+    item.textContent = value;
+    button.append(item);
+  }
+  button.onclick = () => { active=name; render(); };
+  el("methods").append(button);
+}
+function pause() {
+  clearInterval(timer);
+  timer = null;
+  el("play").textContent = "播放";
+}
+time.oninput = () => { pause(); render(); };
+el("play").onclick = () => {
+  if (timer!==null) return pause();
+  if (+time.value===frames) time.value=0;
+  render();
+  el("play").textContent = "暂停";
+  timer = setInterval(() => {
+    time.value = +time.value + 1;
+    render();
+    if (+time.value===frames) pause();
+  }, dt*1000);
+};
+render();
+</script>
+</html>

@@ -22,6 +22,7 @@ from .contact import ContactSpec
 from .qp import QPResult, QuadraticProgram
 from .dynamics_types import (
     CoMReference,
+    CoMState,
     ContactFormulation,
     DynamicsControlResult,
     DynamicsState,
@@ -37,20 +38,33 @@ _OSQP_WORKING_SET_ITERATIONS = 600
 _FORWARD_RANK_CUTOFF = 1e-10
 
 
+def _forward_system(mass, contact_jacobian):
+    """Map accelerations and local wrenches to generalized force and contact acceleration."""
+    nv, nc = len(mass), len(contact_jacobian)
+    system = np.empty((nv + nc, nv + nc), dtype=np.result_type(mass, contact_jacobian, float))
+    system[:nv, :nv] = mass
+    system[:nv, nv:] = -contact_jacobian.T
+    system[nv:, :nv] = contact_jacobian
+    system[nv:, nv:] = 0.0
+    return system
+
+
 def _forward_full_rank_solution(system, rhs):
+    """Solve one or several force columns with a shared rank and error check."""
     if (
         system.dtype != np.dtype(float) or rhs.dtype != np.dtype(float)
         or not np.isfinite(system).all() or not np.isfinite(rhs).all()
     ):
         return None
-    dimension = rhs.size
-    # Use one LU factorization for the physical RHS and the inverse estimate.
-    inputs = np.eye(dimension, dimension + 1, k=1, order="F")
-    inputs[:, 0] = rhs
+    dimension = len(rhs)
+    count = 1 if rhs.ndim == 1 else rhs.shape[1]
+    # Solve the physical columns and the identity with one LU factorization.
+    inputs = np.eye(dimension, dimension + count, k=count, order="F")
+    inputs[:, :count] = rhs.reshape(dimension, count)
     _, _, answer, status = dgesv(system, inputs, overwrite_b=True)
     if status or not np.isfinite(answer).all():
         return None
-    solution, inverse = answer[:, 0], answer[:, 1:]
+    solution, inverse = answer[:, :count].reshape(rhs.shape), answer[:, count:]
     with np.errstate(over="ignore", invalid="ignore"):
         defect = system @ inverse
         defect.flat[::dimension + 1] -= 1.0
@@ -124,6 +138,58 @@ class FloatingBaseDynamics:
             raise ValueError("floating-base quaternion must be normalized")
         return q, v
 
+    def _contact_jacobian(self):
+        return np.vstack([
+            self.pin.getFrameJacobian(self.model, self.data, f, self.pin.LOCAL)
+            for f in self.contacts
+        ])
+
+    def contact_kinematics(self, state, *, poses=True):
+        """Return the local contact Jacobian and optional pose snapshots.
+
+        Measurement correction only needs q. Avoid evaluating mass, bias,
+        acceleration drift and CoM terms for each intermediate estimate.
+        """
+        q, _ = self.validate_state(state)
+        return self._contact_kinematics_at(q, poses=poses)
+
+    def _contact_kinematics_at(self, q, *, poses=True):
+        """Kinematics at a validated configuration, without a velocity sample."""
+        pin, model, data = self.pin, self.model, self.data
+        pin.computeJointJacobians(model, data, q)
+        frames = None
+        if poses:
+            frames = [pin.updateFramePlacement(model, data, f).copy() for f in self.contacts]
+        return self._contact_jacobian(), frames
+
+    def com_state(self, state, acceleration):
+        """Evaluate world CoM position, velocity and acceleration for MPC.
+
+        Supply generalized acceleration in model tangent order at this
+        sample. No mass matrix or contact Jacobians are needed.
+        """
+        q, v = self.validate_state(state)
+        a = np.asarray(acceleration, dtype=float)
+        if a.shape != (self.nv,) or not np.isfinite(a).all():
+            raise ValueError("invalid generalized acceleration")
+        com = self.pin.centerOfMass(self.model, self.data, q, v, a)
+        return CoMState(com, self.data.vcom[0], self.data.acom[0], state.stamp)
+
+    def _contact_motion(self, q, v):
+        """Contact poses, local Jacobian and acceleration drift at a validated state."""
+        pin, model, data = self.pin, self.model, self.data
+        pin.computeJointJacobiansTimeVariation(model, data, q, v)
+        pin.updateFramePlacements(model, data)
+        poses = [data.oMf[f].copy() for f in self.contacts]
+        contact_jacobian = self._contact_jacobian()
+        contact_drift = np.concatenate(
+            [
+                pin.getFrameJacobianTimeVariation(model, data, f, pin.LOCAL) @ v
+                for f in self.contacts
+            ]
+        )
+        return poses, contact_jacobian, contact_drift
+
     def terms(self, state):
         pin, model, data = self.pin, self.model, self.data
         q, v = self.validate_state(state)
@@ -132,18 +198,7 @@ class FloatingBaseDynamics:
         rows, columns = self._mass_lower_rows, self._mass_lower_columns
         mass[rows, columns] = mass[columns, rows]
         bias = pin.nonLinearEffects(model, data, q, v).copy()
-        pin.computeJointJacobiansTimeVariation(model, data, q, v)
-        pin.updateFramePlacements(model, data)
-        poses = [data.oMf[f].copy() for f in self.contacts]
-        contact_jacobian = np.vstack(
-            [pin.getFrameJacobian(model, data, f, pin.LOCAL) for f in self.contacts]
-        )
-        contact_drift = np.concatenate(
-            [
-                pin.getFrameJacobianTimeVariation(model, data, f, pin.LOCAL) @ v
-                for f in self.contacts
-            ]
-        )
+        poses, contact_jacobian, contact_drift = self._contact_motion(q, v)
         com = pin.centerOfMass(model, data, q, v, np.zeros(model.nv)).copy()
         com_velocity, com_drift = data.vcom[0].copy(), data.acom[0].copy()
         # The CoM evaluation has already computed kinematics at q.
@@ -179,13 +234,7 @@ class FloatingBaseDynamics:
         )
         if external_force.shape != (self.nv,) or not np.isfinite(external_force).all():
             raise ValueError("invalid generalized external force")
-        system = np.empty(
-            (self.nv + nc, self.nv + nc), dtype=np.result_type(mass, contact_jacobian, float)
-        )
-        system[: self.nv, : self.nv] = mass
-        system[: self.nv, self.nv :] = -contact_jacobian.T
-        system[self.nv :, : self.nv] = contact_jacobian
-        system[self.nv :, self.nv :] = 0.0
+        system = _forward_system(mass, contact_jacobian)
         rhs = np.concatenate(
             (self.selection @ torque + external_force - bias, contact_acceleration)
         )
@@ -233,6 +282,9 @@ class ContactWBC:
     sole wrenches. Each contact contributes six [force; moment] coordinates.
     """
 
+    # Subclasses can reserve trailing task rows in the single QP copy.
+    _extra_constraint_rows = 0
+
     def __init__(self, dynamics, initial, friction=0.6):
         if not np.isfinite(friction) or friction <= 0:
             raise ValueError("friction must be positive")
@@ -256,13 +308,17 @@ class ContactWBC:
             self._physical_wrench_constraint[row : row + len(cone), 6 * foot : 6 * foot + 6] = cone
             row += len(cone)
         self._planning_wrench_constraint = self._physical_wrench_constraint.copy()
-        rows = self._cone_start + row
+        self._cone_rows = slice(self._cone_start, self._cone_start + row)
+        rows = self._cone_rows.stop + self._extra_constraint_rows
         self._constraint_template = np.zeros((rows, decision_count))
         self._constraint_template[self._bounds_start : self._cone_start, : nv + na] = np.eye(
             nv + na
         )
         self._lower_template, self._upper_template = np.zeros(rows), np.zeros(rows)
-        self._lower_template[self._cone_start :] = -np.inf
+        self._acceleration_rows = slice(self._bounds_start, self._bounds_start + nv)
+        self._lower_template[self._acceleration_rows] = -40.
+        self._upper_template[self._acceleration_rows] = 40.
+        self._lower_template[self._cone_rows] = -np.inf
         self._scale = np.r_[np.ones(nv), np.full(na, 50.0), np.full(nc, 300.0)]
         self._update_contact_cone()
         ContactWBC.reset(self)
@@ -296,7 +352,7 @@ class ContactWBC:
 
     def _update_contact_cone(self):
         start = self.robot.nv + self.robot.na
-        self._constraint_template[self._cone_start :, start:] = self._planning_wrench_constraint
+        self._constraint_template[self._cone_rows, start:] = self._planning_wrench_constraint
 
     def contact_violation(self, wrench):
         """Check actual local sole wrenches using the controller's contact bounds."""
@@ -324,7 +380,18 @@ class ContactWBC:
         self, state, target_com, dt=0.005, *, target_velocity=None, target_acceleration=None
     ):
         """Build the physical-units QP without advancing solver history."""
-        robot = self.robot
+        formulation, _ = self._formulate(state, target_com, dt, target_velocity, target_acceleration)
+        return formulation
+
+    def _formulate(self, state, target_com, dt, target_velocity, target_acceleration):
+        raw, velocity, acceleration = self._validated_targets(
+            state, dt, target_com, target_velocity, target_acceleration
+        )
+        task = self._com_task_position(state, raw)
+        return self._assemble_contact_qp(state, dt, raw, velocity, acceleration, task)
+
+    @staticmethod
+    def _validated_targets(state, dt, target_com, target_velocity, target_acceleration):
         if not np.isfinite(dt) or not 0 < dt <= 0.02:
             raise ValueError("dt must be in (0, 0.02]")
         end = float(state.stamp) + float(dt)
@@ -339,7 +406,11 @@ class ContactWBC:
             if value.shape != (3,) or not np.isfinite(value).all():
                 raise ValueError("CoM feedforward must be a finite 3-vector")
             references.append(value)
-        target_velocity, target_acceleration = references
+        return target_com, references[0], references[1]
+
+    def _assemble_contact_qp(self, state, dt, target_com, target_velocity, target_acceleration, task_position):
+        """Keep the raw target for constraints and the soft position for the objective."""
+        robot = self.robot
         terms = robot.terms(state)
         (
             mass,
@@ -364,12 +435,14 @@ class ContactWBC:
         hessian = self._hessian_template.copy()
         gradient = np.zeros(decision_count)
 
+        kp, kd = self._com_task_gains(dt)
         desired_com_acceleration = (
             target_acceleration
-            + 60 * (target_com - com)
-            + 16 * (target_velocity - com_velocity)
+            + kp * (task_position - com)
+            + kd * (target_velocity - com_velocity)
             - com_drift
         )
+        desired_com_acceleration = self._com_task_target(state, terms, desired_com_acceleration, kd)
         hessian[:nv, :nv] += 1000.0 * com_jacobian.T @ com_jacobian
         gradient[:nv] -= 1000.0 * com_jacobian.T @ desired_com_acceleration
         posture = robot.pin.difference(robot.model, state.q, self.nominal)
@@ -401,17 +474,18 @@ class ContactWBC:
         lower, upper = self._lower_template.copy(), self._upper_template.copy()
         lower[:nv] = upper[:nv] = -bias
         lower[nv : nv + nc] = upper[nv : nv + nc] = contact_rhs
-        acceleration_lower, acceleration_upper = np.full(nv, -40.0), np.full(nv, 40.0)
+        acceleration_lower, acceleration_upper = lower[self._acceleration_rows], upper[self._acceleration_rows]
+        v_min, v_max = self._joint_velocity_bounds(state)
         velocity = np.minimum(robot.model.velocityLimit[6:], 2.0)
-        acceleration_lower[6:] = np.maximum(acceleration_lower[6:], (-velocity - state.v[6:]) / dt)
-        acceleration_upper[6:] = np.minimum(acceleration_upper[6:], (velocity - state.v[6:]) / dt)
+        acceleration_lower[6:] = np.maximum(acceleration_lower[6:], (-velocity - v_min) / dt)
+        acceleration_upper[6:] = np.minimum(acceleration_upper[6:], (velocity - v_max) / dt)
         acceleration_lower[6:] = np.maximum(
             acceleration_lower[6:],
-            2 * (robot.model.lowerPositionLimit[7:] - state.q[7:] - dt * state.v[6:]) / dt**2,
+            2 * (robot.model.lowerPositionLimit[7:] - state.q[7:] - dt * v_min) / dt**2,
         )
         acceleration_upper[6:] = np.minimum(
             acceleration_upper[6:],
-            2 * (robot.model.upperPositionLimit[7:] - state.q[7:] - dt * state.v[6:]) / dt**2,
+            2 * (robot.model.upperPositionLimit[7:] - state.q[7:] - dt * v_max) / dt**2,
         )
         # Reserve travel for braking with an assumed deceleration of 20.
         lower_speed = np.minimum(
@@ -423,19 +497,44 @@ class ContactWBC:
             np.sqrt(2 * 20.0 * np.maximum(robot.model.upperPositionLimit[7:] - state.q[7:], 0.0)),
         )
         acceleration_lower[6:] = np.maximum(
-            acceleration_lower[6:], (-lower_speed - state.v[6:]) / dt
+            acceleration_lower[6:], (-lower_speed - v_min) / dt
         )
         acceleration_upper[6:] = np.minimum(
-            acceleration_upper[6:], (upper_speed - state.v[6:]) / dt
+            acceleration_upper[6:], (upper_speed - v_max) / dt
         )
-        lower[self._bounds_start : self._bounds_start + nv] = acceleration_lower
-        upper[self._bounds_start : self._bounds_start + nv] = acceleration_upper
         lower[self._bounds_start + nv : self._cone_start] = -robot.model.effortLimit[6:]
         upper[self._bounds_start + nv : self._cone_start] = robot.model.effortLimit[6:]
+        constraint, lower, upper = self._contact_constraints(
+            state, dt, terms, constraint, lower, upper,
+            (target_com, target_velocity, target_acceleration), (v_min, v_max),
+        )
+        self._contact_objective(state, hessian, gradient)
         problem = QuadraticProgram(hessian, gradient, constraint, lower, upper)
         if np.any(problem.lower > problem.upper):
             raise RuntimeError("dynamics WBC has inconsistent state/limit bounds")
-        return ContactFormulation(problem, terms, contact_rhs)
+        return ContactFormulation(problem, terms, contact_rhs), desired_com_acceleration
+
+    def _joint_velocity_bounds(self, state):
+        v = state.v[6:]
+        return v, v
+
+    def _com_task_gains(self, dt):
+        return 60., 16.
+
+    def _com_task_position(self, state, position):
+        """Return the soft task position without moving any physical constraints."""
+        return position
+
+    def _com_task_target(self, state, terms, target, kd):
+        """Adjust the nominal task only, preserving the physical reference for hard bounds."""
+        return target
+
+    def _contact_objective(self, state, hessian, gradient):
+        """Let specialized controllers add costs before freezing the QP."""
+
+    def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference, velocity_bounds):
+        """Let specialized controllers add tasks or tighten physical bounds."""
+        return constraint, lower, upper
 
     def _prepare_osqp(self, problem, scaled, tolerance):
         if self._solver is not None:
@@ -561,6 +660,19 @@ class ContactWBC:
                 raise RuntimeError(f"dynamics WBC constraint violation: {violation}")
             raise RuntimeError(f"dynamics WBC failed: {result.info.status}")
 
+    def _scaled_problem(self, problem):
+        # Scale accelerations, torques and wrenches into comparable QP units.
+        scale = self._scale
+        matrix = problem.constraint * scale
+        row_scale = 1 / np.maximum(np.max(np.abs(matrix), axis=1), 1.0)
+        return ScaledContactQP(
+            problem.hessian * scale[:, None] * scale,
+            problem.gradient * scale,
+            matrix * row_scale[:, None],
+            problem.lower * row_scale,
+            problem.upper * row_scale,
+        )
+
     def solve(self, state, target_com, dt=0.005, *, target_velocity=None, target_acceleration=None):
         problem, terms, contact_rhs = self.formulate(
             state,
@@ -569,24 +681,17 @@ class ContactWBC:
             target_velocity=target_velocity,
             target_acceleration=target_acceleration,
         )
-        robot = self.robot
-        mass, bias, contact_jacobian = terms[:3]
-        nv, na = robot.nv, robot.na
-        # Scale accelerations, torques and wrenches into comparable QP units.
-        scale = self._scale
-        matrix = problem.constraint * scale
-        row_scale = 1 / np.maximum(np.max(np.abs(matrix), axis=1), 1.0)
-        scaled = ScaledContactQP(
-            problem.hessian * scale[:, None] * scale,
-            problem.gradient * scale,
-            matrix * row_scale[:, None],
-            problem.lower * row_scale,
-            problem.upper * row_scale,
-        )
+        scaled = self._scaled_problem(problem)
         candidate = self._try_working_set(problem, scaled, self._last_dual)
         if candidate is None:
             candidate = self._solve_osqp(problem, scaled)
         result, dual = candidate
+        return self._control_result(state, dt, terms, contact_rhs, result, dual)
+
+    def _control_result(self, state, dt, terms, contact_rhs, result, dual):
+        robot = self.robot
+        mass, bias, contact_jacobian = terms[:3]
+        nv, na = robot.nv, robot.na
         physical = result.x
         acceleration, torque, wrench = np.split(physical, [nv, nv + na])
         outcome = DynamicsControlResult(

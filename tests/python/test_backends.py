@@ -66,7 +66,7 @@ def test_missing_native_api_is_reported_without_python_fallback(monkeypatch):
     statuses = {s.name: s for s in registry.status()}
     assert statuses["python"].available and not statuses["native"].available
     assert "missing JointLimits" in statuses["native"].detail
-    assert registry.names("controller", available_only=True) == ("python",)
+    assert registry.names("controller", available_only=True) == ("python", "hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier")
     with pytest.raises(ImportError, match="Incompatible"):
         TrackingSession("native")
     TrackingSession().step()
@@ -221,3 +221,39 @@ def test_scenario_switch_rolls_back_when_new_component_reset_fails(component, ex
     assert session.scenario == "mpc_retargeting" and session.steps == 0
     session.step()
     assert session.steps == 1
+
+
+def test_older_native_api_leaves_python_peak_available(monkeypatch):
+    fields = ("JointLimits", "RobotState", "LinearTask", "JointPlan", "KinematicWBC", "JointMPC")
+    monkeypatch.setitem(sys.modules, "wholebodyx_native", SimpleNamespace(**dict.fromkeys(fields)))
+    registry = BackendRegistry()
+    statuses = {s.name: s for s in registry.status()}
+    assert statuses["peak"].available and statuses["native"].available
+    assert "missing minimax support" in statuses["native-peak"].detail
+    with pytest.raises(ImportError, match="minimax support"):
+        registry.create_planner("native-peak", TrackingSession(mode="WBC").model.limits)
+
+
+@pytest.mark.parametrize("controller", ["hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier"])
+@pytest.mark.parametrize("planner", ["smooth", "blocked", "stopping", "feedforward", "cem", "mppi", "reach", "peak"])
+def test_task_and_preview_backends_compose_without_changing_defaults(controller, planner):
+    registry = BackendRegistry()
+    assert controller not in registry.names("planner")
+    assert planner not in registry.names("controller")
+    session = TrackingSession(controller, mpc_backend=planner, registry=registry)
+    session.step()
+    assert session.plan is not None and session.plant.read().stamp == .02
+    session.configure(controller, "MPC + WBC")
+    assert session.mpc_backend == "python" and isinstance(session.planner, JointMPC)
+    session.reset()
+    session.step()
+    assert session.plan is not None
+
+
+def test_planner_factory_forwards_explicit_strategy_settings():
+    registry = BackendRegistry()
+    limits = TrackingSession(mode="WBC").model.limits
+    planner = registry.create_planner("smooth", limits, horizon=7, dt=.02, slew_weight=.35)
+    assert (planner.horizon, planner.dt, planner.slew_weight) == (7, .02, .35)
+    other = registry.create_planner("smooth", limits)
+    assert other.dt == .1 and other.horizon == 15 and other.slew_weight == 1.

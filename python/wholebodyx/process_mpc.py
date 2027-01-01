@@ -13,21 +13,49 @@ import pickle
 import sys
 from threading import Condition, Event, Lock, Thread
 from time import perf_counter
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
 
 import numpy as np
 
+from .backends import _PREVIEW_PLANNERS, _builtin_planner
 from .mpc import (
-    JointMPC,
+    FrameTrajectory,
     JointPlan,
+    JointTrajectory,
     PlanResult,
     _check_plan_acceptance,
+    _JointGrid,
     _MPCSettings,
+    _preview_positions,
     _time_window,
     _validated_joint_plan,
 )
 from .qp import QPResult, _immutable, _immutable_array_key
 from .types import JointLimits, RobotState, _snapshot, positive
+
+if TYPE_CHECKING:
+    from .corridor import JointCorridor
+
+
+_PEAK_BACKENDS = ("peak", "native-peak")
+
+
+@dataclass(frozen=True)
+class _PeakSettings(_JointGrid):
+    disturbance: np.ndarray | float = 0.
+    error_profile: np.ndarray | None = None
+    error_limit: np.ndarray | None = None
+
+    def __post_init__(self):
+        from .corridor import _Viability
+        from .minimax_mpc import _error_limit, _profile
+
+        super().__post_init__()
+        grid = _Viability(self, self.disturbance)
+        shape = (self.horizon, self.limits.lower.size)
+        object.__setattr__(self, "disturbance", grid.disturbance)
+        object.__setattr__(self, "error_profile", _profile(self.error_profile, shape))
+        object.__setattr__(self, "error_limit", _error_limit(self.error_limit, shape))
 
 
 @dataclass(frozen=True)
@@ -38,11 +66,19 @@ class PlanningToken:
 
 @dataclass(frozen=True)
 class PlanningReply:
+    """Owner-side snapshots. Peak planners also return feedback windows.
+
+    The reference managers sample only the nominal plan. Apply CorridorWBC
+    at the actual measurement times to use a solved peak planner's bounds.
+    """
+
     token: PlanningToken
     state: RobotState
     goal: np.ndarray
     outcome: PlanResult
     solve_ms: float
+    error_bounds: np.ndarray | None = None
+    corridor: "JointCorridor | None" = None
 
 
 class _CompactPlan(NamedTuple):
@@ -51,6 +87,11 @@ class _CompactPlan(NamedTuple):
     stamp: float
     dt: float
     velocity_shape: tuple[int, int]
+
+
+class _PeakOutcome(NamedTuple):
+    outcome: PlanResult | _CompactPlan
+    error_bounds: np.ndarray
 
 
 _LARGE_DECISION_BYTES = 256 * 1024
@@ -103,29 +144,56 @@ def _snapshot_solution(value):
         if not np.isfinite(value).all():
             raise ValueError("worker solution must be a finite 1-D array")
         return value.view()
+    if np.iscomplexobj(value):
+        raise ValueError("worker solution must be real-valued")
     return _snapshot(value, 1, "worker solution")
+
+
+def _worker_preview(worker, state, goal):
+    if worker.backend not in _PREVIEW_PLANNERS:
+        raise ValueError("JointTrajectory requires a preview planner")
+    current = worker.backend == "feedforward" and getattr(worker, "feedforward_gain", 1.) != 0.
+    return _immutable(_preview_positions(
+        state, goal, worker.dt, worker.horizon, include_current=current
+    ))
+
+
+def _worker_blocks(worker):
+    from .preview_mpc import _block_lengths
+    return _block_lengths(worker.horizon, getattr(worker, "block_lengths", None))
+
+
+def _decision_size(worker, joints):
+    if worker.backend == "blocked":
+        return len(_worker_blocks(worker)) * joints
+    return worker.horizon * joints * (2 if "sparse" in worker.backend else 1)
+
+
+def _check_planner_decision(worker, plan, decision):
+    """Check model-specific invariants even on a custom relay path."""
+    backend = worker.backend
+    if backend not in _PREVIEW_PLANNERS and backend != "reach":
+        return
+    velocities = plan.velocities
+    blocks = decision.reshape(-1, velocities.shape[1])
+    if backend == "blocked":
+        blocks = np.repeat(blocks, _worker_blocks(worker), axis=0)
+    if not np.array_equal(velocities, blocks):
+        raise ValueError("worker returned inconsistent block velocities")
+    if backend in ("stopping", "reach", "cem", "mppi", *_PEAK_BACKENDS) and np.any(velocities[-1] != 0.):
+        raise ValueError("worker returned a nonzero terminal velocity")
+    if backend in ("cem", "mppi") and getattr(worker, "rollout_cost", None) is not None:
+        from .obstacles import ClearanceCost
+        if isinstance(worker.rollout_cost, ClearanceCost):
+            for obstacle in worker.rollout_cost.obstacles:
+                if (obstacle.segment_clearance(plan.positions) < 0.).any():
+                    raise ValueError("worker plan intersects a padded obstacle")
 
 
 def _child_main(connection, backend, settings):
     try:
-        if backend == "python":
-            factory = JointMPC
-        elif backend == "sparse":
-            from .sparse_mpc import SparseJointMPC
-
-            factory = SparseJointMPC
-        else:
-            from .native import NativeMPC, NativeSparseMPC
-
-            factory = NativeMPC if backend == "native" else NativeSparseMPC
-        planner = factory(
-            settings.limits,
-            horizon=settings.horizon,
-            dt=settings.dt,
-            tracking_weight=settings.tracking_weight,
-            control_weight=settings.control_weight,
-            terminal_weight=settings.terminal_weight,
-        )
+        factory = _builtin_planner(backend)
+        planner = factory(**vars(settings))
         package = Path(__file__).resolve().parent
         import osqp
         import scipy
@@ -164,11 +232,20 @@ def _child_main(connection, backend, settings):
                 generation = token.generation
             started = perf_counter()
             try:
-                outcome = planner.solve(RobotState(q, v, stamp), goal)
+                state = RobotState(q, v, stamp)
+                if goal.ndim == 2:
+                    outcome = planner.solve_trajectory(state, goal)
+                else:
+                    outcome = planner.solve(state, goal)
             except (ValueError, RuntimeError) as exc:
                 outcome = PlanResult(QPResult("error", detail=str(exc)[:1000]))
             solve_ms = (perf_counter() - started) * 1000
-            message = ("result", token, _pack_outcome(outcome), solve_ms)
+            packet = _pack_outcome(outcome)
+            if backend in _PEAK_BACKENDS and outcome.plan is not None:
+                # Only the per-joint radii need to cross the pipe. The
+                # owner already knows the targets and disturbance bounds.
+                packet = _PeakOutcome(packet, planner.error_bounds)
+            message = ("result", token, packet, solve_ms)
             # Protocol 5 can serialize contiguous NumPy buffers with fewer
             # copies while keeping the reply in a single pipe message.
             connection.send_bytes(pickle.dumps(message, protocol=5))
@@ -189,6 +266,13 @@ class ProcessMPCWorker:
     Storage is limited to one in-flight request, one replaceable pending request
     and one completed reply. A new submission supersedes older replies. cancel
     immediately fences all older generations without waiting for child work.
+
+    As in the in-process planners, smooth takes slew_weight,
+    blocked takes block_lengths, feedforward takes feedforward_gain and
+    slew_weight. Peak planners take disturbance, error_profile and error_limit.
+    Sampling planners support ClearanceCost with built-in
+    BallObstacle geometry. Arbitrary callbacks stay in-process.
+    Options are validated and copied before the process starts.
     """
 
     def __init__(
@@ -201,12 +285,32 @@ class ProcessMPCWorker:
         tracking_weight=10.0,
         control_weight=0.1,
         terminal_weight=30.0,
+        **strategy,
     ):
-        if backend not in ("python", "native", "sparse", "native-sparse"):
-            raise ValueError("process planner requires a built-in joint MPC backend")
-        self._settings = _MPCSettings(
-            limits, horizon, dt, tracking_weight, control_weight, terminal_weight
-        )
+        _builtin_planner(backend)
+        if backend == "reach" or backend in _PEAK_BACKENDS:
+            if (tracking_weight, control_weight, terminal_weight) != (10., .1, 30.):
+                raise ValueError(f"{backend} does not use cost weights")
+            settings = _JointGrid if backend == "reach" else _PeakSettings
+            self._settings = settings(limits, horizon, dt, **strategy)
+        else:
+            settings = _MPCSettings
+            if backend in ("cem", "mppi"):
+                from .obstacles import ClearanceCost
+                from .sampling_mpc import _CEMSettings, _MPPISettings
+                settings = _CEMSettings if backend == "cem" else _MPPISettings
+                cost = strategy.get("rollout_cost")
+                if cost is not None:
+                    if type(cost) is not ClearanceCost:
+                        raise TypeError("process planner requires a built-in ClearanceCost")
+                    strategy["rollout_cost"] = cost._snapshot()
+            elif backend in _PREVIEW_PLANNERS:
+                from .preview_mpc import _BlockedSettings, _FeedforwardSettings, _SmoothSettings
+                settings = {"blocked": _BlockedSettings, "feedforward": _FeedforwardSettings,
+                            "smooth": _SmoothSettings, "stopping": _MPCSettings}[backend]
+            self._settings = settings(
+                limits, horizon, dt, tracking_weight, control_weight, terminal_weight, **strategy
+            )
         self._backend = backend
         self._generation = self._sequence = 0
         self._latest = self._outbox = self._reply = None
@@ -269,6 +373,21 @@ class ProcessMPCWorker:
                 return False
         return True
 
+    block_lengths = property(lambda self: getattr(self._settings, "block_lengths", None))
+    feedforward_gain = property(lambda self: getattr(self._settings, "feedforward_gain", None))
+    slew_weight = property(lambda self: getattr(self._settings, "slew_weight", None))
+    samples = property(lambda self: getattr(self._settings, "samples", None))
+    iterations = property(lambda self: getattr(self._settings, "iterations", None))
+    knots = property(lambda self: getattr(self._settings, "knots", None))
+    noise = property(lambda self: getattr(self._settings, "noise", None))
+    seed = property(lambda self: getattr(self._settings, "seed", None))
+    batch_size = property(lambda self: getattr(self._settings, "batch_size", None))
+    elite_fraction = property(lambda self: getattr(self._settings, "elite_fraction", None))
+    temperature = property(lambda self: getattr(self._settings, "temperature", None))
+    rollout_cost = property(lambda self: getattr(self._settings, "rollout_cost", None))
+    disturbance = property(lambda self: getattr(self._settings, "disturbance", None))
+    error_profile = property(lambda self: getattr(self._settings, "error_profile", None))
+    error_limit = property(lambda self: getattr(self._settings, "error_limit", None))
     horizon = property(lambda self: self._settings.horizon)
     backend = property(lambda self: self._backend)
     dt = property(lambda self: self._settings.dt)
@@ -304,17 +423,29 @@ class ProcessMPCWorker:
         return self.runtime_info
 
     def submit(self, state, goal):
-        """Snapshot inputs; return a token, or None if the relay slot is busy."""
+        """Return a token, or None if the relay slot is busy.
+
+        Preview backends also accept a JointTrajectory or an array of N
+        future positions, optionally preceded by the current target. The
+        caller samples the trajectory before attempting the mailbox lock.
+        """
         if self.error is not None:
             raise RuntimeError(self.error)
         self._settings.limits.check_state(state)
         state = RobotState(state.q, state.v, state.stamp)
         object.__setattr__(state, "q", _immutable(state.q))
         object.__setattr__(state, "v", _immutable(state.v))
-        goal = _snapshot(goal, 1, "goal")
-        if goal.shape != state.q.shape:
-            raise ValueError("goal and state dimensions differ")
-        _time_window(state.stamp, self.dt, self.horizon)
+        if isinstance(goal, FrameTrajectory):
+            raise ValueError("FrameTrajectory requires a synchronous frame planner")
+        if isinstance(goal, JointTrajectory) or np.ndim(goal) == 2:
+            goal = _worker_preview(self, state, goal)
+        else:
+            if np.iscomplexobj(goal):
+                raise ValueError("goal must be real-valued")
+            goal = _snapshot(goal, 1, "goal")
+            if goal.shape != state.q.shape:
+                raise ValueError("goal and state dimensions differ")
+            _time_window(state.stamp, self.dt, self.horizon)
         if not self._lock.acquire(blocking=False):
             return None
         try:
@@ -380,7 +511,7 @@ class ProcessMPCWorker:
             )
         shape = (self.horizon, state.q.size)
         velocity_count = shape[0] * shape[1]
-        size = velocity_count * (2 if "sparse" in self.backend else 1)
+        size = _decision_size(self, state.q.size)
         x = _snapshot_solution(result.x)
         if x.shape != (size,):
             raise ValueError("worker returned an invalid solution shape or missing plan")
@@ -396,9 +527,44 @@ class ProcessMPCWorker:
             plan = _validated_joint_plan(outcome.plan, state, self._settings.limits, self.dt)
         if plan.velocities.shape != shape or plan.dt != self.dt:
             raise ValueError("worker returned a different planning model")
+        _check_planner_decision(self, plan, x)
         return PlanResult(
             QPResult("solved", x, result.iterations, result.violation, result.detail), plan
         )
+
+    def _reply_snapshot(self, token, state, goal, packet, solve_ms):
+        has_bounds = isinstance(packet, _PeakOutcome)
+        result = self._snapshot(packet.outcome if has_bounds else packet, state)
+        expects_bounds = self.backend in _PEAK_BACKENDS and result.plan is not None
+        if has_bounds != expects_bounds:
+            raise ValueError("worker returned an unexpected feedback model")
+        if not has_bounds:
+            return PlanningReply(token, state, goal, result, solve_ms)
+
+        if self.backend == "native-peak":
+            from .native import NativeJointCorridor as corridor_type
+        else:
+            from .corridor import JointCorridor as corridor_type
+
+        if np.iscomplexobj(packet.error_bounds):
+            raise ValueError("invalid worker error bounds")
+        bounds = _snapshot(packet.error_bounds, 1, "worker error bounds")
+        if bounds.shape != state.q.shape or (bounds < 0.).any():
+            raise ValueError("invalid worker error bounds")
+        target = goal[-self.horizon:] if goal.ndim == 2 else goal
+        with np.errstate(over="raise", invalid="raise"):
+            width = bounds*self.error_profile
+            if self.error_limit is not None:
+                width = np.minimum(width, self.error_limit)
+            if (abs(result.plan.positions[1:]-target) > width+1e-7).any():
+                raise ValueError("worker plan exceeds error bounds")
+            corridor = corridor_type(self.limits, target-width, target+width, self.dt,
+                                     stamp=state.stamp, disturbance=self.disturbance)
+        lo, hi = corridor.velocity_bounds(state)
+        velocity = result.plan.velocities[0]
+        if ((velocity < lo-1e-7) | (velocity > hi+1e-7)).any():
+            raise ValueError("worker plan starts outside feedback corridor")
+        return PlanningReply(token, state, goal, result, solve_ms, bounds, corridor)
 
     def _relay_main(self):
         sent = None
@@ -422,9 +588,7 @@ class ProcessMPCWorker:
                         solve_ms = float(solve_ms)
                         if not np.isfinite(solve_ms) or solve_ms < 0:
                             raise ValueError("invalid planner worker duration")
-                        reply = PlanningReply(
-                            token, state, goal, self._snapshot(outcome, state), solve_ms
-                        )
+                        reply = self._reply_snapshot(token, state, goal, outcome, solve_ms)
                         with self._lock:
                             self._counts["completed"] += 1
                             self._counts["max_solve_ms"] = max(
@@ -439,7 +603,7 @@ class ProcessMPCWorker:
                                 self._counts["discarded"] += 1
                         # The mailbox now owns the accepted reply. Release
                         # the wire data and local references before idling.
-                        del message, outcome, reply
+                        del message, outcome, reply, state, goal
                         sent = None
                     else:
                         raise ValueError("unexpected planner worker message")
@@ -457,6 +621,7 @@ class ProcessMPCWorker:
                                 ("solve", token, state.q, state.v, state.stamp, goal)
                             )
                             sent = request
+                        del request, state, goal
                 if not self._process.is_alive():
                     raise RuntimeError("planner worker exited unexpectedly")
         except BaseException as exc:

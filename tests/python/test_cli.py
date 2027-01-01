@@ -83,3 +83,26 @@ def test_planner_only_backend_diagnostics_use_a_real_controller():
     report = diagnostics.diagnose()
     assert report["checks"]["sparse"]["available"]
     assert report["checks"]["sparse"]["check"] == "sparse MPC + python WBC solve"
+
+
+def test_preview_and_priority_cli_choices_are_role_specific(tmp_path):
+    result = invoke(tmp_path, "run", "tracking", "--backend", "hierarchical",
+                    "--mpc-backend", "blocked", "--steps", "3")
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert summary["wbc_backend"] == "hierarchical"
+    assert summary["mpc_backend"] == "blocked" and summary["replans"] > 0
+    rejected = invoke(tmp_path, "run", "tracking", "--backend", "blocked")
+    assert rejected.returncode != 0 and not rejected.stdout
+
+
+def test_doctor_exercises_all_task_and_preview_backends(tmp_path):
+    planners = ["smooth", "blocked", "stopping", "feedforward", "cem", "mppi", "reach", "peak"]
+    controllers = ["hierarchical", "minimax", "huber", "task-scaling", "constrained", "barrier"]
+    result = invoke(tmp_path, "doctor", "--require", *planners, *controllers)
+    assert result.returncode == 0, result.stderr
+    checks = json.loads(result.stdout)["checks"]
+    for name in planners:
+        assert checks[name]["check"] == f"{name} MPC + python WBC solve"
+    for name in controllers:
+        assert checks[name]["check"] == f"python MPC + {name} WBC solve"

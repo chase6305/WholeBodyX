@@ -1,4 +1,5 @@
 #include "wholebodyx/control.hpp"
+#include "wholebodyx/minimax_mpc.hpp"
 #include "wholebodyx/sparse_mpc.hpp"
 #include <pybind11/eigen.h>
 #include <pybind11/pybind11.h>
@@ -8,8 +9,11 @@
 namespace py = pybind11;
 using namespace wholebodyx;
 
+void bind_contact_fit(py::module_& module);
+
 PYBIND11_MODULE(wholebodyx_native, module) {
   module.doc() = "WholeBodyX optional C++ control kernels";
+  bind_contact_fit(module);
   py::class_<RobotState>(module, "RobotState")
       .def(py::init([](Vector position, Vector velocity, double stamp) {
         return RobotState{std::move(position), std::move(velocity), stamp};
@@ -90,4 +94,21 @@ PYBIND11_MODULE(wholebodyx_native, module) {
       .def("formulate", &SparseJointMPC::formulate)
       .def_property_readonly("fixed_matrix_bytes", &SparseJointMPC::fixed_matrix_bytes)
       .def("solve", &SparseJointMPC::solve, py::call_guard<py::gil_scoped_release>());
+  py::class_<JointCorridor>(module, "JointCorridor")
+      .def(py::init<JointLimits, Matrix, Matrix, double, double, Vector>())
+      .def_property_readonly("lower", &JointCorridor::lower)
+      .def_property_readonly("upper", &JointCorridor::upper)
+      .def_property_readonly("dt", &JointCorridor::dt)
+      .def_property_readonly("stamp", &JointCorridor::stamp)
+      .def_property_readonly("disturbance", &JointCorridor::disturbance)
+      .def("velocity_bounds", &JointCorridor::velocity_bounds);
+  py::class_<MinimaxJointMPC>(module, "MinimaxJointMPC")
+      .def(py::init<JointLimits, int, double, Vector, Matrix, Matrix>())
+      .def("reset", &MinimaxJointMPC::reset)
+      .def("solve", &MinimaxJointMPC::solve, py::call_guard<py::gil_scoped_release>())
+      .def("solve_trajectory", &MinimaxJointMPC::solve_trajectory,
+           py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("error_bounds", &MinimaxJointMPC::error_bounds, py::return_value_policy::copy)
+      .def_property_readonly("corridor", &MinimaxJointMPC::corridor)
+      .def("command", &MinimaxJointMPC::command);
 }

@@ -7,10 +7,13 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .mpc import JointPlan, PlanResult, _validated_joint_plan
-from .process_mpc import PlanningReply, PlanningToken, ProcessMPCWorker
-from .qp import QPResult
-from .runtime import MPCReferenceManager, ReferenceUpdate, _deadline_reached
+from .backends import _PREVIEW_PLANNERS
+from .mpc import FrameTrajectory, JointPlan, JointTrajectory, PlanResult, _validated_joint_plan
+from .process_mpc import (PlanningReply, PlanningToken, ProcessMPCWorker,
+                          _check_planner_decision, _decision_size, _worker_preview)
+from .qp import QPResult, _real_qp_array
+from .runtime import (MPCReferenceManager, ReferenceUpdate, _deadline_reached,
+                      _reference_goal, _same_goal)
 from .types import RobotState, array, positive
 
 
@@ -121,7 +124,17 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
 
     @property
     def active_goal(self):
-        return None if self._active_goal is None else self._active_goal.copy()
+        """Return the active trajectory handle or a copy of a fixed goal."""
+        if isinstance(self._active_goal, np.ndarray):
+            return self._active_goal.copy()
+        return self._active_goal
+
+    def _validate_goal(self, state, goal):
+        if isinstance(goal, FrameTrajectory):
+            raise ValueError("FrameTrajectory requires a synchronous frame planner")
+        if isinstance(goal, JointTrajectory) and self.planner.backend not in _PREVIEW_PLANNERS:
+            raise ValueError("JointTrajectory requires a preview planner")
+        return _reference_goal(state, goal)
 
     def invalidate(self, reason="forced"):
         super().invalidate(reason)
@@ -145,13 +158,11 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
             raise RuntimeError("reset the runtime before replacing its seed")
         self.limits.check_state(state)
         control_dt = positive(control_dt, "control dt")
-        goal = array(goal, 1, "goal")
-        if goal.shape != state.q.shape:
-            raise ValueError("goal and state dimensions differ")
+        goal = self._validate_goal(state, goal)
         plan = _validated_joint_plan(plan, state, self.limits, control_dt)
         if _future_stamp(state.stamp, control_dt, self.lookahead) + control_dt > plan.valid_until:
             raise ValueError("seed does not cover lookahead and a full control interval")
-        self.plan, self._goal, self._active_goal = plan, goal, goal.copy()
+        self.plan, self._goal, self._active_goal = plan, goal, goal
         self._last_stamp = state.stamp
         self._next_replan = state.stamp
         self._pending_reason = "seeded"
@@ -214,17 +225,14 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
             if plan.valid_until < pending.state.stamp + control_dt:
                 raise ValueError("plan does not cover the complete control interval")
         else:
-            solution = array(outcome.solver.x, 1, "worker solution")
-            expected_solution_size = (
-                self.planner.horizon
-                * pending.state.q.size
-                * (2 if "sparse" in self.planner.backend else 1)
-            )
+            solution = _real_qp_array(outcome.solver.x, 1, "worker solution")
+            expected_solution_size = _decision_size(self.planner, pending.state.q.size)
             if solution.shape != (expected_solution_size,):
                 raise ValueError("worker solution dimensions differ")
             plan = _validated_joint_plan(outcome.plan, pending.state, self.limits, control_dt)
             if plan.dt != self.planner.dt or len(plan.velocities) != self.planner.horizon:
                 raise ValueError("worker returned a different planning model")
+            _check_planner_decision(self.planner, plan, solution)
         self._future = _CompletedPlan(plan, reply, pending.reason, pending.nominal_start)
         self._pending = None
 
@@ -241,6 +249,13 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
         position, _ = self.plan.sample(start)
         _, held_velocity = self.plan.sample(previous)
         predicted_state = RobotState(position, held_velocity, start)
+        if isinstance(goal, JointTrajectory):
+            # Keep the path identity for scheduling and the exact sampled
+            # window for matching replies. Never send user code to the child.
+            try:
+                goal = _worker_preview(self.planner, predicted_state, goal)
+            except Exception as exc:
+                return self._failure("trajectory", str(exc))
         try:
             token = self.planner.submit(predicted_state, goal)
         except (ValueError, RuntimeError) as exc:
@@ -263,9 +278,7 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
     def update(self, state, goal, control_dt):
         self.limits.check_state(state)
         control_dt = positive(control_dt, "control dt")
-        goal = array(goal, 1, "goal")
-        if goal.shape != state.q.shape:
-            raise ValueError("goal and state dimensions differ")
+        goal = self._validate_goal(state, goal)
         control_end = state.stamp + control_dt
         if not isfinite(control_end) or control_end <= state.stamp:
             raise ValueError("control interval cannot be represented")
@@ -279,7 +292,7 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
             return self._failure(
                 "unseeded", "asynchronous references require an approved seed after reset"
             )
-        changed = not np.array_equal(goal, self._goal)
+        changed = not _same_goal(goal, self._goal)
         if changed:
             self.planner.cancel()
             self._pending = self._future = None
@@ -317,7 +330,7 @@ class AsyncMPCReferenceManager(MPCReferenceManager):
                         "measured state diverged from the future plan",
                         error=error,
                     )
-                self.plan, self._active_goal = plan, completed.reply.goal.copy()
+                self.plan, self._active_goal = plan, self._goal
                 self._future = None
                 result = completed.reply.outcome.solver
                 solve_ms = completed.reply.solve_ms

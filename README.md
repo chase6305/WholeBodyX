@@ -13,6 +13,9 @@ C++ 与 Python 均可实现控制器和规划器的机器人控制框架。
 ## 文档
 
 - [功能、接口和算法设计](docs/design.md)
+- [关节和空间位置 MPC 与速度级 WBC 的选型、轨迹预览和对照实验](docs/control_strategies.md)
+- [采样 MPC、制动 WBC 与绕行轨迹回放](docs/sampled_navigation.md)
+- [双臂定时经过点、峰值误差 MPC 与 WBC 反馈](docs/timed_waypoints.md)
 - [开源仓库参考与取舍](docs/open_source_references.md)
 - [可视化工具与操作](docs/visualization.md)
 - [验证结果与界面截图](docs/validation.md)
@@ -20,6 +23,7 @@ C++ 与 Python 均可实现控制器和规划器的机器人控制框架。
 - [MPC 性能、缓存和长期运行边界](docs/performance.md)
 - [Unitree H1 运动学 MPC + WBC 案例](docs/h1_example.md)
 - [Unitree H1 浮动基座动力学、质心 MPC 与力矩 WBC](docs/h1_dynamics.md)
+- [固定接触下的外力裕量、质心优先级与关节偏移对照](docs/contact_priorities.md)
 - [参考调度、失败处理与状态偏移恢复](docs/runtime.md)
 - [自有仓库接入、后端注册与统一命令](docs/integration.md)
 - [模型/驱动注入、稀疏 MPC 与力矩执行](docs/execution.md)
@@ -31,7 +35,7 @@ Python 末端/姿态任务、可选 URDF adapter、平面双臂示例，以及�
 
 核心双臂案例仍是固定基座运动学基线。另有实验性 Python H1 浮动基座动力学 WBC、
 恒定高度质心/ZMP MPC 和固定接触力矩仿真；已提供速度/力矩驱动边界，
-实际设备驱动、碰撞与接触切换尚未实现。
+实际设备驱动、整机碰撞检测与接触切换尚未实现。
 双臂测试模型为两条平面 3R 链，仿真后端为关节速度积分器。
 
 ## 浏览器可视化
@@ -60,11 +64,16 @@ uv run python examples/python/dual_arm_tracking.py --mpc
 uv run pytest -q
 ```
 
-统一入口包含在 wheel 中，安装后可在仓库外运行：
+统一入口 `wholebodyx` 包含在 wheel 中，安装后可在仓库外运行。
+以下 `examples/python` 脚本需从源码目录执行。
 
 ```bash
 uv run wholebodyx list
 uv run wholebodyx run disturbance_recovery --csv /tmp/recovery.csv
+uv run wholebodyx run tracking --backend hierarchical --mpc-backend blocked
+uv run python examples/python/control_strategies.py
+uv run python examples/python/sampled_navigation.py --html /tmp/navigation.html
+uv run python examples/python/timed_waypoints.py
 uv run wholebodyx doctor
 uv run --extra viz wholebodyx view tracking
 ```
@@ -72,8 +81,21 @@ uv run --extra viz wholebodyx view tracking
 `doctor --require native urdf viz` 可检查指定的可选能力。WBC/MPC 的创建统一经过
 `BackendRegistry`，支持分别注册自己的工厂并交给运行器或浏览器。
 
-MPC 可显式选择 `python`、`native`、`sparse` 或 `native-sparse`；后两者采用
-未消元稀疏问题，适合单独评估较长预测范围。`native-sparse` 需要重新构建匹配的扩展。
+默认 `python` 采用加权 WBC 和关节 MPC。可切换到分层 `hierarchical`、最坏误差 `minimax`、抗异常目标的 `huber`、保持任务方向的 `task-scaling`，
+或用 `constrained` 限制[双手相对速度](examples/python/relative_velocity.py)。
+分层控制还支持 [`IntervalTask`](docs/control_strategies.md#允许输出落在区间内)，让次级任务利用高优先级任务允许的误差范围。
+还可选用平滑 `smooth`、分块 `blocked`、末段静止 `stopping` 或参考速度前馈 `feedforward` MPC。
+这四种规划器支持未来轨迹。固定目标还可选择按可达范围尽早停车的 `reach`。
+对带非凸代价的路径，可选用交叉熵采样 `cem` 或路径积分采样 `mppi`。
+[双轴滑台示例](examples/python/sampled_navigation.py) 用这两种 MPC 与 `barrier` WBC
+处理静态圆形障碍。用浏览器打开上面生成的 HTML，可离线查看每次预测、实际轨迹和制动终点。
+每步有已知范围的位置偏移时，可用 [`TubeJointMPC` 和配套反馈](examples/python/tube_tracking.py) 为扰动及 WBC 预留余量。
+要求在指定时刻到位时，[`peak` 和 `native-peak`](docs/timed_waypoints.md) 可以在满足经过点容差的前提下
+最小化全程峰值误差。`CorridorWBC` 根据实测状态分配当前仍然可用的速度，可同时处理双臂协调任务。
+提供机器人模型时可以直接用 `FrameTrackingMPC` 预览一个或多个末端的位置，详见[策略对照](docs/control_strategies.md)。
+
+原有 `native` 提供 C++ 后端。`sparse` 和 `native-sparse` 采用未消元稀疏问题，
+适合单独评估较长预测范围。`native-sparse` 需要重新构建匹配的扩展。
 问题规模和目标变化方式都会影响收益，见 [性能记录](docs/performance.md)。
 可运行的自定义配置示例：`uv run python examples/python/custom_backends.py`。
 
@@ -149,6 +171,10 @@ CMake toolchain 或依赖查找配置。当前 wheel 为本机构建产物，尚
 | C++ 公共接口与算法 | `include/wholebodyx/control.hpp`、`cpp/` |
 | Python 状态与 QP | `python/wholebodyx/types.py`、`qp.py` |
 | Python WBC / MPC | `python/wholebodyx/wbc.py`、`mpc.py` |
+| 任务优先级与误差处理 | `task_wbc.py`、`interval_task.py`、`huber_wbc.py`、`task_scaling.py`、`constrained_wbc.py` |
+| 轨迹预览、可达停车与空间跟踪 | `preview_mpc.py`、`tube_mpc.py`、`prediction.py`、`reach_mpc.py`、`frame_mpc.py` |
+| 定时位置约束与峰值误差反馈 | `corridor.py`、`minimax_mpc.py`、`include/wholebodyx/minimax_mpc.hpp` |
+| 采样规划、静态球形禁区与制动约束 | `sampling_mpc.py`、`obstacles.py`、`barrier_wbc.py` |
 | 模型、任务、积分仿真 | `python/wholebodyx/model.py`、`tasks.py`、`simulation.py` |
 | 跨语言适配 | `python/wholebodyx/native.py`、`bindings/` |
 | 关节顺序映射与控制器/规划器包装 | `python/wholebodyx/joint_order.py`、`include/wholebodyx/joint_order.hpp` |

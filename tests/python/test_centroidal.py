@@ -197,3 +197,31 @@ def test_missing_target_velocity_matches_explicit_zero():
     explicit = planner.plan(*state, targets, target_velocities=np.zeros_like(targets))
     np.testing.assert_array_equal(implicit.jerks, explicit.jerks)
     np.testing.assert_array_equal(implicit.states, explicit.states)
+
+
+def test_interval_jerk_preview_recovers_feasible_trajectory_and_keeps_constraints():
+    mpc = CoMPreviewMPC(SUPPORT, .95, horizon=6, jerk_limit=.3)
+    jerk = np.array([[.12, -.16], [-.1, .2], [-.17, .08], [.03, -.2], [.14, -.1], [0., .18]])
+    # Independently integrate a nonstationary sequence. All three cost terms
+    # should vanish together at these feasible targets.
+    p, v, a = initial = np.array([[.01, -.01], [.004, .003], [-.01, .01]])
+    positions, velocities = [], []
+    h = mpc.dt
+    for j in jerk:
+        p = p + v*h + .5*a*h**2 + j*h**3/6
+        v = v + a*h + .5*j*h**2
+        a = a + h*j
+        positions.append(p)
+        velocities.append(v)
+    plan = mpc.plan(*initial, positions, target_velocities=velocities, target_jerks=jerk)
+    np.testing.assert_allclose(plan.jerks, jerk, atol=1.e-10, rtol=0.)
+    base = mpc.plan(*initial, positions, target_velocities=velocities)
+    zero = mpc.plan(*initial, positions, target_velocities=velocities, target_jerks=jerk*0.)
+    np.testing.assert_array_equal(base.jerks, zero.jerks)
+    assert np.max(abs(base.jerks-jerk)) > .01
+    saturated = mpc.plan(*initial, positions, target_velocities=velocities, target_jerks=jerk*50.)
+    assert np.max(abs(saturated.jerks)) == pytest.approx(mpc.jerk_limit, abs=1.e-6)
+    assert mpc.validate_plan(saturated) <= 1.e-6
+    for bad in (jerk[:-1], jerk[:, 0], jerk.T, jerk.astype(complex), jerk*np.nan, jerk > 0):
+        with pytest.raises(ValueError, match="target jerks"):
+            mpc.plan(*initial, positions, target_jerks=bad)

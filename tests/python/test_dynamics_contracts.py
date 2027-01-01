@@ -241,3 +241,16 @@ def test_explicit_contact_geometry_controls_model_placement_and_physical_bounds(
     assert controller.contact_violation(force) > 0
     with pytest.raises(ValueError, match="distinct"):
         FloatingBaseDynamics(tmp_path / "standing.urdf", contact_specs=[specs[0], specs[0]])
+
+
+@pytest.mark.parametrize("count", [1, 3, 7])
+def test_direct_forward_solve_preserves_multiple_force_columns(count):
+    matrix = np.array([[2., .25, -1.], [.25, 3., 0.], [1., 0., 0.]])
+    rhs = np.arange(6*count, dtype=float).reshape(3, 2*count)[:, ::2]
+    rhs.setflags(write=False)
+    before = matrix.copy()
+    result = _forward_full_rank_solution(matrix, rhs)
+    assert result is not None and result.shape == rhs.shape
+    np.testing.assert_allclose(result, np.linalg.lstsq(matrix, rhs, rcond=1e-10)[0], atol=1.e-12)
+    np.testing.assert_array_equal(matrix, before)
+    assert not np.shares_memory(result, rhs)

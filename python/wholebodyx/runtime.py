@@ -6,8 +6,8 @@ from time import perf_counter
 
 import numpy as np
 
-from .mpc import PlanResult, _validated_joint_plan
-from .qp import QPResult
+from .mpc import FrameTrajectory, JointTrajectory, PlanResult, _validated_joint_plan
+from .qp import QPResult, _real_qp_array
 from .types import array, positive
 
 
@@ -44,10 +44,27 @@ class ReferenceUpdate:
         return self.success and self.solve_ms is not None
 
 
+def _reference_goal(state, goal):
+    if isinstance(goal, (JointTrajectory, FrameTrajectory)):
+        return goal
+    goal = _real_qp_array(goal, 1, "goal")
+    if goal.shape != state.q.shape:
+        raise ValueError("goal and state dimensions differ")
+    return goal
+
+
+def _same_goal(left, right):
+    paths = (JointTrajectory, FrameTrajectory)
+    if isinstance(left, paths) or isinstance(right, paths):
+        return left is right
+    return np.array_equal(left, right)
+
+
 class MPCReferenceManager:
     """One owner thread; failed refreshes discard the old plan.
 
-    Replanning follows elapsed simulation/state time, not wall time or step count.
+    Accepts fixed joint vectors or a JointTrajectory or FrameTrajectory
+    with a compatible planner. Replanning uses elapsed state time.
     This does not provide asynchronous execution or a hard real-time deadline.
     """
 
@@ -79,7 +96,7 @@ class MPCReferenceManager:
         """Hide outdated references at a display boundary without running a solver."""
         stamp = float(stamp)
         if self.plan is not None:
-            if not np.array_equal(goal, self._goal):
+            if not _same_goal(goal, self._goal):
                 self.invalidate("goal_changed")
             elif stamp < self.plan.stamp or stamp >= self.plan.valid_until:
                 self.invalidate("expired")
@@ -87,9 +104,7 @@ class MPCReferenceManager:
     def update(self, state, goal, control_dt):
         self.limits.check_state(state)
         control_dt = positive(control_dt, "control dt")
-        goal = array(goal, 1, "goal")
-        if goal.shape != state.q.shape:
-            raise ValueError("goal and state dimensions differ")
+        goal = _reference_goal(state, goal)
         control_end = state.stamp + control_dt
         if not isfinite(control_end) or control_end <= state.stamp:
             raise ValueError("control interval cannot be represented")
@@ -124,7 +139,18 @@ class MPCReferenceManager:
             self.invalidate(reason)  # A failed refresh must not keep the old plan.
             started = perf_counter()
             try:
-                outcome = self.planner.solve(state, goal)
+                if isinstance(goal, FrameTrajectory):
+                    solve = getattr(self.planner, "solve_positions", None)
+                    if not callable(solve):
+                        raise ValueError("FrameTrajectory requires a frame planner")
+                    outcome = solve(state, goal)
+                elif isinstance(goal, JointTrajectory):
+                    solve = getattr(self.planner, "solve_trajectory", None)
+                    if not callable(solve):
+                        raise ValueError("JointTrajectory requires a preview planner")
+                    outcome = solve(state, goal)
+                else:
+                    outcome = self.planner.solve(state, goal)
                 if not isinstance(outcome, PlanResult) or not isinstance(outcome.solver, QPResult):
                     raise ValueError("planner must return a PlanResult with a QPResult status")
                 result = outcome.solver

@@ -11,14 +11,16 @@ from wholebodyx.simulation import JointIntegrator
 from wholebodyx.tasks import FramePoseTask, PostureTask
 
 
-def run(backend="python", with_mpc=False, steps=250):
+def run(backend="python", with_mpc=False, steps=250, *, mpc_backend=None):
     model = PlanarDualArm()
     q0 = np.array([0.2, 0.6, -0.4, -0.2, -0.6, 0.4])
     goal = np.array([0.5, 0.4, -0.3, -0.5, -0.4, 0.3])
     plant = JointIntegrator(model.limits, RobotState(q0, np.zeros(6)))
     registry = BackendRegistry()
     controller = registry.create_controller(backend, model.limits)
-    manager = MPCReferenceManager(registry.create_planner(backend, model.limits), model.limits) if with_mpc else None
+    planner_name = mpc_backend or registry.default_planner(backend)
+    manager = (MPCReferenceManager(registry.create_planner(planner_name, model.limits), model.limits)
+               if with_mpc else None)
     dt = 0.02
     frames = ("left_ee", "right_ee")
     initial_error = sum(np.linalg.norm(model.pose(q0, f).translation - model.pose(goal, f).translation) for f in frames)
@@ -47,7 +49,9 @@ def run(backend="python", with_mpc=False, steps=250):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", choices=("python", "native"), default="python")
+    registry = BackendRegistry()
+    parser.add_argument("--backend", choices=registry.names("controller"), default="python")
     parser.add_argument("--mpc", action="store_true")
+    parser.add_argument("--mpc-backend", choices=registry.names("planner"))
     args = parser.parse_args()
-    print(json.dumps(run(args.backend, args.mpc), indent=2))
+    print(json.dumps(run(args.backend, args.mpc, mpc_backend=args.mpc_backend), indent=2))

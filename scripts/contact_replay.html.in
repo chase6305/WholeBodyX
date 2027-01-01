@@ -1,0 +1,742 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>H1 力矩控制对照 · WholeBodyX</title>
+<style>
+* {box-sizing:border-box}
+:root {--ink:#102d38; --muted:#556b77; --line:#dae4e5; --teal:#067a71}
+body {margin:0; color:var(--ink); background:#f2f6f6; font:14px/1.55 system-ui,"Noto Sans CJK SC",sans-serif;
+      font-variant-numeric:tabular-nums}
+main {width:min(1120px,94%); margin:22px auto}
+header, .title, .head, .transport, .loads, .options, .metrics {display:flex; align-items:center; gap:12px}
+header, .title, .head, .loads, .metrics {justify-content:space-between}
+header {font-size:13px; color:var(--muted); padding-bottom:14px; border-bottom:1px solid #cfdcdc}
+.brand {display:flex; align-items:center; gap:8px; font:700 20px system-ui; letter-spacing:-.5px; color:var(--ink)}
+.title {margin:16px 0 20px; flex-wrap:wrap}
+h1,h2,p {margin:0}
+h1 {font-size:28px; letter-spacing:-.5px}
+h2 {font-size:17px}
+p {color:var(--muted)}
+button, input, select {font:inherit; cursor:pointer; color:inherit; margin:0; accent-color:var(--teal)}
+button, select {background:none; border:1px solid transparent; border-radius:7px; padding:6px 10px}
+button:focus-visible,input:focus-visible,select:focus-visible {outline:3px solid #17a2ae; outline-offset:2px}
+button:disabled,input:disabled {cursor:default; opacity:.6}
+.columns {display:grid; grid-template-columns:40% minmax(0,1fr); gap:16px}
+.panel {border-radius:16px; border:1px solid var(--line); background:white; min-width:0}
+.stage {position:relative; overflow:hidden; display:flex; flex-direction:column; color:#f2fafb; border:0;
+        background:radial-gradient(ellipse at 45% 34%,#245056,#142e3c 58%,#0e222e)}
+.stage .head {padding:15px 19px 0}
+.options {gap:1px; border-radius:9px; padding:3px; background:#eff4f4; font-size:13px}
+#signals {flex-wrap:wrap}
+.options button {padding:4px 9px; color:var(--muted)}
+.options button[aria-pressed=true] {background:white; color:var(--ink); box-shadow:0 1px 4px #19313d18; font-weight:600}
+.stage .options {background:#0b2631; font-size:12px}
+.stage .options button {color:#bbd3d8}
+.stage .options button[aria-pressed=true] {background:#355360; color:white}
+.stage h2 {display:flex; align-items:center; gap:9px}
+.dot {display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--color)}
+.scene {flex:1; min-height:352px; position:relative}
+canvas {position:absolute; width:100%; height:100%; left:0; top:0; touch-action:pan-y}
+#robot {cursor:grab}
+#robot:active {cursor:grabbing}
+.loads {padding:11px 0 15px; border-top:1px solid #ffffff26; margin:0 20px; color:#acccd3; font-size:13px}
+.loads b {color:white; font-size:17px; font-weight:550; margin-left:6px}
+#event {color:#ffcf88; font-weight:600}
+.stage .caption {padding:8px 20px 0; min-height:42px; line-height:17px; font-size:12px; color:#bbd1d8}
+aside {display:grid; gap:14px; min-width:0; grid-template-rows:auto 1fr}
+.summary,.plot {padding:16px 19px}
+.summary .head {margin-bottom:10px}
+.summary p,.metrics p,footer {font-size:12px; color:var(--muted)}
+.row {display:grid; grid-template-columns:1.2fr 1fr 1fr 1fr; align-items:center; text-align:right;
+      width:100%; gap:3px; padding:9px 10px}
+.row span:first-child {display:flex; align-items:center; gap:9px; text-align:left; font-weight:550}
+.labels {font-size:12px; color:var(--muted); padding-top:0; padding-bottom:6px}
+button.row {border:1px solid transparent; font-size:14px}
+button.row:hover {background:#f4f7f8}
+button.row[aria-pressed=true] {border-color:var(--color); background:color-mix(in srgb,var(--color) 7%,white)}
+.failure {grid-column:2 / -1; color:#a84a23; font-size:13px}
+.plot {display:flex; flex-direction:column}
+.chart {position:relative; flex:1; min-height:164px; margin:8px 0 0}
+#chart {cursor:crosshair}
+#reading {font-size:18px; font-weight:650}
+.metrics {gap:6px; flex-wrap:wrap}
+#peak {color:var(--teal); font-size:12px; background:#e8f5f1; padding:4px 7px}
+.transport {padding:12px 17px; margin-top:14px; gap:16px}
+#time {min-width:70px; flex:1}
+#play {color:white; background:#11695f; min-width:85px; font-weight:600}
+select {border:1px solid var(--line); background:white}
+#stamp {min-width:108px; text-align:center; font-weight:550}
+#cue {background:#fdf0dc; color:#8b491e}
+#note {font-size:13px; color:var(--muted)}
+footer {margin:10px 3px 0}
+#fault {color:#a04422; overflow-wrap:anywhere}
+@media (max-width:925px) {
+  .columns {grid-template-columns:38% minmax(0,1fr); gap:10px}
+  .stage .head,.summary,.plot {padding:12px}
+  .options button {padding:4px 6px}
+  .row {padding:8px 4px}
+  .loads {margin:0 10px; font-size:12px}
+  .loads b {font-size:14px}
+  .labels {font-size:11px}
+  #event {display:none}
+}
+@media (max-width:770px) {
+  main {width:min(96%,560px); margin:12px auto; display:flex; flex-direction:column}
+  header,.title,footer {padding-left:5px; padding-right:5px}
+  .brand {font-size:17px}
+  header {padding-bottom:10px; font-size:12px}
+  h1 {font-size:23px}
+  .columns {display:contents}
+  .title {display:block; margin:10px 0; font-size:12px}
+  .scene {height:clamp(290px,78vw,410px); min-height:0; flex:auto}
+  .stage .head {padding-bottom:0}
+  .loads {margin:0 14px; padding:9px 0}
+  .summary .head {margin-bottom:8px}
+  aside {order:2; gap:10px; margin-top:10px}
+  footer {order:3}
+  .transport {order:1; flex-wrap:wrap; gap:8px; padding:8px; margin-top:10px}
+  #time {order:-1; flex-basis:100%}
+  #stamp {flex:1; font-size:12px; min-width:0}
+  #play {min-width:56px; padding:5px}
+  #cue,select {padding:5px; font-size:12px}
+  .head {flex-wrap:wrap; gap:5px}
+  .stage .caption {padding:7px 14px 0}
+  .plot .head {align-items:flex-start}
+  .plot .options {font-size:12px}
+  .row {font-size:11px; grid-template-columns:1.18fr 1fr 1fr 1fr}
+  .row span:first-child {gap:4px}
+  button.row {font-size:13px}
+}
+@media (max-width:390px) {
+  .row {font-size:10px}
+  #cue {padding:4px; font-size:11px}
+  #cue span {display:none}
+  #speed {padding:4px 1px; max-width:58px}
+  .summary,.plot {padding:10px 8px}
+  .dot {width:7px; height:7px}
+  button.row {font-size:12px}
+  .summary p:not(.legend) {display:none}
+  .summary p.legend {font-size:10px}
+}
+</style>
+<main>
+  <header>
+    <span class="brand">
+      <svg width="28" height="28" viewBox="0 0 30 30" aria-hidden="true">
+        <rect width="30" height="30" rx="8" fill="#0a756b"/>
+        <path fill="none" stroke="#fff" stroke-width="2.5" stroke-linejoin="round" d="M5 9l5 13 5-13 5 13 5-13"/>
+        <circle cx="15" cy="9" r="3.2" fill="#91ead2"/>
+      </svg>WholeBodyX
+    </span>
+    <span id="model"></span>
+  </header>
+  <div class="title">
+    <div><h1>H1 双脚支撑侧移</h1><p id="scenario"></p></div>
+    <p id="note"></p>
+  </div>
+  <div class="columns">
+    <section class="panel stage">
+      <div class="head">
+        <h2><i class="dot" id="color"></i><span id="name"></span></h2>
+        <div class="options" id="camera" aria-label="姿态视角">
+          <button data-angle="0">正视</button><button data-angle="-17">斜视</button><button data-angle="-90">侧视</button>
+        </div>
+      </div>
+      <div class="caption" id="phase"></div>
+      <div class="scene">
+        <canvas id="robot" aria-label="由测量姿态重建的 H1 连杆示意图，可横向拖动旋转"></canvas>
+      </div>
+      <div class="loads"><span>左足<b id="left"></b></span><span id="event"></span><span>右足<b id="right"></b></span></div>
+    </section>
+    <aside>
+      <section class="panel summary">
+        <div class="head"><h2>全程对照</h2><p>选择控制器，同步切换姿态和曲线</p></div>
+        <div class="row labels"><span>力矩 WBC</span><span>质心 RMS<br>mm</span><span>峰值力矩<br>N·m</span><span>关节偏移峰值<br>rad</span></div>
+        <div id="methods"></div>
+      </section>
+      <section class="panel plot">
+        <div class="head"><h2>时间曲线</h2><div class="options" id="signals" aria-label="曲线指标">
+          <button data-key="error">质心误差</button><button data-key="shift">侧移</button>
+          <button data-key="torque">力矩</button><button data-key="change">力矩变化</button>
+          <button data-key="curvature">力矩二阶差分</button><button data-key="motion">关节偏移</button>
+        </div></div>
+        <div class="chart"><canvas id="chart" aria-label="所有控制器的时间序列，点击定位到指定时刻"></canvas></div>
+        <div class="metrics">
+          <output id="reading"></output><p id="hint"></p><button id="peak">定位峰值</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+  <div class="panel transport">
+    <button id="play">▶ 播放</button>
+    <select id="speed" aria-label="播放速度">
+      <option value=".25">0.25×</option><option value=".5">0.5×</option>
+      <option value="1" selected>1×</option><option value="2">2×</option>
+    </select>
+    <input type="range" id="time" min="0" step="1" aria-label="仿真时间">
+    <output id="stamp"></output>
+    <button id="cue"><span>定位</span>推力</button>
+  </div>
+  <footer>
+    <div id="fault"></div>
+    关节中心来自正向运动学，连杆和外壳为示意。足底数值是仿真计算的局部法向力。质心误差相对原始轨迹计算。
+  </footer>
+</main>
+<script type="application/json" id="data">__WBX_DATA__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const {dt,duration,runs} = JSON.parse($("data").textContent);
+const names = {weighted:"加权基线", robust:"外力鲁棒", priority:"质心优先", tube:"质心误差带"};
+const colors = {weighted:"#6e7893", robust:"#2965c8", priority:"#008675", tube:"#b35c18"};
+Object.assign(names,{uniform5:"统一 5",uniform8:"统一 8",knees:"双膝 3",tight:"双膝 3*"});
+Object.assign(colors,{uniform5:"#6e7893",uniform8:"#b35c18",knees:"#2965c8",tight:"#008675"});
+Object.assign(names,{difference:"速度差分",hold_velocity:"保留速度",observer:"位置观测",combined:"组合观测",
+  low_gain:"低增益",jerk_only:"加加速度",rate_only:"离散反馈",jerk_rate:"联合跟踪",smooth:"平滑",quiet:"低增益平滑"});
+Object.assign(colors,{difference:"#6e7893",hold_velocity:"#b35c18",observer:"#2965c8",combined:"#008675",
+  low_gain:"#963d98",jerk_only:"#2965c8",rate_only:"#b35c18",jerk_rate:"#963d98",smooth:"#ae3846",quiet:"#1c657d"});
+Object.assign(names,{kalman34:"KF 0.34",kalman41:"KF 0.41",kalman50:"KF 0.50",kalman55:"KF 0.55"});
+Object.assign(colors,{kalman34:"#008675",kalman41:"#2965c8",kalman50:"#b35c18",kalman55:"#963d98"});
+Object.assign(names,{coupled:"同速",coupled_fit:"同速＋测速修正",split:"分速",split_fit:"分速＋测速修正",
+  split_margin:"分速＋5% 裕量",split_fast:"快速＋测速修正",buffered:"内缩 20 µm"});
+Object.assign(colors,{coupled:"#6e7893",coupled_fit:"#963d98",split:"#b35c18",split_fit:"#008675",
+  split_margin:"#ae3846",split_fast:"#2965c8",buffered:"#ae3846"});
+Object.assign(names,{track32:"32 · 100 ms",track36:"36 · 100 ms",track44:"44 · 100 ms",
+  track48:"48 · 100 ms",half36:"36 · 50 ms",half48:"48 · 50 ms"});
+Object.assign(colors,{track32:"#6e7893",track36:"#008675",track44:"#b35c18",track48:"#2965c8",
+  half36:"#963d98",half48:"#1c657d"});
+Object.assign(names,{pose36:"36 · 位姿修正",pose48:"48 · 位姿修正"});
+Object.assign(colors,{pose36:"#008675",pose48:"#2965c8"});
+Object.assign(names,{wide36:"36 · 裕量 2.5%",wide48:"48 · 裕量 2.5%"});
+Object.assign(colors,{wide36:"#b35c18",wide48:"#963d98"});
+Object.assign(names,{
+  fused36:"36 · 融合",fused48:"48 · 融合",blend20:"平滑 0.2",blend40:"平滑 0.4",fast10:"固定 10 ms",
+  held:"沿用旧角度",integrated:"速度积分",predicted:"延迟预测",synchronized:"同步采样",
+  reserve35:"裕量 3.5%",smooth35:"加大滤波方差",adaptive35:"提前重规划",
+  scheduled44:"时龄调节 48 → 44",slow44:"跟踪增益 44",carry44:"约束速度积分",correct44:"积分补偿 44",correct48:"积分补偿 48",
+  model8:"模型 8",model10:"模型 10",model12:"模型 12",
+  fixed60:"固定裕量 6%",ramp20:"按样本时龄调整",inner:"时龄调整 + 姿态内缩",
+  window4:"4 步平滑",window6:"6 步平滑",
+  absolute:"绝对偏差",incremental:"偏差变化",softAbsolute:"绝对偏差 + 平滑",softDrift:"偏差变化 + 平滑",
+  curve25:"二阶权重 0.25",curve50:"二阶权重 0.5",curve100:"二阶权重 1",
+  drift50:"变化 50 µm",drift100:"变化 100 µm",drift250:"变化 250 µm",
+  discard:"丢弃乱序",replay:"回填乱序",discard4:"丢弃 + 限幅",replay4:"回填 + 限幅",
+  step45:"权重 1 裕量 4.5%",reserve20:"20 Hz 裕量 3.5%",step1:"力矩变化权重 1",knee2:"膝关节 2 s⁻¹",
+  held20:"保持 20 Hz",integrate20:"积分 20 Hz",fuse20:"融合 20 Hz",fuse50:"融合 50 Hz",full200:"同步 200 Hz",
+  clip4:"限幅 4σ",lag20:"延迟 20 ms",lag20clip:"延迟 + 限幅",
+  early250:"触发 0.25 mm",early500:"触发 0.5 mm",early1000:"触发 1 mm"
+});
+Object.assign(colors,{
+  fused36:"#008675",fused48:"#2965c8",blend20:"#b35c18",blend40:"#963d98",fast10:"#1c657d",
+  held:"#ac4036",integrated:"#b35c18",predicted:"#2965c8",synchronized:"#008675",
+  reserve35:"#b35c18",smooth35:"#963d98",adaptive35:"#008675",
+  guard3_70:"#693fbb",ramp3_70:"#0c765a",late70:"#856222",late75:"#b64239",timed75:"#12639b",cone75:"#825592",margin4:"#b55300",settled4:"#654798",capped4:"#32539a",capped5:"#008445",smooth4:"#7047ac",smooth5:"#ab5b00",ramp4:"#2965c8",ramp5:"#ac4036",bounded150:"#008675",step150:"#2965c8",joint50:"#ac4036",guard44:"#476915",scheduled44:"#176881",slow44:"#2965c8",carry44:"#b35c18",correct44:"#008675",correct48:"#ac4036",
+  model8:"#2965c8",model10:"#008675",model12:"#b35c18",
+  fixed60:"#2965c8",ramp20:"#008675",inner:"#b35c18",
+  window4:"#b35c18",window6:"#963d98",
+  absolute:"#2965c8",incremental:"#b35c18",softAbsolute:"#963d98",softDrift:"#008675",
+  curve25:"#2965c8",curve50:"#963d98",curve100:"#008675",
+  drift50:"#2965c8",drift100:"#963d98",drift250:"#b35c18",
+  discard:"#ac4036",replay:"#2965c8",discard4:"#963d98",replay4:"#008675",
+  step45:"#b35c18",reserve20:"#477915",step1:"#2965c8",knee2:"#963d98",
+  held20:"#af4139",integrate20:"#b35c18",fuse20:"#2965c8",fuse50:"#963d98",full200:"#06826e",
+  clip4:"#2965c8",lag20:"#b35c18",lag20clip:"#963d98",
+  early250:"#b35c18",early500:"#008675",early1000:"#963d98"
+});
+const longest = runs.reduce((a,b)=>a.report.completed_steps >= b.report.completed_steps ? a : b);
+const end = longest.report.completed_steps, parameters = longest.report, push = parameters.push_N;
+const magnitude = Math.hypot(...push), pushStep = Math.round(parameters.push_start_s/dt);
+const pushEnd = pushStep + Math.round((parameters.push_duration_s ?? .2)/dt);
+const pushMid = Math.ceil((pushStep+pushEnd)/2);
+const period = Math.round(duration/dt);
+const seconds = i => (i*dt).toFixed(3);
+const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
+const tubeAxis = {tubeX:0,tubeY:1,tubeZ:2};
+const unit = {jointSpeed:"rad/s", errorX:"mm", errorY:"mm", errorZ:"mm", clearance:"mrad", pairSum:"N·m", pairDiff:"N·m", tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
+  angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹", residual:"mm", jump:"µm"};
+// Only recorded samples are available when a long replay is decimated.
+if (runs.some(run=>run.report.scheduled_ticks!=null)) {
+  for (const run of runs) {
+    const r=run.report;
+    if (!r.peak_steps) continue;
+    let minimum=Infinity;
+    for (const f of run.frames) {
+      if (!f.step) continue;
+      if (r.scheduled_ticks==null) {
+        const rate=r.com_tracking_rate_per_s;
+        f.tracking=Array.isArray(rate)?Math.min(...rate):rate;
+      }
+      if (f.tracking!=null && f.tracking<minimum) {
+        minimum=f.tracking;
+        r.peak_steps.tracking=f.step;
+      }
+    }
+  }
+}
+{
+  for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
+      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","最低轴响应速率"],
+      ["errorX","原始误差 X"],["errorY","原始误差 Y"],["errorZ","原始误差 Z"],
+      ["clearance","关节限位余量"],["jointSpeed","关节速度"],["pairSum","力矩变化和"],["pairDiff","力矩变化差"],
+      ["tubeX","滤波质心 X"],["tubeY","滤波质心 Y"],["tubeZ","滤波质心 Z"],
+      ["residual","规划前水平误差"],["jump","重规划位置修正"]]) {
+    if (!runs.some(r=>r.report.peak_steps?.[field]!=null)) continue;
+    const button=document.createElement("button");
+    button.dataset.key=field;
+    button.textContent=label;
+    $("signals").append(button);
+  }
+}
+let selected = runs.find(r=>r.report.profile==="guard3_70" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="ramp3_70" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="late75" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="timed75" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="cone75" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="margin4" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="settled4" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="capped4" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="smooth5" && r.report.observed_excesses?.length===0) ||
+  runs.find(r=>r.report.profile==="ramp5" && r.report.observed_excesses?.length===0) ||
+               runs.find(r=>r.report.profile==="guard44" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="correct44" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="early500" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="predicted" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="fused48" && r.report.status==="completed") ||
+               runs.find(r=>r.report.profile==="pose48") ||
+               runs.find(r=>r.report.profile==="track36") ||
+               runs.find(r=>r.report.profile==="buffered") ||
+               runs.find(r=>r.report.profile==="split_fit") ||
+               runs.find(r=>r.report.profile==="kalman41") ||
+               runs.find(r=>r.report.profile==="knees") ||
+               runs.find(r=>r.report.profile==="smooth") || runs.find(r=>r.report.profile==="combined") ||
+               runs.find(r=>r.report.backend==="priority") || longest;
+let step = end>pushStep && magnitude ? Math.min(end,pushMid) : Math.floor(end/4);
+let angle = -17, key = "error", playing = false, last, cursor;
+$("model").textContent = "固定接触仿真 · " + 1/dt + " Hz";
+$("scenario").textContent = (parameters.reference==="mpc" ? "质心预览 MPC · 位置反馈 "+parameters.periodic_feedback : "解析参考") +
+  (parameters.replan_period_s && parameters.replan_period_s!==.1 ? " · "+1000*parameters.replan_period_s+" ms" : "") +
+  "　·　单侧幅度 " + +(parameters.amplitude_m*1000).toFixed(3) + " mm";
+if (parameters.profile) {
+  if (parameters.study==="tube_tracking" || parameters.encoder_fusion!=null) {
+    $("scenario").textContent="质心预览 MPC · 单侧幅度 "+ +(parameters.amplitude_m*1000).toFixed(3)+" mm";
+    names.buffered="原测速界";
+  }
+  $("scenario").textContent+=(parameters.backend==="tube" ? "　·　质心误差带 #" : "　·　质心优先 #")+parameters.case;
+  document.querySelector(".summary .head p").classList.add("legend");
+  document.querySelector(".summary .head p").textContent=parameters.study ?
+    "位置噪声 σ = "+ +(parameters.position_sigma_rad*1e6).toPrecision(4)+" µrad" :
+    "* 单步上限 0.25 N·m，其余 0.5 N·m";
+  const headers=document.querySelectorAll(".row.labels span");
+  headers[0].innerHTML=parameters.study ? "方案" : "收敛率<br>s⁻¹";
+  headers[2].innerHTML="变化峰值<br>N·m";
+  headers[3].innerHTML="变化 RMS<br>N·m";
+}
+$("note").textContent = magnitude ? "骨盆推力 ["+push.map(v=>+v.toFixed(3)).join(", ")+"] N　·　每 "+duration+" s 的 "+seconds(pushStep)+"–"+seconds(pushEnd)+" s" : "无外力";
+$("time").max = end;
+$("cue").hidden = !magnitude || end <= pushStep;
+$("time").disabled = $("play").disabled = !end;
+if (parameters.forward_amplitude_m) $("scenario").textContent+=" · 前后幅度 "+ +(parameters.forward_amplitude_m*1000).toFixed(3)+" mm";
+function pressed(el, on) {el.setAttribute("aria-pressed",String(on))}
+function label(parent, value, className="") {
+  const el = document.createElement("span");
+  el.textContent = value; el.className = className;
+  parent.appendChild(el);
+  return el;
+}
+for (const run of runs) {
+  const r = run.report, button = document.createElement("button");
+  const series=r.profile || r.backend;
+  run.color = colors[series]; run.name = names[series] ?? series;
+  button.className = "row"; button.id = "choose-"+series;
+  button.style.setProperty("--color",run.color);
+  const title = label(button,run.name);
+  if (r.observed_excesses?.length) {
+    title.textContent = "⚠ "+title.textContent;
+    title.style.color = "#a84a23";
+    button.title = "仿真实测超限 · "+r.observed_excesses.join(", ");
+  }
+  const dot = document.createElement("i"); dot.className = "dot"; title.prepend(dot);
+  if (r.status==="stopped") label(button,seconds(r.completed_steps)+" s 停止", "failure");
+  else {
+    label(button,r.com_rms_mm.toFixed(3));
+    if (r.profile) {
+      label(button,r.max_torque_change_Nm.toFixed(3));
+      label(button,r.rms_torque_change_Nm.toFixed(3));
+    } else {
+      label(button,r.peak_torque_Nm.toFixed(2));
+      label(button,r.peak_joint_change_rad.toFixed(3));
+    }
+  }
+  button.onclick = () => {selected = run; draw()};
+  run.button = button;
+  $("methods").appendChild(button);
+}
+function frameAt(run,i) {
+  const frames = run.frames;
+  let l = 0, h = frames.length;
+  while (l+1 < h) {
+    const mid = Math.floor((l+h)/2);
+    if (frames[mid].step<=i) l = mid; else h = mid;
+  }
+  return frames[l];
+}
+function jointName(name) {
+  const side=name.startsWith("left_") ? "左" : name.startsWith("right_") ? "右" : "";
+  const joint=name.replace(/^(left|right)_/,"").replace(/_joint$/,"");
+  const parts={hip_yaw:"髋偏航",hip_roll:"髋横滚",hip_pitch:"髋俯仰",knee:"膝",ankle:"踝",
+               shoulder_yaw:"肩偏航",shoulder_pitch:"肩俯仰",shoulder_roll:"肩横滚",
+               elbow:"肘",torso:"躯干"};
+  return parts[joint] ? side+parts[joint] : name;
+}
+function canvas(id) {
+  const el=$(id), w=el.clientWidth, h=el.clientHeight, dpr=Math.min(2,window.devicePixelRatio||1);
+  const W=Math.round(w*dpr), H=Math.round(h*dpr);
+  if (el.width!==W || el.height!==H) {el.width=W; el.height=H}
+  const g=el.getContext("2d");
+  g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,h);
+  g.lineCap="round"; g.lineJoin="round"; g.textAlign="left";
+  return [g,w,h];
+}
+function robot(f, pushing) {
+  const [g,w,h] = canvas("robot");
+  const s=Math.min(h/2.04,w/1.54), a=angle*Math.PI/180, c=Math.cos(a), d=Math.sin(a);
+  const project=([x,y,z])=>[w*.5+s*(y*c-x*d),h*.901+s*(.18*(x*c+y*d)-.984*z),x*c+y*d];
+  const point=p=>project(p.map(v=>v/10000));
+  const p=f.pose.map(point);
+  const mix=(a,b,t)=>a.map((v,i)=>v*(1-t)+b[i]*t);
+  function path(coords, fill) {
+    g.fillStyle=fill; g.beginPath();
+    for (const [x,y] of coords) g.lineTo(x,y);
+    g.closePath(); g.fill();
+  }
+  function line(a,b,size,color) {
+    g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]);
+    g.lineWidth=size; g.strokeStyle=color; g.stroke();
+  }
+  function disk([x,y],r,color) {
+    g.beginPath(); g.arc(x,y,r,0,2*Math.PI); g.fillStyle=color; g.fill();
+  }
+  const grid="#86b9c12a";
+  for (let i=-5;i<=5;i++) {
+    line(project([i/5,-1,0]),project([i/5,1,0]),.8,grid);
+    line(project([-1,i/5,0]),project([1,i/5,0]),.8,grid);
+  }
+  const base=p[0], head=p[1], shoulders=mix(p[5],p[13],.5);
+  const dark="#0c202d", edge="#466679", glow="#64e2ce";
+  function pin(v,r) {
+    disk(v,r*s,dark); disk(v,r*s*.79,"#7999a8"); disk(v,r*s*.62,"#1b3444");
+    disk(v,r*s*.29,glow);
+  }
+  function shell(a,b,width) {
+    const radius=width*s*.5, dx=b[0]-a[0], dy=b[1]-a[1], len=Math.hypot(dx,dy)||1;
+    const x=dy*radius/len,y=-dx*radius/len;
+    const shade=g.createLinearGradient(a[0]-x,a[1]-y,a[0]+x,a[1]+y);
+    shade.addColorStop(0,"#6c8a99"); shade.addColorStop(.35,"#dbecf1");
+    shade.addColorStop(.56,"#f6fafa"); shade.addColorStop(1,"#9ab5c3");
+    line(a,b,width*s*.69,dark);
+    line(mix(a,b,.18),mix(a,b,.82),width*s+1.4,edge);
+    line(mix(a,b,.18),mix(a,b,.82),width*s,shade);
+  }
+  function leg(i) {
+    const [hip,knee,ankle]=p.slice(i,i+3), heel=p[i+6], toe=p[i+7];
+    const move=(p,dy)=>[p[0],p[1]+dy*s];
+    line(heel,toe,.112*s,"#0b1d2780");
+    line(heel,toe,.068*s,dark);
+    line(move(heel,-.028),move(toe,-.028),.061*s,"#a7bcc7");
+    line(move(heel,-.04),ankle,.076*s,edge);
+    line(heel,toe,1.5,glow);
+    line(base,hip,.125*s,"#5d7e91");
+    shell(hip,knee,.123); shell(knee,ankle,.098);
+    line(mix(hip,knee,.65),mix(hip,knee,.77),s*.02,"#597e89");
+    line(mix(knee,ankle,.25),mix(knee,ankle,.51),s*.018,"#668b95");
+    pin(hip,.072); pin(knee,.067); pin(ankle,.046);
+  }
+  function arm(i) {
+    const [shoulder,elbow,hand]=p.slice(i+3,i+6);
+    shell(shoulder,elbow,.094); shell(elbow,hand,.077);
+    pin(shoulder,.066); pin(elbow,.052);
+    line(mix(elbow,hand,.85),hand,.076*s,dark); disk(hand,.022*s,"#94acbb");
+  }
+  for (const i of [2,10].sort((i,j)=>p[i][2]-p[j][2])) leg(i);
+  const arms=[2,10].sort((i,j)=>p[i+3][2]-p[j+3][2]);
+  arm(arms[0]);
+  const hips=mix(p[2],p[10],.5);
+  line(base,hips,.18*s,"#243c4b");
+  line(mix(p[2],p[10],.23),mix(p[2],p[10],.77),.11*s,"#476575");
+  // A rigid shell following the shoulder line and the measured torso axis.
+  const sub=(p,q)=>p.map((n,i)=>n-q[i]);
+  const unit=p=>p.map(n=>n/(Math.hypot(...p)||1));
+  const origin=f.pose[0];
+  const up=unit(sub(mix(f.pose[5],f.pose[13],.5),origin));
+  const side=unit(sub(f.pose[5],f.pose[13]));
+  const front=unit(up.map((_,i)=>side[(i+1)%3]*up[(i+2)%3]-side[(i+2)%3]*up[(i+1)%3]));
+  const body=(x,y,z)=>point(origin.map((v,i)=>v+10000*(x*front[i]+y*side[i]+z*up[i])));
+  function ring(z,depth,width) {
+    return [[1,.68],[.58,1],[-.58,1],[-1,.68],[-1,-.68],[-.58,-1],[.58,-1],[1,-.68]]
+      .map(([x,y])=>body(x*depth,y*width,z));
+  }
+  function casing(bottom,top,palette) {
+    const faces=bottom.map((v,i)=>[v,bottom[(i+1)%8],top[(i+1)%8],top[i]]);
+    const light=["#dbe8ef","#829fae","#aec3cc","#668696","#d2e2e9","#93adb9","#e6f1f5","#f8fcfd"];
+    const depth=face=>face.reduce((v,p)=>v+p[2],0);
+    faces.map((face,i)=>({face,color:palette||light[i]})).sort((a,b)=>depth(a.face)-depth(b.face))
+      .forEach(({face,color})=>path(face,color));
+    path(top,palette||"#c6dbe3");
+  }
+  line(p[5],p[13],.114*s,edge);
+  casing(ring(-.052,.074,.09),ring(.074,.083,.095),"#496677");
+  casing(ring(.069,.083,.095),ring(.29,.122,.143));
+  casing(ring(.29,.122,.143),ring(.463,.101,.159));
+  casing(ring(.463,.101,.159),ring(.51,.08,.113));
+  if (body(.1,0,0)[2]>base[2]) {
+    line(body(.113,-.067,.38),body(.113,.067,.38),s*.05,dark);
+    line(body(.116,-.047,.38),body(.116,.047,.38),s*.01,glow);
+    for (let i=0;i<3;i++) line(body(.11,-.042,.23-i*.025),body(.11,.042,.23-i*.025),1.6,"#648495");
+  }
+  line(body(0,0,.525),head,.092*s,dark);
+  disk(head,.094*s,"#adbec9"); disk(head,.073*s,dark);
+  line([head[0]-.046*s,head[1]],[head[0]+.046*s,head[1]],.011*s,glow);
+  arm(arms[1]);
+  const com=point(f.com);
+  g.font="600 12px system-ui";
+  g.beginPath(); g.arc(com[0],com[1],9,0,2*Math.PI); g.lineWidth=1.7; g.strokeStyle="#ffd175"; g.stroke();
+  disk(com,6,"#3a3230"); disk(com,3.5,"#ffca66");
+  const tip=[Math.min(w-41,com[0]+Math.min(w*.22,87)),com[1]+24];
+  line([com[0]+8,com[1]+5],tip,1.2,"#ffd175");
+  g.fillStyle="#ffd175"; g.fillText("CoM",tip[0]+4,tip[1]+4);
+  if (pushing) {
+    const [x,y,z]=push, dx=y*c-x*d, dy=.18*(x*c+y*d)-.984*z;
+    const norm=Math.hypot(dx,dy);
+    if (norm>1.e-4*magnitude) {
+      const u=dx/norm,v=dy/norm;
+      const end=[base[0]-u*18,base[1]-v*18], a=[end[0]-u*12,end[1]-v*12];
+      const tail=[end[0]-u*.3*w,end[1]-v*.3*w];
+      line(tail,a,3.5,"#ffa568");
+      path([end,[a[0]+v*7,a[1]-u*7],[a[0]-v*7,a[1]+u*7]],"#ffa568");
+      g.textAlign="center"; g.fillStyle="#ffbd81";
+      g.fillText(+magnitude.toFixed(2)+" N",clamp(tail[0],26,w-26),tail[1]-10);
+    }
+  }
+}
+let limits, chartWidth=0;
+const margin=46;
+function axisRadius(r) {
+  return 1000*(r.com_axis_radii_m?.[tubeAxis[key]] ?? r.com_radius_m ?? 0);
+}
+function rescale() {
+  let lo=key==="tracking"?Infinity:0, hi=0;
+  for (const run of runs) for (const f of run.frames) {
+    if (key==="tracking") {
+      if (f.tracking!=null) {
+        lo=Math.min(lo,f.tracking-.25);
+        hi=Math.max(hi,f.tracking+.25);
+      }
+      continue;
+    }
+    const v=f[key]||0;
+    lo=Math.min(lo,v,key==="shift"?f.goal:0);
+    hi=Math.max(hi,v,key==="shift"?f.goal:0);
+  }
+  if (key==="filtered" && parameters.posture_radius_rad!=null) hi=Math.max(hi,parameters.posture_radius_rad);
+  if (key in tubeAxis) for (const run of runs) hi=Math.max(hi,axisRadius(run.report));
+  const raw=Math.max(hi-lo,.00001)/4, scale=10**Math.floor(Math.log10(raw));
+  const delta=[1,2,2.5,5,10].find(n=>n*scale>=raw)*scale;
+  limits=[Math.floor(lo/delta),Math.ceil(hi/delta)||1,delta];
+}
+function chart(frame, stale) {
+  const [g,w,h]=canvas("chart");
+  const [low,high,delta]=limits, top=17,bottom=h-26;
+  chartWidth=w-margin-13;
+  const X=i=>margin+i/Math.max(1,end)*chartWidth;
+  const Y=v=>bottom-(v/delta-low)/(high-low)*(bottom-top);
+  g.font="11px system-ui"; g.textAlign="right";
+  for(let j=low;j<=high;j++) {
+    const y=Y(j*delta);
+    g.strokeStyle="#e2ebed"; g.lineWidth=1; g.beginPath();
+    g.moveTo(margin,y); g.lineTo(w-13,y); g.stroke();
+    g.fillStyle="#586e79"; g.fillText(+(j*delta).toPrecision(4),margin-7,y+4);
+  }
+  g.textAlign="left"; g.fillText(unit[key],3,10);
+  g.textAlign="center";
+  const ticks=Math.min(end, w>420 ? 8 : 4);
+  for (let j=0;j<=ticks;j++) {
+    const i=Math.round(end*j/Math.max(1,ticks));
+    g.fillText(+seconds(i)+(j===ticks?" s":""),X(i),h-6);
+  }
+  if (magnitude && end/period<200) {
+    g.fillStyle="#eba1372e";
+    for (let i=0;i+pushStep<end;i+=period)
+      g.fillRect(X(i+pushStep),top,X(Math.min(end,i+pushEnd))-X(i+pushStep),bottom-top);
+  }
+  if ((key==="filtered" && parameters.posture_radius_rad!=null) || key in tubeAxis) {
+    const bound=key in tubeAxis ? axisRadius(selected.report) :
+      parameters.outer_posture_radius_rad ?? parameters.posture_radius_rad;
+    g.setLineDash([4,4]); g.strokeStyle="#a4332c"; g.beginPath();
+    g.moveTo(X(0),Y(bound)); g.lineTo(X(end),Y(bound)); g.stroke(); g.setLineDash([]);
+  }
+  function trace(run,field,color,thickness) {
+    g.beginPath();
+    for (const f of run.frames) if(f[field]!=null) g.lineTo(X(f.step),Y(f[field]));
+    g.lineWidth=thickness; g.strokeStyle=color; g.stroke();
+  }
+  for (const run of runs) if (run!==selected) trace(run,key,run.color,1.45);
+  trace(selected,key,selected.color,2.8);
+  if (key==="shift") {
+    g.setLineDash([5,5]); trace(longest,"goal","#243945",1.5); g.setLineDash([]);
+  }
+  g.strokeStyle="#47647090"; g.lineWidth=1;
+  g.beginPath(); g.moveTo(X(step),top-4); g.lineTo(X(step),bottom); g.stroke();
+  if (!stale && frame[key]!=null) {
+    g.fillStyle=selected.color; g.strokeStyle="white"; g.lineWidth=2;
+    g.beginPath(); g.arc(X(frame.step),Y(frame[key]),5,0,Math.PI*2); g.fill(); g.stroke();
+  }
+}
+function draw() {
+  const r=selected.report, f=frameAt(selected,step);
+  const stopped=r.status==="stopped" && step>=r.completed_steps;
+  const stale=step>r.completed_steps;
+  const phase=(step+period-1)%period;
+  const pushing=!stale && step>0 && magnitude && phase>=pushStep && phase<pushEnd;
+  $("time").value=step;
+  $("stamp").textContent=seconds(step)+" / "+seconds(end)+" s";
+  $("name").textContent=selected.name;
+  $("color").style.setProperty("--color",selected.color);
+  for (const run of runs) pressed(run.button,run===selected);
+  for (const b of $("camera").children) pressed(b,angle===+b.dataset.angle);
+  for (const b of $("signals").children) pressed(b,key===b.dataset.key);
+  const extra=[];
+  if (r.observed_excesses?.length) {
+    const labels={com:"质心",filtered_com:"滤波质心",posture:"关节",filtered_posture:"滤波关节",torque_step:"力矩变化"};
+    extra.push("实测超限 · "+r.observed_excesses.map(x=>labels[x] ?? x).join("、"));
+  }
+  if (r.posture_radius_rad!=null) extra.push("关节上限 "+r.posture_radius_rad+" rad");
+  if (r.resume_delay_steps!=null) extra.push("收包后继续外推 "+r.resume_delay_steps+" 步"+(f.waiting?" · 当前等待迟到包":""));
+  if (r.innovation_cap_rad!=null) extra.push("角度新息上限 "+r.innovation_cap_rad*1000+" mrad");
+  if (r.bias_limit_rad_s!=null) extra.push("测速偏差修正限值 "+r.bias_limit_rad_s+" rad/s · 限幅 "+r.clipped_biases+" 次");
+  if (r.joint_radii_rad) extra.push("单关节规划内限 "+Math.min(...Object.values(r.joint_radii_rad))+" rad");
+  if (r.propagate_after_steps!=null) extra.push("样本时龄超过 "+r.propagate_after_steps*1000*dt+
+    " ms 后积分 · 共 "+r.propagated_samples+" 步"+(r.stabilization_rate!=null?" · 稳定化率 "+r.stabilization_rate+" s⁻¹":""));
+  const rate=r.posture_rate_per_s;
+  if (r.profile && Array.isArray(rate)) extra.push("双膝 3 · 其余 8 s⁻¹");
+  else if (Array.isArray(rate)) extra.push("分关节 "+Math.min(...rate)+"–"+Math.max(...rate)+" s⁻¹");
+  else if (rate!=null) extra.push(rate+" s⁻¹");
+  if (r.torque_step_limit_Nm!=null) extra.push("力矩变化上限 "+r.torque_step_limit_Nm+" N·m");
+  if (r.torque_step_weight) extra.push("变化权重 "+r.torque_step_weight);
+  if (r.joint_limit_margins_rad) for (const [name,value] of Object.entries(r.joint_limit_margins_rad))
+    extra.push(jointName(name)+" 规划限位内缩 "+Number((1000*value).toFixed(4))+" mrad");
+  if (r.joint_step_pairs) for (const [i,j,rho] of r.joint_step_pairs)
+    extra.push(jointName(i)+" / "+jointName(j)+" 力矩变化耦合 "+rho);
+  if (r.joint_step_weights) extra.push("单独设置 "+Object.keys(r.joint_step_weights).length+
+    " 个关节的变化权重 · "+[...new Set(Object.values(r.joint_step_weights))].join(" / "));
+  if (r.peak_contact_reserve!=null) {
+    const policy = r.reserve_start_age_steps==null ? "按角度采样时间调整" :
+      "角度时龄超过 "+r.reserve_start_age_steps+" 步后用 "+r.reserve_ramp_steps+" 步升至上限";
+    extra.push("接触裕量 "+(f.reserve??100*r.contact_reserve)+"% · "+policy);
+  }
+  else if (r.contact_reserve) extra.push("接触裕量 "+Number((100*r.contact_reserve).toFixed(2))+"%");
+  if (r.com_bias_limit_m_s2!=null) extra.push("加速度补偿 ±"+r.com_bias_limit_m_s2+" m/s² · "+
+    (r.com_kalman_alpha!=null ? "卡尔曼 α "+r.com_kalman_alpha : r.com_observer_gain!=null ? "观测增益 "+r.com_observer_gain : "α "+r.com_bias_alpha));
+  if (r.position_feedback_curve==="smoothstep") extra.push("三次平滑位置反馈增益");
+  if (r.position_feedback_curve==="quadratic") extra.push("二次位置反馈增益");
+  if (r.position_feedback_ramp_m!=null) extra.push("水平误差达到 "+r.position_feedback_ramp_m*1000+" mm 时使用最大位置反馈");
+  if (f.refresh!=null) {
+    const reason={initial:"首次规划",early:"提前重规划",periodic:"周期重规划",reused:"沿用规划",
+                  tracking_error:"跟踪恢复",coverage:"补足覆盖",expired:"规划到期",forced:"强制更新"};
+    extra.push((reason[f.refresh]??f.refresh)+" · 位置修正 "+f.jump.toFixed(2)+" µm");
+  }
+  if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
+  const rates=f.trackingAxes??f.tracking??r.com_tracking_rate_per_s;
+  if (Array.isArray(rates)) extra.push("质心响应 X / Y / Z　"+rates.map(v=>v.toFixed(2)).join(" / ")+" s⁻¹");
+  else if (r.scheduled_ticks!=null && rates!=null) extra.push("当前质心响应 "+rates.toFixed(2)+" s⁻¹ · 调节 "+r.scheduled_ticks+" 步");
+  else if (r.com_tracking_rate_per_s!=null) extra.push("质心响应 "+r.com_tracking_rate_per_s+" s⁻¹");
+  if (r.projection_start==="crossed") extra.push("按越界约束初始化");
+  if (r.study==="tube_tracking" || r.encoder_fusion!=null) extra.push("周期 "+r.replan_period_s*1000+" ms · 位置反馈 "+
+    +r.periodic_feedback.toFixed(4)+" · 测速界 "+r.joint_velocity_error_rad_s+" rad/s");
+  if (r.encoder_fusion!=null) extra.push((r.encoder_fusion ? "编码器融合" : "未融合")+" · 重规划 "+r.replans+" 次");
+  if (r.early_replan_error_m!=null) extra.push((r.early_replan_mode==="drift"?"偏差变化 ":"偏差 ")+r.early_replan_error_m*1000+" mm · 最短 "+
+    r.min_replan_period_s*1000+" ms · 提前 "+r.early_replans+" 次");
+  if (r.com_reference_kernel) extra.push("有限平滑 "+r.com_reference_kernel.length+" 步");
+  if (r.com_reference_alpha<1) extra.push("软位置比例 "+r.com_reference_alpha);
+  if (r.torque_curvature_weight) extra.push("力矩二阶差分权重 "+r.torque_curvature_weight);
+  if (r.loss_block_steps!=null) extra.push(r.loss_block_steps?"连续丢失 "+r.loss_block_steps+" 步":"分散丢包");
+  if (r.outer_posture_radius_rad!=null) extra.push("实测姿态上限 "+r.outer_posture_radius_rad+" rad");
+  if (r.received_packets!=null) extra.push("角度包收到 "+r.received_packets+" · 丢弃乱序 "+r.discarded_packets);
+  if (r.position_lag_steps!=null) extra.push("角度延迟 "+Math.round(r.position_lag_steps*dt*1000)+" ms");
+  if (r.spike_size_rad!=null) extra.push("角度尖峰 "+r.spike_size_rad*1000+" mrad · "+
+    (r.innovation_limit ? "限幅 "+r.innovation_limit+"σ · "+r.clipped_innovations+" 次" : "不限幅"));
+  if (r.peak_measured_velocity_error_rad_s!=null && r.joint_velocity_error_rad_s!=null &&
+      r.peak_measured_velocity_error_rad_s>r.joint_velocity_error_rad_s) extra.push("实测测速误差超过预算");
+  if (r.filter_position_sigma_rad!=null) extra.push("滤波 σ "+Math.round(r.filter_position_sigma_rad*1e6)+" µrad");
+  if (r.contact_position_damping) extra.push("编码器修正 λ "+r.contact_position_damping);
+  if (r.contact_velocity_damping) extra.push("测速修正 λ "+r.contact_velocity_damping);
+  if (r.projection_solver==="native") extra.push("C++ 投影");
+  if (r.posture_decay_rate_per_s!=null) extra.push("关节收缩 "+r.posture_decay_rate_per_s+" s⁻¹");
+  if (r.com_decay_rate_per_s!=null) extra.push("质心收缩 "+r.com_decay_rate_per_s+" s⁻¹");
+  if (r.jerk_preview) extra.push("加加速度前馈");
+  if (r.com_axis_radii_m) extra.push("质心规划半径 X / Y / Z · "+
+    r.com_axis_radii_m.map(v=>Number((1000*v).toFixed(3))).join(" / ")+" mm");
+  if (r.com_radius_m!=null) extra.push("每轴 " + Number((1000*r.com_radius_m).toFixed(3)) + " mm");
+  $("phase").textContent=stopped ? seconds(r.completed_steps)+" s 停止 · 最后姿态" :
+      (extra.join(" · ") || "拖动旋转视角");
+  $("event").textContent=stopped ? "已停止" : pushing ? "推力施加中" : "足底法向力";
+  $("left").textContent=!stale && f.normal ? f.normal[0].toFixed(1)+" N" : "—";
+  $("right").textContent=!stale && f.normal ? f.normal[1].toFixed(1)+" N" : "—";
+  $("fault").textContent=r.detail ? selected.name+"在 "+seconds(r.completed_steps)+" s 停止。"+r.detail : "";
+  $("reading").textContent=stale ? "已停止" : f[key]==null ? "—" :
+      f[key].toFixed(key==="torque"?2:key==="filtered"?6:key in tubeAxis?5:3)+" "+unit[key];
+  $("reading").style.color=selected.color;
+  const index={torque:0,motion:1,change:2,curvature:3}[key];
+  const jointIndex=f[key+"Joint"] ?? f.joints?.[index];
+  const joint=!stale && jointIndex!=null ? r.joint_names[jointIndex] : "";
+  $("hint").textContent=joint ? jointName(joint) :
+    (key==="pairSum" || key==="pairDiff") && r.trace_pair ?
+      r.trace_pair.map(jointName).join(" / ")+(key==="pairSum"?" · |Δτ₁ + Δτ₂| / √2":" · |Δτ₁ − Δτ₂| / √2") :
+    ["errorX","errorY","errorZ"].includes(key) ? "相对原始目标的单轴绝对误差" :
+    key in tubeAxis ? "虚线为当前方案规划半径 "+Number(axisRadius(r).toFixed(4))+" mm" : key==="shift" ? "虚线为原始参考" :
+    (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
+  $("hint").title=joint;
+  $("peak").disabled=!r.peak_steps || r.peak_steps[key]==null;
+  $("peak").textContent=key==="tracking"?"定位最低速率":key==="clearance"?"定位最小余量":"定位峰值";
+  $("peak").title=$("peak").disabled ? "" :
+    (key==="tracking"?"回放采样最低速率位于 ":key==="clearance"?"距物理限位最近的已执行步位于 ":"绝对值峰值位于 ")+seconds(r.peak_steps[key])+" s";
+  robot(f,pushing); chart(f,stale);
+}
+function pause() {
+  playing=false; cancelAnimationFrame(cursor); $("play").textContent="▶ 播放";
+}
+function seek(i) {
+  pause(); step=clamp(Math.round(i),0,end); draw();
+}
+function tick(t) {
+  step=clamp(Math.floor((t-last)*+$("speed").value/(dt*1000)),0,end);
+  draw();
+  if(step===end) pause(); else cursor=requestAnimationFrame(tick);
+}
+function start() {
+  if(!end) return;
+  if(step===end) step=0;
+  playing=true; last=performance.now()-step*dt*1000/+$("speed").value;
+  $("play").textContent="Ⅱ 暂停"; cursor=requestAnimationFrame(tick);
+}
+$("play").onclick=()=>playing?pause():start();
+$("speed").onchange=()=>{if(playing){pause();start()}};
+$("time").oninput=e=>seek(+e.target.value);
+$("cue").onclick=()=>seek(Math.min(end,pushMid));
+$("peak").onclick=()=>seek(selected.report.peak_steps[key]);
+for (const b of $("camera").children) b.onclick=()=>{angle=+b.dataset.angle;draw()};
+for (const b of $("signals").children) b.onclick=()=>{key=b.dataset.key;rescale();draw()};
+function drag(el,move) {
+  let startX, old;
+  el.onpointerdown=e=>{
+    startX=e.clientX; old=angle; el.setPointerCapture(e.pointerId); move(e,startX,old);
+  };
+  el.onpointermove=e=>{if(el.hasPointerCapture(e.pointerId)) move(e,startX,old)};
+}
+drag($("robot"),(e,x,old)=>{angle=old-(e.clientX-x)*.6;draw()});
+drag($("chart"),e=>seek((e.clientX-$("chart").getBoundingClientRect().left-margin)*end/chartWidth));
+document.addEventListener("visibilitychange",()=>{if(document.hidden) pause()});
+window.addEventListener("resize",draw);
+rescale();draw();
+</script>
+</html>

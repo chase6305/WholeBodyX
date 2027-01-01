@@ -4,14 +4,16 @@ import argparse
 import json
 from pathlib import Path
 
+from wholebodyx import BackendRegistry
 from wholebodyx.experiments import SCENARIOS
 from wholebodyx.runner import run
 from wholebodyx.session import TrackingSession
 
 def main(scenario):
     parser = argparse.ArgumentParser(description=SCENARIOS[scenario].description)
-    parser.add_argument("--backend", choices=("python", "native"), default="python", help="WBC backend")
-    parser.add_argument("--mpc-backend", choices=("python", "native", "sparse", "native-sparse"), default=None)
+    registry = BackendRegistry()
+    parser.add_argument("--backend", choices=registry.names("controller"), default="python", help="WBC backend")
+    parser.add_argument("--mpc-backend", choices=registry.names("planner"), default=None)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--csv", type=Path, help="Write every headless step, including q/v and errors")
     parser.add_argument("--viewer", action="store_true")

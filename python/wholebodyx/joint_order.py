@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .mpc import JointPlan, PlanResult
-from .qp import QPResult
+from .mpc import JointPlan, JointTrajectory, PlanResult
+from .qp import QPResult, _real_qp_array
 from .types import JointLimits, LinearTask, RobotState, VelocityCommand, array
 from .wbc import ControlResult
 
@@ -89,7 +89,23 @@ class JointOrder:
         )
 
     def task_to_backend(self, task):
+        if not isinstance(task, LinearTask):
+            from .interval_task import IntervalTask
+            if isinstance(task, IntervalTask):
+                return IntervalTask(self.to_backend(task.jacobian), task.lower, task.upper, task.weight)
         return LinearTask(self.to_backend(task.jacobian), task.target_velocity, task.weight)
+
+    def constraint_to_backend(self, constraint):
+        from .constrained_wbc import VelocityConstraint
+        if not isinstance(constraint, VelocityConstraint):
+            raise TypeError("expected a VelocityConstraint")
+        return VelocityConstraint(self.to_backend(constraint.jacobian), constraint.lower, constraint.upper)
+
+    def constraint_to_model(self, constraint):
+        from .constrained_wbc import VelocityConstraint
+        if not isinstance(constraint, VelocityConstraint):
+            raise TypeError("expected a VelocityConstraint")
+        return VelocityConstraint(self.to_model(constraint.jacobian), constraint.lower, constraint.upper)
 
     def command_to_model(self, command):
         return VelocityCommand(self.to_model(command.velocity), command.stamp, command.valid_until)
@@ -122,12 +138,29 @@ class ReorderedController:
     def reset(self):
         self.controller.reset()
 
-    def step(self, state, tasks, dt):
+    def _constraint_options(self, constraints):
+        rows = [self.order.constraint_to_backend(item) for item in constraints]
+        return {"constraints": rows} if rows else {}
+
+    def step(self, state, tasks, dt, *, constraints=()):
         result = self.controller.step(
             self.order.state_to_backend(state),
             [self.order.task_to_backend(task) for task in tasks],
-            dt,
+            dt, **self._constraint_options(constraints),
         )
+        return self._control_result(result)
+
+    def step_levels(self, state, levels, dt, *, constraints=()):
+        """Preserve task priority groups when the controller supports them."""
+        method = getattr(self.controller, "step_levels", None)
+        if not callable(method):
+            raise TypeError("wrapped controller does not support step_levels")
+        tasks = [[self.order.task_to_backend(task) for task in level] for level in levels]
+        return self._control_result(method(
+            self.order.state_to_backend(state), tasks, dt, **self._constraint_options(constraints)
+        ))
+
+    def _control_result(self, result):
         if not isinstance(result, ControlResult):
             raise ValueError("wrapped controller must return ControlResult")
         solver = _solver_snapshot(result.solver)
@@ -156,6 +189,46 @@ class ReorderedPlanner:
     def solve(self, state, goal):
         goal = array(goal, 1, "goal")
         result = self.planner.solve(self.order.state_to_backend(state), self.order.to_backend(goal))
+        return self._plan_result(result)
+
+    def solve_trajectory(self, state, targets):
+        """Map joint columns at every knot of a supported preview planner."""
+        method = getattr(self.planner, "solve_trajectory", None)
+        if not callable(method):
+            raise TypeError("wrapped planner does not support solve_trajectory")
+        if isinstance(targets, JointTrajectory):
+            mapped = JointTrajectory(lambda stamp: self.order.to_backend(targets.sample(stamp)))
+        else:
+            mapped = self.order.to_backend(_real_qp_array(targets, 2, "targets"))
+        result = method(self.order.state_to_backend(state), mapped)
+        return self._plan_result(result)
+
+    def solve_positions(self, state, positions, *, posture=None):
+        """Reorder only joint values, preserving point coordinates and order."""
+        method = getattr(self.planner, "solve_positions", None)
+        if not callable(method):
+            raise ValueError("wrapped planner does not support solve_positions")
+        settings = {}
+        if posture is not None:
+            settings["posture"] = self.order.to_backend(_real_qp_array(posture, 1, "posture"))
+        result = method(self.order.state_to_backend(state), positions, **settings)
+        return self._plan_result(result)
+
+    def command(self, state):
+        """Apply a planner's feedback in backend order and return model velocities."""
+        method = getattr(self.planner, "command", None)
+        if not callable(method):
+            raise TypeError("wrapped planner does not provide feedback commands")
+        return self.order.command_to_model(method(self.order.state_to_backend(state)))
+
+    def velocity_constraint(self, state):
+        """Preserve constraint rows while mapping joint columns to model order."""
+        method = getattr(self.planner, "velocity_constraint", None)
+        if not callable(method):
+            raise TypeError("wrapped planner does not provide velocity constraints")
+        return self.order.constraint_to_model(method(self.order.state_to_backend(state)))
+
+    def _plan_result(self, result):
         if not isinstance(result, PlanResult):
             raise ValueError("wrapped planner must return PlanResult")
         solver = _solver_snapshot(result.solver)

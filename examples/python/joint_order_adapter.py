@@ -11,8 +11,9 @@ from wholebodyx.session import TrackingSession
 
 
 def make_registry(backend="python", mpc_backend=None):
-    mpc_backend = backend if mpc_backend is None else mpc_backend
     source = BackendRegistry()
+    if mpc_backend is None:
+        mpc_backend = source.default_planner(backend)
     names = PlanarDualArm.joint_names
     wbc_order = JointOrder(names, tuple(names[i] for i in (4, 2, 1, 5, 0, 3)))
     mpc_order = JointOrder(names, tuple(names[i] for i in (2, 0, 5, 1, 4, 3)))
@@ -59,8 +60,9 @@ def run(backend="python", mpc_backend=None, steps=400, scenario="disturbance_rec
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("python", "native"), default="python")
-    parser.add_argument("--mpc-backend", choices=("python", "native"))
+    registry = BackendRegistry()
+    parser.add_argument("--backend", choices=registry.names("controller"), default="python")
+    parser.add_argument("--mpc-backend", choices=registry.names("planner"))
     parser.add_argument("--steps", type=int)
     parser.add_argument("--scenario", choices=("disturbance_recovery", "coordination"), default="disturbance_recovery")
     parser.add_argument("--viewer", action="store_true")

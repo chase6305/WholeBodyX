@@ -29,7 +29,10 @@ WholeBodyX 负责统一契约、任务构造、算法适配和控制链路。自
 | 自有 WBC/MPC 仓库接入 | 独立后端注册、运行器和诊断已实现；具体 adapter 待仓库确定 | `backends.py` / `runner.py` / `diagnostics.py` |
 | 硬件驱动、ROS/MuJoCo adapter | 待实现 | 明确机器人接口后接入 |
 | 浮动基座动力学 WBC、恒高质心/ZMP MPC | 实验性 Python 实现 | `dynamics.py` / `centroidal.py`；固定双脚接触，见 [H1 指南](h1_dynamics.md) |
-| 严格任务优先级、碰撞 | 待实现 | 独立 formulation 和约束接口 |
+| 严格任务分层、最坏误差、Huber 损失、统一任务缩放 | Python 速度级 WBC 已实现 | `task_wbc.py` / `huber_wbc.py` / `task_scaling.py` |
+| 平滑、分块、末段静止与速度前馈预览 | Python 关节 MPC 已实现 | `preview_mpc.py` / `_preview_banded.py`，见[控制策略](control_strategies.md) |
+| 固定目标的可达停车规划 | Python 关节 MPC 已实现 | `reach_mpc.py` |
+| 碰撞 | 待实现 | 独立几何模型和约束接口 |
 | 非线性 MPC、接触切换 | 待实现 | 专用预测模型与接触调度 |
 | 独立进程关节 MPC 与参考交换 | 可选 Python 实现 | `process_mpc.py` / `async_runtime.py`；有界队列、未来状态预测、显式种子与故障锁存 |
 | 确定周期部署 | 待实现 | 独立处理操作系统、设备驱动、内存与调度边界 |
@@ -389,7 +392,7 @@ reset 清除计划和求解计数。
 3. 动力学 WBC：实验实现变量为 `a, f, tau`，约束
    `M(q)a+h(q,v)=S.T*tau+Jc.T*f`、`Jc*a+Jdotc*v=0`，加入力矩及摩擦约束。
    已验证固定接触的动力学残差、接触约束残差及力矩范围；后续接入实机驱动与独立仿真器。
-4. 严格层级任务：独立分层求解策略，测试低优先级任务不会改变高优先级最优值。
+4. 速度级分层控制已验证低优先级任务保持上层实际输出，后续可在动力学问题上独立验证。
 5. 非线性 MPC：通过已有库适配动力学、代价、导数与接触计划，先验证预测 rollout 和
    实际闭环的一致性，再扩展浮动基座。需要区分配置空间维度与切空间维度。
 

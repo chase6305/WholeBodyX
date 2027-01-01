@@ -72,6 +72,8 @@ PYTHONPATH=build/native uv run --extra urdf python examples/python/urdf_tracking
   有规划器时，这些任务与采样得到的姿态任务一起进入 WBC。
 - `step(goal)` 的目标可为数值数组，也可为 `goal(state)` 回调。
   回调在本周期唯一一次驱动读取后执行，适合按测量时间生成目标。
+  预览规划器还接受 `JointTrajectory`。同步空间跟踪规划器可直接使用
+  [`FrameTrajectory`](control_strategies.md#直接预览空间位置)，在未来时刻采样一组空间坐标。
 - 不配置规划器时，使用 `step()`，由任务回调提供 WBC 目标。
 - `limits=` 可覆盖模型限位，例如应用自己的速度上限；维度必须匹配模型关节数。
 - `max_cycle_time=` 是完整周期的可选墙钟预算，包含规划和任务回调。
@@ -100,8 +102,26 @@ PYTHONPATH=build/native uv run --extra urdf python examples/python/urdf_tracking
 
 ## 独立进程关节 MPC
 
-`ProcessMPCWorker` 在 `spawn` 子进程中运行内置 `python`、`native`、`sparse`
-或 `native-sparse` 关节规划器。父进程的 relay 线程负责全部管道收发、结果快照和物理校验；
+`ProcessMPCWorker` 在 `spawn` 子进程中运行内置 `python`、`native`、`sparse`、
+`native-sparse`、`reach` 关节规划器或[轨迹预览规划器](control_strategies.md)。
+`reach` 只接受固定目标，采用默认或指定的预测步数和步长，不使用代价权重。
+预览规划器与进程内调用接受相同的策略参数。`smooth` 可设 `slew_weight`，
+`blocked` 可设 `block_lengths`，`feedforward` 可设 `feedforward_gain` 和 `slew_weight`。
+创建进程前会校验并复制这些参数。自定义 worker 使用非默认分块时，应暴露不可变的
+`block_lengths`，以便调度器核对分块决策与展开后的逐步速度。
+
+`cem` 和 `mppi` 支持 `samples`、`iterations`、`knots`、`noise`、`batch_size` 和 `seed`，
+还分别接受 `elite_fraction` 和 `temperature`。子进程支持由内置 `BallObstacle` 构成的
+[`ClearanceCost`](sampled_navigation.md)。构造时复制几何与缓冲设置，
+relay 会检查返回计划的每个线段。自定义 `rollout_cost` 只能在进程内使用。
+
+[`peak` 和 `native-peak`](timed_waypoints.md) 可设置 `disturbance`、`error_profile` 和 `error_limit`，
+不使用跟踪、控制或终点平方代价权重。求解成功时子进程额外返回每个关节的误差上界。
+relay 结合提交时的目标构建 `PlanningReply.corridor`，核对名义误差和首条指令。
+直接使用 worker 时可将该窗口交给 `CorridorWBC` 做逐步反馈。
+同步和异步参考管理器仅采样名义计划，不会自动执行扰动反馈。
+
+父进程的 relay 线程负责全部管道收发、结果快照和物理校验。
 控制线程的 `submit/poll/cancel` 不等待管道、求解器或被占用的 relay 锁。
 速度轨迹和求解器决策中的速度分量逐位一致时，子进程只发送一份速度数据。
 relay 重建速度轨迹并验收其维度、积分、边界和速度变化率。大决策在收到不可写数据时
@@ -116,6 +136,17 @@ relay 重建速度轨迹并验收其维度、积分、边界和速度变化率�
 标准进程 worker 的回复可直接移交其已验收的轨迹快照。控制线程核对请求、验收时使用的限位
 和当前控制区间。使用自定义 worker、替换轮询方法，或接收时的限位与 worker 不一致时，
 控制线程对回复执行完整验收。
+
+使用 `smooth`、`blocked`、`stopping`、`feedforward`、`peak`、`native-peak`、`cem` 或 `mppi` 时，可在 `seed` 与后续的
+`session.step` 中传入同一个 `JointTrajectory` 实例。新实例会隔离旧请求。申请重规划时，
+调用方按预测状态的时间采样，未来 N 个位置构成一份数值快照。前馈系数大于零时还会采样该预测起点。
+`PlanningReply.goal` 保留本次请求的数值快照，`references.active_goal` 返回已接续的轨迹实例
+或固定目标副本。直接调用 `worker.submit` 时也可传入形状为 `(N, joints)` 或
+`(N+1, joints)` 的数组，后者第 1 行是当前目标。采样函数本身不会发送到子进程。
+
+采样发生在请求进入邮箱前。调用方需要为采样和复制预留时间，避免在回调中等待外部数据。
+若邮箱忙，下一次尝试会按新的预测起点重新采样。子进程求解耗时不包括这些步骤。
+采样失败或回复中的目标与请求不符会清空参考并要求重新复位和设置种子。
 
 ```mermaid
 flowchart LR
@@ -158,6 +189,7 @@ flowchart LR
 
 ```bash
 OPENBLAS_NUM_THREADS=1 uv run python examples/python/process_mpc_wbc.py
+OPENBLAS_NUM_THREADS=1 uv run python examples/python/process_mpc_wbc.py --preview --wbc-backend huber
 OPENBLAS_NUM_THREADS=1 PYTHONPATH=build/native uv run python examples/python/process_mpc_wbc.py --backend native-sparse
 ```
 
@@ -273,6 +305,9 @@ Python `JointMPC` 的默认求解同样使用压缩固定模型，公开 `formul
 `DynamicsTerms` 保留独立模型快照与原有元组语义，模型项数组仍可作本地诊断修改。
 
 `ContactWBC.step(state, reference, dt)` 接受有时间契约的参考。
+[`RobustContactWBC`、`PriorityContactWBC` 和 `TubeContactWBC`](contact_priorities.md)
+都可以直接注入 `TorqueControlLoop`，按当前状态下的广义外力范围收紧约束。
+后两者分别提供质心加速度优先级和质心误差带。可选的 `posture_radius` 在控制器内生效。
 原 `solve(state, target_com, ...)` 继续可用，但结果现在是 `DynamicsControlResult`：
 字段读取、`result["torque"]`、`result.get(...)` 和 `dict(result)` 均可使用；
 它不再是可写的原生 `dict`，调用方不应对结果赋键或要求 `isinstance(result, dict)`。
@@ -328,9 +363,58 @@ uv run --extra urdf python examples/python/torque_control.py --csv /tmp/torque.c
 `planner.validate_plan(plan)` 验收物理约束。内置实现独立检查 jerk、速度、加速度、
 完整区间 ZMP 的 Bernstein 包络和终端捕获点。
 
-新计划优先延续旧参考的加速度，同时反馈测量位置/速度；该种子不可行时只重试一次
-测量加速度。刷新失败时清除旧参考，不延长或重新标记旧计划的时间。
+新计划优先延续旧参考的加速度，默认反馈测量位置和速度。该种子不可行时，使用完整测量状态
+重试一次。刷新失败时清除旧参考，不延长或重新标记旧计划的时间。
 应用更换运动目标时可显式 `invalidate()`；连续目标变化本身不强制每个控制周期重规划。
+
+### 跟踪区间加加速度
+
+`CoMPreviewMPC.plan(..., target_jerks=J)` 可指定未来每个区间的目标加加速度（jerk）。
+`J` 是形状为 `(horizon, 2)` 的有限实数数组，单位 m/s³，列依次为世界系 x、y。
+位置、速度目标对应区间末端，`J[i]` 对应到达该点之前的整个区间。
+省略时保留最小化 jerk 幅值的原代价。传入后，原来的 jerk 二次项改为
+$0.01 \sum_i \lVert j_i-J_i\rVert^2$（略去与其他项共享的常数因子）。
+只有目标函数的一次项发生变化。速度、加速度、jerk、ZMP 和终端捕获点约束仍然生效。
+
+`CoMReferenceManager` 的预览回调可以返回第三个数组。下例中的 `trajectory(t)`
+给出同一目标运动在时刻 `t` 的平面位置、速度、加速度。首个区间的差分从当前目标
+加速度开始。当前测量或旧计划的加速度仍用于初始化规划状态。
+
+```python
+def preview(stamps):
+    positions, velocities, accelerations = map(np.asarray, zip(*(trajectory(t) for t in stamps)))
+    knots = np.vstack((desired.acceleration[:2], accelerations))
+    return positions, velocities, np.diff(knots, axis=0) / planner.dt
+
+update = manager.update(measured, desired, control_dt, preview=preview)
+```
+
+第三个数组要求规划器的 `plan` 接受 `target_jerks` 关键字。只返回位置和速度时，
+管理器沿用原来的调用方式。加速度连续性重试会复用同一份预览数据。
+
+### 质心预览的周期反馈
+
+`CoMReferenceManager(planner, periodic_feedback=1.)` 默认按测量值重规划。
+若要减小定时刷新时的参考跳变，可将位置反馈比例 $g_p$ 设为 0 到 1 的标量。
+速度反馈比例 $g_v$ 默认为相同的值，可用 `periodic_velocity_feedback` 单独设置为 0 到 1 的标量。
+设旧计划在当前时刻的位置和速度为
+$p_r,v_r$，测量值减去它们得到 $e_p,e_v$。定时刷新时改用下列水平起点
+
+$$
+p_0=p_r+g_p e_p,\qquad v_0=v_r+g_v e_v .
+$$
+
+比例为 0 时延续该分量的名义轨迹，比例为 1 时完整反馈测量值。
+例如 `periodic_feedback=.1, periodic_velocity_feedback=0.` 在正常定时刷新时修正 10% 的水平位置误差，
+并延续旧计划的水平速度。跟踪误差和下述外推检查始终使用原始测量值。
+若当前任一轴位置误差超出 `tracking_tolerance`，按跟踪误差触发重规划。
+若定时刷新时按当前相对速度外推一个重规划周期 $T$，有
+$\|e_p+T e_v\|_\infty$ 超过同一阈值，也使用测量位置和速度。
+初次规划、显式刷新、过期、覆盖不足和连续性重试均使用测量位置和速度。
+
+规划验收核对所选起点。部分反馈时，速度与 ZMP 等检查只约束名义计划。
+外推检查只用于决定是否采用部分反馈，无法保证下一周期的实际跟踪误差。
+[H1 示例](contact_priorities.md#减小-mpc-周期刷新时的参考跳变)给出了力矩和跟踪误差对照。
 
 ## 独立 C++ 参考调度
 

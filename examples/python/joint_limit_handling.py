@@ -5,19 +5,13 @@ import json
 
 import numpy as np
 
-from wholebodyx import JointLimits, KinematicWBC, LinearTask, RobotState
+from wholebodyx import BackendRegistry, JointLimits, LinearTask, RobotState
 from wholebodyx.simulation import JointIntegrator
 
 
 def run(backend="python"):
-    if backend == "native":
-        from wholebodyx.native import NativeWBC as Controller
-    elif backend == "python":
-        Controller = KinematicWBC
-    else:
-        raise ValueError("unknown backend")
     limits = JointLimits([-1], [1], [0.5])
-    controller = Controller(limits)
+    controller = BackendRegistry().create_controller(backend, limits)
     plant = JointIntegrator(limits, RobotState([0.9], [0]))
     max_violation = 0.0
     for _ in range(50):
@@ -47,5 +41,6 @@ def run(backend="python"):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("python", "native"), default="python")
+    registry = BackendRegistry()
+    parser.add_argument("--backend", choices=registry.names("controller"), default="python")
     print(json.dumps(run(parser.parse_args().backend), indent=2))

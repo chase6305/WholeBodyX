@@ -7,15 +7,15 @@ from pathlib import Path
 
 import numpy as np
 
-from wholebodyx import (CoMReference, ContactSpec, DynamicsState,
-                        FixedContactSimulator, TorqueControlLoop)
+from wholebodyx import (CoMReference, ContactSpec, DynamicsState, FixedContactSimulator,
+                        PriorityContactWBC, RobustContactWBC, TorqueControlLoop)
 from wholebodyx.dynamics import ContactWBC, FloatingBaseDynamics
 
 
 DEFAULT_URDF = Path(__file__).resolve().parents[1] / "models/standing_robot.urdf"
 
 
-def run(steps=1000, csv_path=None, disturbance=.2):
+def run(steps=1000, csv_path=None, disturbance=.2, *, backend="weighted"):
     if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
         raise ValueError("steps must be a positive integer")
     if not np.isfinite(disturbance) or not 0 <= disturbance <= 1:
@@ -34,7 +34,15 @@ def run(steps=1000, csv_path=None, disturbance=.2):
         return value
 
     plant = FixedContactSimulator(robot, initial, dt, external_force=force)
-    controller = ContactWBC(robot, initial)
+    if backend == "weighted":
+        controller = ContactWBC(robot, initial)
+    elif backend in ("robust", "priority"):
+        kind = RobustContactWBC if backend == "robust" else PriorityContactWBC
+        basis = np.zeros((robot.nv, 1))
+        basis[-1, 0] = disturbance
+        controller = kind(robot, initial, force_basis=basis)
+    else:
+        raise ValueError("unknown contact controller")
     loop = TorqueControlLoop(plant, robot, controller, dt)
     loop.reset()
     stream = None
@@ -67,7 +75,7 @@ def run(steps=1000, csv_path=None, disturbance=.2):
         plant.stop()
         if stream is not None:
             stream.close()
-    return dict(steps=steps, duration_s=plant.read().stamp, actuated_joints=robot.na,
+    return dict(backend=backend, steps=steps, duration_s=plant.read().stamp, actuated_joints=robot.na,
                 final_posture_error_rad=error, max_posture_error_rad=max_error,
                 max_constraint_violation=max_violation, max_cycle_ms=max_cycle_ms,
                 max_predicted_acceleration_difference=max_prediction_error,
@@ -79,4 +87,5 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--csv", dest="csv_path", type=Path)
     parser.add_argument("--disturbance", type=float, default=.2)
+    parser.add_argument("--backend", choices=("weighted", "robust", "priority"), default="weighted")
     print(json.dumps(run(**vars(parser.parse_args())), indent=2, allow_nan=False))

@@ -208,3 +208,44 @@ def test_clock_roundoff_allowance_cannot_advance_replan_by_half_a_period():
     update = runtime.update(at(origin + .05), [0], tick)
     assert update.success and update.reason == "reused"
     assert runtime.update(at(origin + .1), [0], tick).reason == "periodic"
+
+
+def test_trajectory_reuses_plan_until_period_or_reference_replacement():
+    from wholebodyx import FeedforwardJointMPC, JointTrajectory
+
+    visits = []
+
+    def goal(stamp):
+        visits.append(stamp)
+        return [.1*stamp]
+
+    planner = FeedforwardJointMPC(bounds(), horizon=3)
+    runtime = MPCReferenceManager(planner, bounds())
+    path = JointTrajectory(goal)
+    assert runtime.update(at(0), path, .02).reason == "initial"
+    assert runtime.update(at(.02, .002), path, .02).reason == "reused"
+    np.testing.assert_allclose(visits, [0., .1, .2, .3])
+    assert runtime.update(at(.1, .01), path, .02).reason == "periodic"
+    replacement = JointTrajectory(goal)
+    assert runtime.update(at(.12, .012), replacement, .02).reason == "goal_changed"
+    assert runtime.update(at(.14, .014), [.4], .02).reason == "goal_changed"
+    assert runtime.update(at(.16, .016), path, .02).reason == "goal_changed"
+    assert runtime.update(at(.08), path, .02).reason == "clock_rollback"
+    assert runtime.plan is None
+    runtime.reset()
+    assert runtime.update(at(.08), path, .02).reason == "initial"
+
+
+def test_trajectory_refresh_failure_drops_previous_plan_and_can_retry():
+    from wholebodyx import JointTrajectory, SmoothJointMPC
+
+    runtime = MPCReferenceManager(SmoothJointMPC(bounds()), bounds())
+    assert runtime.update(at(0), [.2], .02).success
+    bad = JointTrajectory(lambda stamp: [np.nan])
+    result = runtime.update(at(.02), bad, .02)
+    assert not result.success and result.reason == "goal_changed"
+    assert runtime.plan is None and result.solver.status == "error"
+    assert runtime.update(at(.02), JointTrajectory(lambda t: [.2]), .02).replanned
+    runtime = MPCReferenceManager(HoldPlanner(), bounds())
+    result = runtime.update(at(0), bad, .02)
+    assert not result.success and "preview" in result.solver.detail

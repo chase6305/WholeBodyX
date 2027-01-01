@@ -2,12 +2,13 @@
 
 from dataclasses import dataclass
 from math import isfinite, ulp
+from typing import Callable
 from weakref import ref
 
 import numpy as np
 from scipy import sparse
 
-from .qp import OSQPSolver, QPResult, _OSQP_SOLVE, _immutable, _validated_qp_solution
+from .qp import OSQPSolver, QPResult, _OSQP_SOLVE, _immutable, _real_qp_array, _validated_qp_solution
 from .sparse_qp import _SparseFixedQP, _sparse_template_bytes
 from .types import JointLimits, array, positive
 
@@ -81,13 +82,10 @@ def _joint_plan_violation(limits, positions, velocities, initial_velocity, dt):
 
 
 @dataclass(frozen=True)
-class _MPCSettings:
+class _JointGrid:
     limits: JointLimits
     horizon: int
     dt: float
-    tracking_weight: float
-    control_weight: float
-    terminal_weight: float
 
     def __post_init__(self):
         if (
@@ -97,8 +95,7 @@ class _MPCSettings:
         ):
             raise ValueError("horizon must be a positive integer")
         object.__setattr__(self, "horizon", int(self.horizon))
-        for name in ("dt", "tracking_weight", "control_weight", "terminal_weight"):
-            object.__setattr__(self, name, positive(getattr(self, name), name))
+        object.__setattr__(self, "dt", positive(self.dt, "dt"))
         limits = JointLimits(
             self.limits.lower, self.limits.upper, self.limits.velocity, self.limits.acceleration
         )
@@ -107,6 +104,81 @@ class _MPCSettings:
                 object.__setattr__(limits, name, _immutable(getattr(limits, name)))
         object.__setattr__(self, "limits", limits)
         _time_window(0.0, self.dt, self.horizon)
+
+
+@dataclass(frozen=True)
+class _MPCSettings(_JointGrid):
+    tracking_weight: float
+    control_weight: float
+    terminal_weight: float
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in ("tracking_weight", "control_weight", "terminal_weight"):
+            object.__setattr__(self, name, positive(getattr(self, name), name))
+
+
+@dataclass(frozen=True, eq=False)
+class JointTrajectory:
+    """A time-indexed joint position reference for preview planning.
+
+    Keep the same instance while following one trajectory. A new instance
+    requests an immediate replan, even when the function object is reused.
+    The sampler receives absolute state time, in seconds.
+    """
+
+    position_at: Callable[[float], np.ndarray]
+
+    def __post_init__(self):
+        if not callable(self.position_at):
+            raise TypeError("position_at must be callable")
+
+    def sample(self, stamp):
+        if not isfinite(stamp) or stamp < 0:
+            raise ValueError("invalid trajectory stamp")
+        return _real_qp_array(self.position_at(float(stamp)), 1, "trajectory position")
+
+
+@dataclass(frozen=True, eq=False)
+class FrameTrajectory:
+    """Time-indexed (points, 3) targets for a synchronous frame planner.
+
+    Sample times are absolute seconds. Reuse an instance to stay on the
+    same path, or replace it to trigger immediate replanning.
+    """
+
+    position_at: Callable[[float], np.ndarray]
+
+    def __post_init__(self):
+        if not callable(self.position_at):
+            raise TypeError("position_at must be callable")
+
+    def sample(self, stamp):
+        if not isfinite(stamp) or stamp < 0:
+            raise ValueError("invalid trajectory stamp")
+        points = _real_qp_array(self.position_at(float(stamp)), 2, "trajectory points")
+        if not len(points) or points.shape[1] != 3:
+            raise ValueError("expected one 3-D position per point")
+        return points
+
+
+def _preview_positions(state, targets, dt, horizon, *, include_current):
+    """Snapshot a numeric preview, sampling callbacks only in the owner."""
+    _time_window(state.stamp, dt, horizon)
+    if isinstance(targets, JointTrajectory):
+        start = 0 if include_current else 1
+        knots = np.empty((horizon + 1 - start, state.q.size))
+        for i in range(start, horizon + 1):
+            sample = targets.sample(state.stamp + i*dt)
+            if sample.shape != state.q.shape:
+                raise ValueError("trajectory and state dimensions differ")
+            knots[i - start] = sample
+        knots.setflags(write=False)
+        return knots
+    knots = _real_qp_array(targets, 2, "targets")
+    if len(knots) not in (horizon, horizon + 1) or knots.shape[1] != state.q.size:
+        raise ValueError("targets must contain every future position and optionally the current one")
+    return knots
 
 
 @dataclass(frozen=True)

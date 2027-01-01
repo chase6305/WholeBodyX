@@ -30,14 +30,24 @@ MPC + WBC 示例，支持原始网格浏览器显示、WBC 单独运行和 CSV �
 | 9 | [disturbance_recovery.py](python/disturbance_recovery.py) | 状态偏移、预测偏差检测、提前重规划 | 8 s；2.06 s、4.14 s 偏移后恢复 |
 | 10 | [custom_backends.py](python/custom_backends.py) | 独立注册 WBC/MPC 工厂，共用运行器与 GUI | 8 s；使用自定义参数，检查两次偏移恢复 |
 | 11 | [joint_order_adapter.py](python/joint_order_adapter.py) | 模型、WBC、MPC 使用不同关节排列 | 8 s；逐步比较转换前后的关节/末端轨迹和恢复事件 |
-| 12 | [process_mpc_wbc.py](python/process_mpc_wbc.py) | 独立进程 MPC、未来状态预测、显式种子与 WBC 接续 | 按墙钟运行 6 s；规划与控制分别计时并回收 worker |
+| 12 | [process_mpc_wbc.py](python/process_mpc_wbc.py) | 独立进程 MPC、未来状态预测、显式种子与 WBC 接续，`--preview` 跟踪已知轨迹 | 按墙钟运行 6 s；规划与控制分别计时并回收 worker |
+| 13 | [control_strategies.py](python/control_strategies.py) | 冲突任务与未来位置预览 | 对照七种 WBC 和五组 MPC 配置的误差、速度变化和决策数 |
+| 14 | [relative_velocity.py](python/relative_velocity.py) | 双手相对速度的硬约束 | 对比软任务、速度区间和等式对相对位置及中点跟踪的影响 |
+| 15 | [tube_tracking.py](python/tube_tracking.py) | 管束 MPC 与 WBC 协同 | 每步加入有界位置偏移，对照规划完成率、镜像误差与到达时间 |
+| 16 | [sampled_navigation.py](python/sampled_navigation.py) | 双轴滑台的静态障碍绕行 | 对照制动 WBC、CEM 和 MPPI，支持 `--scene center/slalom/offset` 和离线 HTML 回放 |
+| 17 | [timed_waypoints.py](python/timed_waypoints.py) | 指定双臂经过姿态和到达时刻 | 在相同的逐步扰动下对照[误差上界、镜像误差与末速](../docs/timed_waypoints.md)，支持 Python 和 C++ |
 
 第 4–6、9 个示例支持 `--viewer`、`--steps`、`--csv`、`--backend`、`--mpc-backend`。
 `--steps` 和 `--csv` 用于无界面运行。其他示例的参数以各自 `--help` 为准。
-返回值为 JSON；求解失败会中止并以非零退出码退出。限位示例中的预期不可行状态属于正常验收流程。
+返回值为 JSON；求解失败会中止并以非零退出码退出。限位示例和管束对照组中的预期不可行状态属于正常验收流程。
 
 ```bash
 uv run python examples/python/task_weight_tradeoff.py
+uv run python examples/python/control_strategies.py
+uv run python examples/python/relative_velocity.py
+uv run python examples/python/tube_tracking.py
+uv run python examples/python/timed_waypoints.py
+uv run python examples/python/sampled_navigation.py --scene slalom --html /tmp/slalom.html
 uv run python examples/python/joint_limit_handling.py
 uv run python examples/python/cartesian_circle.py --csv /tmp/wholebodyx-circle.csv
 uv run python examples/python/dual_arm_coordination.py --csv /tmp/wholebodyx-coordination.csv
@@ -92,6 +102,7 @@ PYTHONPATH=build/native uv run --extra viz python -m wholebodyx.visualization \
   --scenario mpc_retargeting --backend python --mpc-backend native
 ```
 
+各类 WBC、轨迹预览和采样 MPC 的选择和验收方法见[策略对照](../docs/control_strategies.md)。
 MPC 菜单和上述命令也接受 `--mpc-backend sparse` 与 `--mpc-backend native-sparse`。
 后者使用新 C++ 稀疏规划器，需要重建原生扩展；WBC 后端仍单独选择。
 不同预测规模的测量见 [性能说明](../docs/performance.md)，
@@ -180,12 +191,18 @@ uv run --extra urdf python examples/python/urdf_tracking.py --mpc --mpc-backend 
 
 ```bash
 uv run --extra urdf python examples/python/torque_control.py --csv /tmp/torque.csv
+uv run --extra urdf python examples/python/torque_control.py --backend robust
+uv run --extra urdf python examples/python/torque_control.py --backend priority
+uv run --extra urdf python scripts/compare_contact_wbc.py --reference mpc --posture-radius .35 --html /tmp/h1-contact.html
 ```
 
 使用 [standing_robot.urdf](models/standing_robot.urdf) 的惯性数据，经 `TorqueControlLoop`
 下发力矩到独立正向动力学后端，施加短时关节外力矩并观察恢复。无需相邻 H1 资产。
 接触为预先固定的刚性接触，不模拟脱离、冲击或滑动；接口与边界见
 [执行组件](../docs/execution.md)。
+
+最后一条命令使用仓库内的 H1 测试模型，在同一侧移和外力下比较四种控制器，并生成可在浏览器打开的离线回放。
+[固定接触 WBC 对照](../docs/contact_priorities.md) 给出了跟踪精度、峰值力矩和关节偏移的取舍。
 
 ## 后续示例设计
 

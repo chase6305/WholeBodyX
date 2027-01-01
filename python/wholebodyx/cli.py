@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import sys
 
+from .backends import BackendRegistry
 from .experiments import SCENARIOS
 
 
 def _control_arguments(parser):
-    parser.add_argument("--backend", choices=("python", "native"), default="python", help="WBC backend")
-    parser.add_argument("--mpc-backend", choices=("python", "native", "sparse", "native-sparse"))
+    registry = BackendRegistry()
+    parser.add_argument("--backend", choices=registry.names("controller"), default="python", help="WBC backend")
+    parser.add_argument("--mpc-backend", choices=registry.names("planner"))
     parser.add_argument("--mode", choices=("WBC", "MPC + WBC"), help="tracking defaults to MPC + WBC")
 
 
@@ -29,8 +31,10 @@ def main(argv=None):
     _control_arguments(viewer_parser)
     viewer_parser.add_argument("--host", default="127.0.0.1")
     viewer_parser.add_argument("--port", type=int, default=8080)
-    doctor_parser = commands.add_parser("doctor", help="Check optional imports and both control implementations")
-    doctor_parser.add_argument("--require", nargs="+", choices=("native", "sparse", "native-sparse", "urdf", "viz"), default=[])
+    doctor_parser = commands.add_parser("doctor", help="Check optional imports and built-in control implementations")
+    registry = BackendRegistry()
+    backends = dict.fromkeys(registry.names("controller") + registry.names("planner"))
+    doctor_parser.add_argument("--require", nargs="+", choices=(*backends, "urdf", "viz"), default=[])
     args = parser.parse_args(argv)
     try:
         if args.command == "list":
