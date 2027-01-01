@@ -2578,6 +2578,7 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     monkeypatch.setattr(sys, "argv", [
         str(script), "--steps", "4", "--reference", "mpc",
         "--forward-amplitude", ".015", "--com-tracking-axes", "50", "48", "48",
+        "--joint-speed-damping", ".45", "8",
         "--com-kalman-axes", ".18", ".25", ".41", "--com-bias-limit", ".2",
         "--position-feedback-ramp", ".00275", "--position-feedback-curve", "quadratic",
         "--com-axis-radii", ".00398", ".00398", ".00395",
@@ -2593,6 +2594,8 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     assert all(r["position_feedback_curve"] == "quadratic" for r in rows)
     assert all(r["forward_amplitude_m"] == .015 for r in rows)
     assert "com_kalman_alpha" not in rows[0] and "com_tracking_rate_per_s" not in rows[0]
+    assert "joint_speed_damping" not in rows[0]
+    assert all(r["joint_speed_damping"] == [.45, 8.] for r in rows[1:])
     assert all(r["com_kalman_alpha"] == [.18, .25, .41] for r in rows[1:])
     assert all(r["com_tracking_rate_per_s"] == [50, 48, 48] for r in rows[1:])
     assert "joint_step_weights" not in rows[0]
@@ -2974,6 +2977,83 @@ def test_response_sweep_preserves_matching_inputs_and_schedule(mode, offset, fix
         assert c["joint_velocity_error"] == .018
         assert c["encoder_filter"] is c["tracking_schedule"].stream
         np.testing.assert_array_equal(c["tracking_schedule"].nominal, c["com_tracking_rate"])
+        for key in ("joint_velocity_noise", "joint_position_noise", "push"):
+            np.testing.assert_array_equal(c[key], calls[0][key])
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_joint_speed_damping_only_changes_posture_gradient(stance, kind):
+    robot, initial = stance
+    options = dict(com_radius=.004) if kind is TubeContactWBC else {}
+    plain = kind(robot, initial, **options)
+    setting = np.array([.75, 6.])
+    damped = kind(robot, initial, joint_speed_damping=setting, **options)
+    setting[:] = 0.
+    damped.reset()
+    assert damped.joint_speed_damping == (.75, 6.)
+    velocity = initial.v.copy()
+    velocity[-6:] = [1., -.75, .5, -1.25, .75, 0.]
+    state = DynamicsState(initial.q, velocity)
+    goal = robot.terms(state).com
+    before = plain.formulate(state, goal).problem
+    after = damped.formulate(state, goal).problem
+    delta = np.zeros_like(before.gradient)
+    delta[robot.nv-6:robot.nv] = [1.5, 0., 0., -3., 0., 0.]
+    np.testing.assert_allclose(after.gradient-before.gradient, delta, atol=1.e-12)
+    for field in ("hessian", "constraint", "lower", "upper"):
+        np.testing.assert_array_equal(getattr(after, field), getattr(before, field))
+
+
+def test_joint_speed_damping_validation(stance):
+    for bad in (1., [1.], [.1, 1., 2.], [-.1, 1.], [0., 0.], [1., -1.],
+                [np.inf, 1.], [.4, np.nan], ["0", "1"], [True, True]):
+        with pytest.raises(ValueError, match="joint_speed_damping"):
+            RobustContactWBC(*stance, joint_speed_damping=bad)
+    assert RobustContactWBC(*stance, joint_speed_damping=(0, 1)).joint_speed_damping == (0., 1.)
+
+
+def test_joint_speed_telemetry_uses_accepted_plant_states(stance, monkeypatch):
+    import compare_contact_wbc as study
+    velocities, frames = [], []
+    advance = study.FixedContactSimulator.write
+
+    def record(self, *args, **kwargs):
+        result = advance(self, *args, **kwargs)
+        velocities.append(self.read().v[6:].copy())
+        return result
+
+    monkeypatch.setattr(study.FixedContactSimulator, "write", record)
+    row = study.trial("tube", steps=60, joint_speed_damping=(.001, 10.), frames=frames)
+    speed = np.abs(velocities)
+    i, j = np.unravel_index(speed.argmax(), speed.shape)
+    assert row["joint_speed_damping"] == [.001, 10.]
+    assert row["peak_joint_speed_rad_s"] == speed.max()
+    assert row["rms_joint_speed_rad_s"] == pytest.approx(np.sqrt(np.mean(speed**2)))
+    assert row["fastest_joint"] == row["joint_names"][j]
+    assert row["peak_steps"]["jointSpeed"] == i+1
+    assert frames[i+1]["jointSpeedJoint"] == j
+    assert frames[i+1]["jointSpeed"] == pytest.approx(speed.max(), abs=5.1e-9)
+
+
+@pytest.mark.parametrize("mode,offset", [("speed_random", 4608), ("speed_validation", 4704),
+                                         ("speed_holdout", 4800)])
+def test_speed_sweep_preserves_disturbances_and_damping(mode, offset, monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    reports = list(study.compare(14, recovery=mode, cycles=2))
+    if mode == "speed_holdout":
+        assert [r["profile"] for r in reports] == ["kf18", "kf45", "r30", "d30"]
+        assert [c["position_feedback_ramp"] for c in calls] == [.0026]*2+[.003]*2
+        assert [c["joint_speed_damping"] for c in calls] == [None, (.45, 8.)]*2
+    else:
+        assert [c["joint_speed_damping"] for c in calls] == [None]*2+[(.8, 10.)]*2+[(.45, 8.)]*2
+    for r, c in zip(reports, calls):
+        assert r["case"] == offset+14
+        assert r["restart_spike_steps"] == reports[0]["restart_spike_steps"]
+        assert r["dropped_packets"] == 320
         for key in ("joint_velocity_noise", "joint_position_noise", "push"):
             np.testing.assert_array_equal(c[key], calls[0][key])
         np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)

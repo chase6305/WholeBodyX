@@ -253,7 +253,7 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const tubeAxis = {tubeX:0,tubeY:1,tubeZ:2};
-const unit = {errorX:"mm", errorY:"mm", errorZ:"mm", clearance:"mrad", pairSum:"N·m", pairDiff:"N·m", tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
+const unit = {jointSpeed:"rad/s", errorX:"mm", errorY:"mm", errorZ:"mm", clearance:"mrad", pairSum:"N·m", pairDiff:"N·m", tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
   angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹", residual:"mm", jump:"µm"};
 // Only recorded samples are available when a long replay is decimated.
 if (runs.some(run=>run.report.scheduled_ticks!=null)) {
@@ -278,7 +278,7 @@ if (runs.some(run=>run.report.scheduled_ticks!=null)) {
   for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
       ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","最低轴响应速率"],
       ["errorX","原始误差 X"],["errorY","原始误差 Y"],["errorZ","原始误差 Z"],
-      ["clearance","关节限位余量"],["pairSum","力矩变化和"],["pairDiff","力矩变化差"],
+      ["clearance","关节限位余量"],["jointSpeed","关节速度"],["pairSum","力矩变化和"],["pairDiff","力矩变化差"],
       ["tubeX","滤波质心 X"],["tubeY","滤波质心 Y"],["tubeZ","滤波质心 Z"],
       ["residual","规划前水平误差"],["jump","重规划位置修正"]]) {
     if (!runs.some(r=>r.report.peak_steps?.[field]!=null)) continue;

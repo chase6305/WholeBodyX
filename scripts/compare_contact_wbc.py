@@ -180,7 +180,7 @@ def _joint_values(names, default, overrides):
 def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, forward_amplitude=0., steps=1600,
           push=(0., 3., 0.), push_start=2., push_duration=.2, budget=(0., 5., 0.),
           posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
-          torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0.,
+          joint_speed_damping=None, torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0.,
           com_radius=.004, com_rate=8., com_bias_limit=None, com_bias_alpha=1.,
           com_observer_gain=None, com_kalman_alpha=None, com_tracking_rate=None, jerk_preview=False,
           contact_reserve=None, periodic_feedback=1., position_feedback_ramp=None,
@@ -337,7 +337,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, forward_a
         controller = kind(robot, demo.state, force_basis=basis, posture_radius=planning_radius,
                           joint_limit_margin=limit_margin,
                           posture_rate=posture_rate, posture_decay_rate=posture_decay_rate,
-                          joint_velocity_error=joint_velocity_error,
+                          joint_velocity_error=joint_velocity_error, joint_speed_damping=joint_speed_damping,
                           torque_step_limit=torque_step_limit,
                           torque_curvature_weight=torque_curvature_weight,
                           torque_step_weight=step_weights, torque_step_pairs=step_pairs,
@@ -434,6 +434,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, forward_a
         results["projection_start"] = controller.projection_start
     if jerk_preview:
         results["jerk_preview"] = True
+    if backend != "weighted" and joint_speed_damping is not None:
+        results["joint_speed_damping"] = list(controller.joint_speed_damping)
     if backend != "weighted" and com_tracking_rate is not None:
         results["com_tracking_rate_per_s"] = np.asarray(controller.com_tracking_rate).tolist()
     if backend != "weighted" and com_kalman_alpha is not None:
@@ -468,6 +470,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, forward_a
     joint_low = robot.model.lowerPositionLimit[7:]
     joint_high = robot.model.upperPositionLimit[7:]
     min_clearance = np.inf
+    peak_speed, speed_squared = -1., 0.
     trace_packets = frames is not None and hasattr(encoder_filter, "age_steps")
     max_age = max_reserve = -1.
     packet_data = {}
@@ -515,6 +518,16 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, forward_a
             ) if value > high or plant.steps == 1]
             # Check accepted plant states, independent of the planner's
             # optional inset, measured angles and nominal posture band.
+            joint_speed = np.abs(state.v[6:])
+            fastest = int(joint_speed.argmax())
+            speed = float(joint_speed[fastest])
+            speed_squared += float(joint_speed @ joint_speed)
+            if speed > peak_speed:
+                peak_speed = speed
+                results["fastest_joint"] = joint_names[fastest]
+                peaks.append("jointSpeed")
+            if frames is not None:
+                packet_data.update(jointSpeed=round(speed, 8), jointSpeedJoint=fastest)
             distance = np.minimum(state.q[7:]-joint_low, joint_high-state.q[7:])
             closest = int(distance.argmin())
             clearance = float(distance[closest])
@@ -709,6 +722,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, forward_a
                        com_rms_mm=1000.*np.sqrt(squared/plant.steps), com_peak_mm=1000.*peak_error,
                        peak_steps=peak_steps,
                        reference_axis_peak_mm=(1000.*peak_reference).tolist(),
+                       peak_joint_speed_rad_s=peak_speed,
+                       rms_joint_speed_rad_s=float(np.sqrt(speed_squared/(robot.na*plant.steps))),
                        peak_torque_Nm=torque, peak_joint_change_rad=motion,
                        max_forward_cone_violation=contact, max_wbc_residual=violation)
     return results
@@ -743,6 +758,8 @@ if __name__ == "__main__":
                         help="absolute world-axis force bounds in N for all except weighted")
     parser.add_argument("--joint-limit-margin", dest="joint_limit_margins", nargs=2, action="append",
                         metavar=("JOINT", "RAD"), help="inset both model position limits by joint, repeatable")
+    parser.add_argument("--joint-speed-damping", type=float, nargs=2, metavar=("THRESHOLD", "GAIN"),
+                        help="extra soft damping above a joint speed in rad/s, gain in 1/s")
     parser.add_argument("--posture-radius", type=float,
                         help="maximum joint change in rad for all except weighted")
     parser.add_argument("--posture-rate", type=float,

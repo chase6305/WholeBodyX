@@ -508,7 +508,7 @@ class ContactWBC:
             state, dt, terms, constraint, lower, upper,
             (target_com, target_velocity, target_acceleration), (v_min, v_max),
         )
-        self._contact_objective(hessian, gradient)
+        self._contact_objective(state, hessian, gradient)
         problem = QuadraticProgram(hessian, gradient, constraint, lower, upper)
         if np.any(problem.lower > problem.upper):
             raise RuntimeError("dynamics WBC has inconsistent state/limit bounds")
@@ -529,7 +529,7 @@ class ContactWBC:
         """Adjust the nominal task only, preserving the physical reference for hard bounds."""
         return target
 
-    def _contact_objective(self, hessian, gradient):
+    def _contact_objective(self, state, hessian, gradient):
         """Let specialized controllers add costs before freezing the QP."""
 
     def _contact_constraints(self, state, dt, terms, constraint, lower, upper, reference, velocity_bounds):

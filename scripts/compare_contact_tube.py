@@ -55,6 +55,7 @@ class Profile:
     feedback_curve: str = "linear"
     innovation_cap: float | None = None
     resume_delay: int = 0
+    joint_speed_damping: tuple[float, float] | None = None
     kalman_alpha: float | tuple[float, float, float] = .41
 
 
@@ -323,7 +324,25 @@ RESPONSE_PROFILES = {
     "x32": replace(_XYZ280, tracking_rate=(32., 48., 48.)),
     "x50": replace(_XYZ280, tracking_rate=(50., 48., 48.)),
 }
+SPEED_PROFILES = {
+    "kf18": RESPONSE_PROFILES["kf18"],
+    "xyz280": _XYZ280,
+    "kf80": replace(RESPONSE_PROFILES["kf18"], joint_speed_damping=(.8, 10.)),
+    "xyz80": replace(_XYZ280, joint_speed_damping=(.8, 10.)),
+    "kf45": replace(RESPONSE_PROFILES["kf18"], joint_speed_damping=(.45, 8.)),
+    "xyz45": replace(_XYZ280, joint_speed_damping=(.45, 8.)),
+}
+# Separate the effects of damping and the MPC feedback distance.
+SPEED_HOLDOUT = {
+    "kf18": SPEED_PROFILES["kf18"],
+    "kf45": SPEED_PROFILES["kf45"],
+    "r30": replace(SPEED_PROFILES["kf18"], feedback_ramp=.003),
+    "d30": replace(SPEED_PROFILES["kf45"], feedback_ramp=.003),
+}
 RECOVERY_PROFILES = {
+    "speed_holdout": SPEED_HOLDOUT,
+    "speed_random": SPEED_PROFILES,
+    "speed_validation": SPEED_PROFILES,
     "response_random": RESPONSE_PROFILES,
     "response_check": RESPONSE_PROFILES,
     "response_validation": RESPONSE_PROFILES,
@@ -357,6 +376,9 @@ RECOVERY_SEEDS = {
     "response_random": (45, 231481, 844817),
     "response_check": (46, 682219, 908821),
     "response_validation": (47, 452731, 117701),
+    "speed_random": (48, 513719, 717229),
+    "speed_validation": (49, 634781, 631249),
+    "speed_holdout": (50, 931747, 314573),
     "limit_validation": (44, 326203, 877397),
     "limit_check": (43, 227377, 653281),
     "limit_random": (42, 765229, 302723),
@@ -532,6 +554,10 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             profiles = {**profiles, **AXIS_PROFILES, **PAIR_PROFILES}
         if selected is not None and (profiles is PAIR_PROFILES or profiles is LIMIT_PROFILES or recovery == "axis_check"):
             profiles = {**profiles, **LIMIT_PROFILES, **RESPONSE_PROFILES}
+        if selected is not None and recovery in ("axis_check", "response_validation"):
+            profiles = {**profiles, **SPEED_PROFILES, **SPEED_HOLDOUT,
+                        "x50d": replace(RESPONSE_PROFILES["x50"], joint_speed_damping=(.8, 10.)),
+                        "bias60d": replace(_BIAS60, joint_speed_damping=(.8, 10.))}
         sensors, study = 100, "recovery_"+recovery
         jitter, loss_block = True, None if recovery == "jitter" else 160
     elif outage is not None:
@@ -617,7 +643,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         start_step = (240, 960)[index//4 % 2]
     restart_spike = recovery in ("restart", "reserve_random", "axis_random", "pair_random", "pair_holdout",
                                  "pair_validation", "limit_random", "limit_validation",
-                                 "response_random", "response_validation") or phased
+                                 "response_random", "response_validation",
+                                 "speed_random", "speed_validation", "speed_holdout") or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -688,7 +715,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             com_tracking_rate=config.tracking_rate,
             com_kalman_alpha=config.kalman_alpha, com_bias_limit=.2, posture_radius=config.posture_radius,
             posture_rate=8., reserve_schedule=reserve_schedule, joint_radii=config.joint_radii,
-            joint_limit_margins=config.joint_limit_margins,
+            joint_limit_margins=config.joint_limit_margins, joint_speed_damping=config.joint_speed_damping,
             propagate_after=config.propagate_after, stabilization_rate=config.stabilization_rate,
             tracking_schedule=tracking_schedule, resume_delay=config.resume_delay,
             joint_rates=config.joint_rates, com_radius=config.radius, com_rate=8., budget=[1., 5., 3.],

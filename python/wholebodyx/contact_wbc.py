@@ -470,6 +470,10 @@ class RobustContactWBC(ContactWBC):
     joint_velocity_error bounds the absolute velocity measurement error
     per actuator in rad/s for joint motion constraints only. Dynamics,
     contact reactions and task feedback still use the measured state.
+    joint_speed_damping optionally specifies (threshold in rad/s, gain
+    in 1/s). Add damping to the soft posture task only for the part of
+    each measured joint velocity outside [-threshold, threshold].
+    This does not tighten the velocity bounds or guarantee a peak speed.
     torque_step_limit bounds each actuator's change in N m per command.
     torque_step_weight penalizes squared changes in the weighted objective.
     Optional torque_step_pairs contains disjoint (i, j, rho) triples in
@@ -509,7 +513,7 @@ class RobustContactWBC(ContactWBC):
                  posture_radius=None, posture_rate=None,
                  posture_decay_rate=None, joint_velocity_error=None, joint_limit_margin=None,
                  torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
-                 torque_step_pairs=(),
+                 torque_step_pairs=(), joint_speed_damping=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
                  projection_solver="python"):
@@ -533,6 +537,13 @@ class RobustContactWBC(ContactWBC):
                     or np.any(initial.q[7:] > model.upperPositionLimit[7:]-margin)):
                 raise ValueError("joint_limit_margin must be finite and leave room for the initial pose")
             self._joint_limit_margin = margin
+        self._joint_speed_damping = None
+        if joint_speed_damping is not None:
+            values = np.asarray(joint_speed_damping)
+            if (values.shape != (2,) or values.dtype.kind not in "iuf"
+                    or not np.isfinite(values).all() or values[0] < 0. or values[1] <= 0.):
+                raise ValueError("joint_speed_damping requires a nonnegative threshold and positive gain")
+            self._joint_speed_damping = tuple(map(float, values))
         self._posture_gains = _GainCache("posture_rate")
         self._tracking_gains = _GainCache("com_tracking_rate")
         self._posture_rate = (None if posture_rate is None else
@@ -609,6 +620,7 @@ class RobustContactWBC(ContactWBC):
     torque_step_weight = property(lambda self: self._torque_step_weight)
     torque_curvature_weight = property(lambda self: self._torque_curvature_weight)
     force_basis = property(lambda self: self._force_basis)
+    joint_speed_damping = property(lambda self: self._joint_speed_damping)
     joint_limit_margin = property(lambda self: self._joint_limit_margin)
     posture_radius = property(lambda self: self._posture_radius)
     joint_velocity_error = property(lambda self: self._joint_velocity_error)
@@ -687,7 +699,12 @@ class RobustContactWBC(ContactWBC):
         error = self._joint_velocity_error
         return (v, v) if error is None else (v-error, v+error)
 
-    def _contact_objective(self, hessian, gradient):
+    def _contact_objective(self, state, hessian, gradient):
+        if self.joint_speed_damping is not None:
+            threshold, gain = self.joint_speed_damping
+            velocity = state.v[6:]
+            with np.errstate(over="raise", invalid="raise"):
+                gradient[6:self.robot.nv] += gain*(velocity-np.clip(velocity, -threshold, threshold))
         indices = self._step_indices
         if self._last_torque is not None and indices is not None:
             with np.errstate(over="raise", invalid="raise"):
@@ -882,13 +899,13 @@ class TubeContactWBC(RobustContactWBC):
                  force_basis=None, posture_radius=None, posture_rate=None,
                  posture_decay_rate=None, joint_velocity_error=None, joint_limit_margin=None,
                  torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0., initial_torque=None,
-                 torque_step_pairs=(),
+                 torque_step_pairs=(), joint_speed_damping=None,
                  com_bias_limit=None, com_bias_alpha=1., com_observer_gain=None,
                  com_tracking_rate=None, com_kalman_alpha=None, projection_start="active",
                  projection_solver="python", com_reference_alpha=1., com_reference_kernel=None):
         super().__init__(dynamics, initial, friction, force_basis=force_basis,
                          posture_radius=posture_radius, posture_rate=posture_rate,
-                         joint_limit_margin=joint_limit_margin,
+                         joint_limit_margin=joint_limit_margin, joint_speed_damping=joint_speed_damping,
                          posture_decay_rate=posture_decay_rate, joint_velocity_error=joint_velocity_error,
                          torque_step_limit=torque_step_limit, torque_step_weight=torque_step_weight,
                          torque_curvature_weight=torque_curvature_weight, torque_step_pairs=torque_step_pairs,

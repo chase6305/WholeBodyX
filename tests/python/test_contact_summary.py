@@ -187,3 +187,13 @@ def test_axis_means_pair_complete_matches_only_and_reject_different_paths():
         summarize([x, dict(y, com_axis_rms_mm=[.1])], "x", "y")
     del y["com_axis_rms_mm"]
     assert summarize([x, y], "x", "y")["paired_com_axes_mm"] == {}
+
+
+def test_joint_speeds_only_compare_complete_pairs_with_telemetry():
+    rows = [sample("a", 1, peak_joint_speed_rad_s=2., rms_joint_speed_rad_s=.1),
+            sample("b", 1, peak_joint_speed_rad_s=1.5, rms_joint_speed_rad_s=.08)]
+    means = summarize(rows, "a", "b")["paired_means"]
+    assert means["peak_joint_speed_rad_s"]["change_percent"] == -25.
+    assert means["rms_joint_speed_rad_s"]["change_percent"] == pytest.approx(-20.)
+    rows.extend([sample("a", 2), sample("b", 2)])
+    assert "peak_joint_speed_rad_s" not in summarize(rows, "a", "b")["paired_means"]
