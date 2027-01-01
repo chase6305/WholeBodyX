@@ -177,7 +177,7 @@ def _joint_values(names, default, overrides):
     return values
 
 
-def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=1600,
+def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, forward_amplitude=0., steps=1600,
           push=(0., 3., 0.), push_start=2., push_duration=.2, budget=(0., 5., 0.),
           posture_radius=None, posture_rate=None, joint_rates=(), joint_velocity_error=None,
           torque_step_limit=None, torque_step_weight=0., torque_curvature_weight=0.,
@@ -252,7 +252,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if stop > period:
         raise ValueError("push_start and push_duration must fit within the motion period")
 
-    demo = DynamicsDemo(urdf, amplitude=amplitude, controller="mpc" if reference == "mpc" else "wbc")
+    demo = DynamicsDemo(urdf, amplitude=amplitude, forward_amplitude=forward_amplitude,
+                        controller="mpc" if reference == "mpc" else "wbc")
     robot, dt = demo.robot, demo.dt
     if demo.planner is not None:
         demo.reference_manager = CoMReferenceManager(
@@ -413,6 +414,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                    torque_step_limit_Nm=torque_step_limit if backend != "weighted" else None,
                    torque_step_weight=torque_step_weight if backend != "weighted" else None,
                    requested_steps=steps, status="completed")
+    if forward_amplitude:
+        results["forward_amplitude_m"] = float(forward_amplitude)
     if limit_margin is not None:
         results["joint_limit_margins_rad"] = {k: float(v) for k, v in joint_limit_margins}
     if backend != "weighted" and torque_curvature_weight:
@@ -432,9 +435,9 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
     if jerk_preview:
         results["jerk_preview"] = True
     if backend != "weighted" and com_tracking_rate is not None:
-        results["com_tracking_rate_per_s"] = controller.com_tracking_rate
+        results["com_tracking_rate_per_s"] = np.asarray(controller.com_tracking_rate).tolist()
     if backend != "weighted" and com_kalman_alpha is not None:
-        results["com_kalman_alpha"] = controller.com_kalman_alpha
+        results["com_kalman_alpha"] = np.asarray(controller.com_kalman_alpha).tolist()
     if backend != "weighted" and com_observer_gain is not None:
         results["com_observer_gain"] = controller.com_observer_gain
     if backend != "weighted" and joint_velocity_error is not None:
@@ -449,6 +452,7 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
         else:
             results["com_radius_m"] = float(com_radii)
     peak_error = squared = torque = contact = violation = motion = shift = 0.
+    axis_squared = np.zeros(3)
     cycle_squared = 0.
     cycle_rms = []
     last_torque = last_step = None
@@ -477,7 +481,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
             state = plant.read()
             terms = robot.terms(state)
             com = terms.com
-            error = float(np.linalg.norm(com-demo.target(state.stamp)))
+            # World-axis error against the original motion, independent
+            # of the local MPC reference used in the tube checks.
+            displacement = com-demo.target(state.stamp)
+            axis_squared += displacement*displacement
+            error = float(np.linalg.norm(displacement))
             local = requested.position + dt*(requested.velocity + .5*dt*requested.acceleration)
             peak_reference = np.maximum(peak_reference, np.abs(com-local))
             if backend == "tube":
@@ -517,6 +525,12 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 peaks.append("clearance")
             if frames is not None:
                 packet_data.update(clearance=round(clearance*1000., 8), clearanceJoint=closest)
+            if frames is not None:
+                for key, value in zip(("errorX", "errorY", "errorZ"), np.abs(displacement)):
+                    packet_data[key] = round(float(value)*1000., 8)
+                    if value > packet_peaks.get(key, -1.):
+                        peaks.append(key)
+                        packet_peaks[key] = value
             change = curvature = None
             if last_torque is not None:
                 step = result.command.torque-last_torque
@@ -553,7 +567,11 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 if resume_delay:
                     packet_data["waiting"] = driver.waiting
                 if tracking_schedule is not None:
-                    packet_data["tracking"] = controller.com_tracking_rate
+                    rate = controller.com_tracking_rate
+                    if isinstance(rate, np.ndarray):
+                        packet_data["trackingAxes"] = rate.tolist()
+                        rate = float(rate.min())
+                    packet_data["tracking"] = rate
                 # Sensor errors belong to the observation that produced
                 # this command. The posture is evaluated after the step.
                 for field, values, scale in (("angleError", driver.angle_error, 1e3),
@@ -687,7 +705,8 @@ def trial(backend, *, urdf=URDF, reference="analytic", amplitude=.035, steps=160
                 samples = {f["step"]: f for f in peak_frames.values()}
                 frames.extend(samples[i] for i in keep)
                 frames.sort(key=lambda f: f["step"])
-        results.update(com_rms_mm=1000.*np.sqrt(squared/plant.steps), com_peak_mm=1000.*peak_error,
+        results.update(com_axis_rms_mm=(1000.*np.sqrt(axis_squared/plant.steps)).tolist(),
+                       com_rms_mm=1000.*np.sqrt(squared/plant.steps), com_peak_mm=1000.*peak_error,
                        peak_steps=peak_steps,
                        reference_axis_peak_mm=(1000.*peak_reference).tolist(),
                        peak_torque_Nm=torque, peak_joint_change_rad=motion,
@@ -711,6 +730,8 @@ if __name__ == "__main__":
     parser.add_argument("--position-feedback-curve", choices=("linear", "quadratic", "smoothstep"), default="linear",
                         help="MPC position gain as a function of the capped error fraction")
     parser.add_argument("--steps", type=int, default=1600)
+    parser.add_argument("--forward-amplitude", type=float, default=0.,
+                        help="add a world X target in metres at twice the lateral frequency")
     parser.add_argument("--amplitude", type=float, default=.035)
     parser.add_argument("--push", nargs=3, type=float, default=(0., 3., 0.),
                         help="world force in N at the pelvis")
@@ -757,11 +778,16 @@ if __name__ == "__main__":
                         help="initialization for fallback contact projection, except weighted")
     parser.add_argument("--jerk-preview", action="store_true",
                         help="track interval-average reference jerk in the MPC cost")
-    parser.add_argument("--com-tracking-rate", type=float,
+    tracking = parser.add_mutually_exclusive_group()
+    tracking.add_argument("--com-tracking-axes", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                          help="nominal CoM response rates by world axis in 1/s, except weighted")
+    tracking.add_argument("--com-tracking-rate", type=float,
                         help="discrete nominal CoM response rate in 1/s, except weighted")
     observer = parser.add_mutually_exclusive_group()
     observer.add_argument("--com-kalman-alpha", type=float,
                           help="Kalman position gain in (0,1), requires --com-bias-limit and default alpha")
+    observer.add_argument("--com-kalman-axes", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                          help="independent Kalman position gains in world axes, requires --com-bias-limit")
     observer.add_argument("--com-observer-gain", type=float,
                         help="position observer in (0,1], requires --com-bias-limit and default alpha")
     parser.add_argument("--contact-reserve", type=float, help="shrink contact cones by a fraction in [0, .75]")
@@ -776,6 +802,12 @@ if __name__ == "__main__":
                         help="filtered CoM error contraction rate in 1/s for tube")
     parser.add_argument("--html", type=Path, help="write an offline comparison and pose replay")
     options = vars(parser.parse_args())
+    axis_rates = options.pop("com_tracking_axes")
+    if axis_rates is not None:
+        options["com_tracking_rate"] = axis_rates
+    axis_gains = options.pop("com_kalman_axes")
+    if axis_gains is not None:
+        options["com_kalman_alpha"] = axis_gains
     axis_radii = options.pop("com_axis_radii")
     if axis_radii is not None:
         options["com_radius"] = axis_radii

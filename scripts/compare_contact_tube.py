@@ -25,7 +25,7 @@ class Profile:
     reserve: float = .02
     radius: float | tuple[float, float, float] = .004
     velocity_error: float = .015
-    tracking_rate: float = 32.
+    tracking_rate: float | tuple[float, float, float] = 32.
     period: float = .1
     position_damping: float | None = None
     fusion: bool = False
@@ -55,6 +55,7 @@ class Profile:
     feedback_curve: str = "linear"
     innovation_cap: float | None = None
     resume_delay: int = 0
+    kalman_alpha: float | tuple[float, float, float] = .41
 
 
 PROFILES = {
@@ -311,7 +312,21 @@ LIMIT_PROFILES = {
     "s380": replace(_BIAS60, feedback_curve="smoothstep", feedback_ramp=.0038),
     "s420": replace(_BIAS60, feedback_curve="smoothstep", feedback_ramp=.0042),
 }
+# Separate the observer change, the MPC gain distance and the X response.
+_XYZ = replace(_BIAS60, kalman_alpha=(.18, .25, .41))
+_XYZ280 = replace(_XYZ, feedback_ramp=.0028)
+RESPONSE_PROFILES = {
+    "bias60": _BIAS60,
+    "kf18": replace(_BIAS60, kalman_alpha=.18),
+    "xyz": _XYZ,
+    "xyz280": _XYZ280,
+    "x32": replace(_XYZ280, tracking_rate=(32., 48., 48.)),
+    "x50": replace(_XYZ280, tracking_rate=(50., 48., 48.)),
+}
 RECOVERY_PROFILES = {
+    "response_random": RESPONSE_PROFILES,
+    "response_check": RESPONSE_PROFILES,
+    "response_validation": RESPONSE_PROFILES,
     "limit_random": LIMIT_PROFILES,
     "limit_check": LIMIT_PROFILES,
     "limit_validation": LIMIT_PROFILES,
@@ -339,6 +354,9 @@ RECOVERY_PROFILES = {
     "sensitivity": {f"model{k}": replace(_CARRY, stabilization_rate=float(k)) for k in (8, 10, 12)},
 }
 RECOVERY_SEEDS = {
+    "response_random": (45, 231481, 844817),
+    "response_check": (46, 682219, 908821),
+    "response_validation": (47, 452731, 117701),
     "limit_validation": (44, 326203, 877397),
     "limit_check": (43, 227377, 653281),
     "limit_random": (42, 765229, 302723),
@@ -483,7 +501,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             projection_solver="python", html=None, margins=False, fusion=None, transfer=False,
             delay=None, adaptive=False, delay_validation=False, spikes=False, multirate=False,
             lag_weights=None, curvature=False, jitter=False, drift=False, coordinated=None, window=False,
-            loss_block=None, outage=None, recovery=None, selected=None):
+            loss_block=None, outage=None, recovery=None, selected=None, forward_amplitude=0.):
     if type(cycles) is not int or not 1 <= cycles <= 12:
         raise ValueError("cycles must be an integer in [1, 12]")
     studies = (validation, clean, tracking, sensors is not None, margins, fusion is not None,
@@ -512,8 +530,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
         # extra trials to the default reserve studies.
         if selected is not None and (profiles is RESERVE_TIMING or profiles is AXIS_PROFILES):
             profiles = {**profiles, **AXIS_PROFILES, **PAIR_PROFILES}
-        if selected is not None and (profiles is PAIR_PROFILES or recovery == "axis_check"):
-            profiles = {**profiles, **LIMIT_PROFILES}
+        if selected is not None and (profiles is PAIR_PROFILES or profiles is LIMIT_PROFILES or recovery == "axis_check"):
+            profiles = {**profiles, **LIMIT_PROFILES, **RESPONSE_PROFILES}
         sensors, study = 100, "recovery_"+recovery
         jitter, loss_block = True, None if recovery == "jitter" else 160
     elif outage is not None:
@@ -581,6 +599,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             raise ValueError(f"select profiles from {', '.join(profiles)}")
         profiles = {k: v for k, v in profiles.items() if k in selected}
     options = scenario(index, seed=force_seed)
+    options["forward_amplitude"] = forward_amplitude
     velocity = options.pop("joint_velocity_noise")
     steps = len(velocity)*cycles
     schedule = None
@@ -590,14 +609,15 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
     phased = recovery in (
         "feedback_stress", "reacquire", "settle", "reserve_check", "cone_check",
         "reserve_timing", "reserve_validation", "reserve_guard", "axis_check", "axis_validation",
-        "axis_holdout", "pair_check", "limit_check",
+        "axis_holdout", "pair_check", "limit_check", "response_check",
     )
     if phased:
         # Counterbalance amplitude, force-direction family and push
         # duration at both phases over the complete 96-case block.
         start_step = (240, 960)[index//4 % 2]
     restart_spike = recovery in ("restart", "reserve_random", "axis_random", "pair_random", "pair_holdout",
-                                 "pair_validation", "limit_random", "limit_validation") or phased
+                                 "pair_validation", "limit_random", "limit_validation",
+                                 "response_random", "response_validation") or phased
     if loss_block is not None:
         schedule = fixed_loss_schedule(steps, 257461+index, loss_block, start_step=start_step)
     elif jitter:
@@ -658,7 +678,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             reserve_schedule = AgeReserve(encoder, ceiling=config.reserve_ceiling,
                                           start_age=config.reserve_start_age,
                                           ramp_steps=config.reserve_ramp_steps)
-        tracking_schedule = AgeTrackingRate(encoder) if config.age_tracking else None
+        tracking_schedule = AgeTrackingRate(encoder, config.tracking_rate) if config.age_tracking else None
         row = trial(
             "tube", **options, steps=steps, reference="mpc", periodic_feedback=feedback,
             replan_period=config.period, periodic_velocity_feedback=0., jerk_preview=True,
@@ -666,7 +686,7 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             early_replan_error=config.early_error, early_replan_mode=config.early_mode,
             min_replan_period=.01 if config.early_error is not None else None,
             com_tracking_rate=config.tracking_rate,
-            com_kalman_alpha=.41, com_bias_limit=.2, posture_radius=config.posture_radius,
+            com_kalman_alpha=config.kalman_alpha, com_bias_limit=.2, posture_radius=config.posture_radius,
             posture_rate=8., reserve_schedule=reserve_schedule, joint_radii=config.joint_radii,
             joint_limit_margins=config.joint_limit_margins,
             propagate_after=config.propagate_after, stabilization_rate=config.stabilization_rate,
@@ -780,6 +800,8 @@ if __name__ == "__main__":
                          help="compare a tighter velocity error allowance, tracking gains and MPC periods")
     dataset.add_argument("--clean", action="store_true", help="omit sensor noise and velocity fitting")
     parser.add_argument("--profile", action="append", help="run only this profile (repeatable)")
+    parser.add_argument("--forward-amplitude", type=float, default=0.,
+                        help="add an X target in metres at twice the lateral frequency")
     parser.add_argument("--cycles", type=int, choices=range(1, 13), default=1)
     parser.add_argument("--projection-solver", choices=("python", "native"), default="python")
     parser.add_argument("--html", type=Path, help="write a single scenario's offline replay")
@@ -795,6 +817,6 @@ if __name__ == "__main__":
                               multirate=args.multirate, lag_weights=args.lag_weights,
                               coordinated=args.coordinated, window=args.window,
                               loss_block=args.loss_block, outage=args.outage, recovery=args.recovery,
-                              selected=args.profile,
+                              selected=args.profile, forward_amplitude=args.forward_amplitude,
                               projection_solver=args.projection_solver, html=args.html):
             print(json.dumps(result, allow_nan=False), flush=True)

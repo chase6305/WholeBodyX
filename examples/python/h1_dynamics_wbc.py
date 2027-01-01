@@ -21,11 +21,18 @@ class DynamicsDemo:
     dt = .005
     duration = 8.
 
-    def __init__(self, urdf=DEFAULT_URDF, motion="shift", amplitude=.035, controller="wbc", push_force=0.):
+    def __init__(self, urdf=DEFAULT_URDF, motion="shift", amplitude=.035, controller="wbc", push_force=0.,
+                 *, forward_amplitude=0.):
         if motion not in ("stand", "shift"):
             raise ValueError("motion must be stand or shift")
         if not np.isfinite(amplitude) or not 0 <= amplitude <= .05:
             raise ValueError("amplitude must be between 0 and 0.05 metres")
+        forward = np.asarray(forward_amplitude)
+        if forward.ndim or forward.dtype.kind not in "iuf" or not 0. <= float(forward) <= .05:
+            raise ValueError("forward_amplitude must be between 0 and 0.05 metres")
+        if motion == "stand" and forward_amplitude:
+            raise ValueError("forward_amplitude requires shift motion")
+        self.forward_amplitude = float(forward)
         if controller not in ("wbc", "mpc"):
             raise ValueError("controller must be wbc or mpc")
         if not np.isfinite(push_force) or not 0 <= push_force <= 5:
@@ -68,10 +75,20 @@ class DynamicsDemo:
             self.planner = CoMPreviewMPC(support, self.initial_com[2])
             self.reference_manager = CoMReferenceManager(self.planner)
 
+    def _forward_motion(self, stamp):
+        """Sin-cubed X motion at twice the lateral frequency, scalar or vector time."""
+        omega = 4*np.pi/self.duration
+        sine, cosine = np.sin(omega*stamp), np.cos(omega*stamp)
+        amplitude = self.forward_amplitude
+        return (amplitude*sine**3, 3*amplitude*omega*sine**2*cosine,
+                3*amplitude*omega**2*(2*sine*cosine**2-sine**3))
+
     def target(self, stamp):
         target = self.initial_com.copy()
         if self.motion == "shift":
             target[1] += self.amplitude * np.sin(2 * np.pi * stamp / self.duration) ** 3
+        if self.forward_amplitude:
+            target[0] += self._forward_motion(stamp)[0]
         return target
 
     def target_derivatives(self, stamp):
@@ -81,6 +98,8 @@ class DynamicsDemo:
             sine, cosine = np.sin(omega * stamp), np.cos(omega * stamp)
             velocity[1] = 3 * self.amplitude * omega * sine**2 * cosine
             acceleration[1] = 3 * self.amplitude * omega**2 * (2 * sine * cosine**2 - sine**3)
+        if self.forward_amplitude:
+            _, velocity[0], acceleration[0] = self._forward_motion(stamp)
         return velocity, acceleration
 
     def trigger_push(self, force=3., duration=.2):
@@ -108,6 +127,8 @@ class DynamicsDemo:
                 omega = 2*np.pi/self.duration
                 sine, cosine = np.sin(omega*stamps), np.cos(omega*stamps)
                 accelerations[1:, 1] = 3*self.amplitude*omega**2*(2*sine*cosine**2-sine**3)
+            if self.forward_amplitude:
+                accelerations[1:, 0] = self._forward_motion(stamps)[2]
         return positions, velocities, np.diff(accelerations, axis=0)/self.planner.dt
 
     def _replan_com(self, terms, targets, target_velocities):
@@ -141,6 +162,9 @@ class DynamicsDemo:
             omega = 2 * np.pi / self.duration
             phase = omega * stamps
             velocity[:, 1] = 3 * self.amplitude * omega * np.sin(phase)**2 * np.cos(phase)
+        if self.forward_amplitude:
+            x, velocity[:, 0], _ = self._forward_motion(stamps)
+            position[:, 0] += x
         return position, velocity
 
     def step(self):
@@ -225,10 +249,11 @@ _DEFAULT_TARGET = DynamicsDemo.target
 _DEFAULT_DERIVATIVES = DynamicsDemo.target_derivatives
 
 
-def run(urdf=DEFAULT_URDF, motion="shift", amplitude=.035, steps=1600, csv_path=None, controller="wbc", push_force=0.):
+def run(urdf=DEFAULT_URDF, motion="shift", amplitude=.035, steps=1600, csv_path=None, controller="wbc",
+        push_force=0., *, forward_amplitude=0.):
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
         raise ValueError("steps must be a positive integer")
-    demo = DynamicsDemo(urdf, motion, amplitude, controller, push_force)
+    demo = DynamicsDemo(urdf, motion, amplitude, controller, push_force, forward_amplitude=forward_amplitude)
     stream = None
     com_min, com_max, min_force = float("inf"), -float("inf"), float("inf")
     max_torque = max_forward_error = max_forward_contact = max_com_error = solve_total = 0.
@@ -258,7 +283,7 @@ def run(urdf=DEFAULT_URDF, motion="shift", amplitude=.035, steps=1600, csv_path=
     finally:
         if stream is not None:
             stream.close()
-    return dict(motion=motion, periodic_push_force_n=push_force, floating_base=True, physics="prescribed_double_support_dynamics",
+    return dict(motion=motion, forward_amplitude_m=demo.forward_amplitude, periodic_push_force_n=push_force, floating_base=True, physics="prescribed_double_support_dynamics",
                 dynamic_mpc=controller == "mpc", mpc_model="fixed_height_com_zmp" if controller == "mpc" else None,
                 mpc_replans=row["mpc_replans"], solver_recoveries=row["solver_recoveries"], steps=steps, duration_s=row["time"],
                 mpc_continuity_fallbacks=row["mpc_continuity_fallbacks"],
@@ -274,10 +299,11 @@ def run(urdf=DEFAULT_URDF, motion="shift", amplitude=.035, steps=1600, csv_path=
                 max_forward_acceleration_error=max_forward_error)
 
 
-def view(urdf, motion, amplitude, host, port, autoplay=True, loop=True, controller="wbc", push_force=0.):
+def view(urdf, motion, amplitude, host, port, autoplay=True, loop=True, controller="wbc", push_force=0.,
+         *, forward_amplitude=0.):
     import trimesh
     import viser
-    demo = DynamicsDemo(urdf, motion, amplitude, controller, push_force)
+    demo = DynamicsDemo(urdf, motion, amplitude, controller, push_force, forward_amplitude=forward_amplitude)
     server = viser.ViserServer(host=host, port=port)
     try:
         server.scene.set_up_direction("+z")
@@ -429,6 +455,8 @@ if __name__ == "__main__":
     parser.add_argument("--controller", choices=("wbc", "mpc"), default="wbc")
     parser.add_argument("--motion", choices=("stand", "shift"), default="shift")
     parser.add_argument("--amplitude", type=float, default=.035, help="lateral CoM target amplitude in metres, 0–0.05")
+    parser.add_argument("--forward-amplitude", type=float, default=0.,
+                        help="add a world X target in metres at twice the lateral frequency")
     parser.add_argument("--steps", type=int, default=1600)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--viewer", action="store_true")
@@ -440,6 +468,8 @@ if __name__ == "__main__":
     if args.viewer:
         if args.csv is not None or args.steps != 1600:
             parser.error("--csv and --steps are headless-only")
-        view(args.urdf, args.motion, args.amplitude, args.host, args.port, args.autoplay, args.loop, args.controller, args.push_force)
+        view(args.urdf, args.motion, args.amplitude, args.host, args.port, args.autoplay, args.loop, args.controller,
+             args.push_force, forward_amplitude=args.forward_amplitude)
     else:
-        print(json.dumps(run(args.urdf, args.motion, args.amplitude, args.steps, args.csv, args.controller, args.push_force), indent=2))
+        print(json.dumps(run(args.urdf, args.motion, args.amplitude, args.steps, args.csv, args.controller,
+                             args.push_force, forward_amplitude=args.forward_amplitude), indent=2))

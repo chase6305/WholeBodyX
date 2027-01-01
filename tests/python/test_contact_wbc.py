@@ -1437,10 +1437,10 @@ def test_direct_com_measurement_matches_dynamics_and_owns_storage(stance):
             robot.com_state(state, bad)
 
 
-@pytest.mark.parametrize("motion", ["stand", "shift"])
-def test_vectorized_preview_tracks_scalar_derivatives_and_initial_acceleration(stance, motion):
+@pytest.mark.parametrize("motion,forward", [("stand", 0.), ("shift", 0.), ("shift", .015)])
+def test_vectorized_preview_tracks_scalar_derivatives_and_initial_acceleration(stance, motion, forward):
     from compare_contact_wbc import DynamicsDemo, URDF
-    demo = DynamicsDemo(URDF, motion=motion, amplitude=.049, controller="mpc")
+    demo = DynamicsDemo(URDF, motion=motion, amplitude=.049, controller="mpc", forward_amplitude=forward)
     stamps = 7.685+demo.planner.dt*np.arange(1, demo.planner.horizon+1)
     initial = np.array([.02, -.11, .04])
     positions, velocities, jerks = demo._preview_com_with_jerk(stamps, initial_acceleration=initial)
@@ -2577,6 +2577,8 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     script = Path(__file__).parents[2] / "scripts" / "compare_contact_wbc.py"
     monkeypatch.setattr(sys, "argv", [
         str(script), "--steps", "4", "--reference", "mpc",
+        "--forward-amplitude", ".015", "--com-tracking-axes", "50", "48", "48",
+        "--com-kalman-axes", ".18", ".25", ".41", "--com-bias-limit", ".2",
         "--position-feedback-ramp", ".00275", "--position-feedback-curve", "quadratic",
         "--com-axis-radii", ".00398", ".00398", ".00395",
         "--torque-step-weight", "2", "--joint-step-weight", "left_ankle_joint", "1.5",
@@ -2589,6 +2591,10 @@ def test_axis_cli_applies_only_supported_overrides_to_all_backends(monkeypatch, 
     rows = [json.loads(s) for s in capsys.readouterr().out.splitlines()]
     assert [r["backend"] for r in rows] == ["weighted", "robust", "priority", "tube"]
     assert all(r["position_feedback_curve"] == "quadratic" for r in rows)
+    assert all(r["forward_amplitude_m"] == .015 for r in rows)
+    assert "com_kalman_alpha" not in rows[0] and "com_tracking_rate_per_s" not in rows[0]
+    assert all(r["com_kalman_alpha"] == [.18, .25, .41] for r in rows[1:])
+    assert all(r["com_tracking_rate_per_s"] == [50, 48, 48] for r in rows[1:])
     assert "joint_step_weights" not in rows[0]
     assert "joint_step_pairs" not in rows[0]
     assert "joint_limit_margins_rad" not in rows[0]
@@ -2840,3 +2846,134 @@ def test_limit_profiles_share_inputs_and_keep_the_physical_model_unchanged(mode,
     assert [r["bias_limit_rad_s"] for r in rows] == [.009]*2+[.006]*4
     assert [c["position_feedback_curve"] for c in calls] == ["quadratic"]*3+["smoothstep"]*3
     assert [c["position_feedback_ramp"] for c in calls] == [.0026]*3+[.0034, .0038, .0042]
+
+
+@pytest.mark.parametrize("kind", [RobustContactWBC, PriorityContactWBC, TubeContactWBC])
+def test_axis_tracking_and_kalman_use_independent_world_axes(stance, kind):
+    robot, state = stance
+    rates = np.array([24., 48., 44.])
+    alpha = np.array([.18, .25, .41])
+    opts = dict(com_radius=.01) if kind is TubeContactWBC else {}
+    wbc = kind(robot, state, com_tracking_rate=rates.copy(), com_kalman_alpha=alpha.copy(),
+               com_bias_limit=.2, **opts)
+    base = kind(robot, state, **opts)
+    for i, (r, a) in enumerate(zip(rates, alpha)):
+        scalar = kind(robot, state, com_tracking_rate=r, com_kalman_alpha=a, com_bias_limit=.2, **opts)
+        np.testing.assert_array_equal(np.array(wbc._observer_gains)[:, i], scalar._observer_gains)
+    for arr in (wbc.com_tracking_rate, wbc.com_kalman_alpha, *wbc._observer_gains):
+        with pytest.raises(ValueError):
+            arr.setflags(write=True)
+    dt = .005
+    target = robot.terms(state).com
+    first = wbc.solve(state, target, dt)
+    following = robot.integrate(state, first.acceleration, dt)
+    q = following.q.copy()
+    q[:3] += [1.e-6, -2.e-6, 3.e-6]
+    now = DynamicsState(q, following.v, following.stamp)
+    terms = robot.terms(now)
+    v = np.array([.002, .004, -.003])
+    p = target + [.001, -.002, .003]
+    old = base.formulate(now, p, dt, target_velocity=v).problem
+    new = wbc.formulate(now, p, dt, target_velocity=v).problem
+    for key in ("constraint", "lower", "upper", "hessian"):
+        np.testing.assert_array_equal(getattr(new, key), getattr(old, key))
+    pole = (2.-rates*dt)/(2.+rates*dt)
+    kp = (1.-pole)**2/dt**2
+    kd = (1.-pole**2)/dt+.5*dt*kp
+    prior = wbc._com_prediction
+    residual = terms.com-prior.position
+    _, beta, gamma = wbc._observer_gains
+    velocity = prior.velocity+beta*residual/dt
+    bias = np.clip(prior.bias+gamma*residual/dt**2, -.2, .2)
+    correction = np.clip(bias+kd*(velocity-terms.com_velocity), -.2, .2)
+    delta = (kp-60.)*(p-terms.com)+(kd-16.)*(v-terms.com_velocity)-correction
+    np.testing.assert_allclose((new.gradient-old.gradient)[:robot.nv],
+                               -1000.*terms.com_jacobian.T @ delta, atol=1.e-9)
+    wbc.com_tracking_rate = [30., 40., 50.]
+    assert wbc._com_prediction is prior
+    wbc.reset()
+    assert wbc._com_prediction is None
+
+
+def test_axis_gain_validation_and_tracking_schedule(stance):
+    from types import SimpleNamespace
+    from contact_packets import AgeTrackingRate
+
+    for key in ("com_kalman_alpha", "com_tracking_rate"):
+        for bad in ([.2, .3], [0., .2, .3], [.1, np.inf, .3], [True]*3, [[.1, .2, .3]]):
+            with pytest.raises(ValueError, match=key):
+                RobustContactWBC(*stance, com_bias_limit=.2, **{key: bad})
+    with pytest.raises(ValueError, match="com_kalman_alpha"):
+        RobustContactWBC(*stance, com_kalman_alpha=[.2, 1., .3], com_bias_limit=.2)
+    robot, state = stance
+    wbc = RobustContactWBC(*stance, com_tracking_rate=[32., 401., 48.])
+    with pytest.raises(ValueError, match="com_tracking_rate"):
+        wbc.formulate(state, robot.terms(state).com, .005)
+    stream = SimpleNamespace(age_steps=11)
+    for invalid in (4., [48., 4., 48.], [np.nan]*3, [20., 30.]):
+        with pytest.raises(ValueError, match="nominal"):
+            AgeTrackingRate(stream, invalid)
+    schedule = AgeTrackingRate(stream, [32., 48., 48.])
+    for _ in range(40):
+        rate = schedule()
+    np.testing.assert_array_equal(rate, [28., 44., 44.])
+    stream.age_steps = 1
+    for _ in range(80):
+        rate = schedule()
+    np.testing.assert_array_equal(rate, [32., 48., 48.])
+    assert schedule.minimum == [28., 44., 44.]
+
+
+def test_figure_eight_derivatives_and_axis_telemetry(stance):
+    from compare_contact_wbc import DynamicsDemo, URDF, trial
+
+    demo = DynamicsDemo(URDF, forward_amplitude=.015)
+    for t in (.33, 1., 3., 7.97):
+        h = 1.e-5
+        v, a = demo.target_derivatives(t)
+        np.testing.assert_allclose(v, (demo.target(t+h)-demo.target(t-h))/(2*h), atol=1.e-10)
+        dv = demo.target_derivatives(t+h)[0]-demo.target_derivatives(t-h)[0]
+        np.testing.assert_allclose(a, dv/(2*h), atol=1.e-10)
+    for bad in (True, -.01, .051, np.nan, [.01]):
+        with pytest.raises(ValueError, match="forward_amplitude"):
+            DynamicsDemo(URDF, forward_amplitude=bad)
+    with pytest.raises(ValueError, match="forward_amplitude"):
+        DynamicsDemo(URDF, motion="stand", forward_amplitude=.01)
+    frames = []
+    row = trial("tube", reference="mpc", steps=35, forward_amplitude=.01, frames=frames,
+                com_tracking_rate=(50., 48., 48.), com_kalman_alpha=(.18, .25, .41), com_bias_limit=.2)
+    assert row["completed_steps"] == 35
+    assert row["forward_amplitude_m"] == .01
+    assert row["com_tracking_rate_per_s"] == [50., 48., 48.]
+    assert row["com_kalman_alpha"] == [.18, .25, .41]
+    assert np.linalg.norm(row["com_axis_rms_mm"]) == pytest.approx(row["com_rms_mm"])
+    for axis, rms in zip(("errorX", "errorY", "errorZ"), row["com_axis_rms_mm"]):
+        series = [f[axis] for f in frames[1:]]
+        assert np.sqrt(np.mean(np.square(series))) == pytest.approx(rms, abs=6.e-9)
+        assert frames[row["peak_steps"][axis]][axis] == max(series)
+
+
+@pytest.mark.parametrize("mode,offset,fixed", [
+    ("response_random", 4320, False), ("response_check", 4416, True),
+    ("response_validation", 4512, False), ("axis_check", 3360, True),
+])
+def test_response_sweep_preserves_matching_inputs_and_schedule(mode, offset, fixed, monkeypatch):
+    import compare_contact_tube as study
+
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    profiles = ["bias60", "kf18", "xyz", "xyz280", "x32", "x50"]
+    reports = list(study.compare(14, recovery=mode, cycles=2, selected=profiles, forward_amplitude=.015))
+    assert [r["profile"] for r in reports] == profiles
+    assert [c["com_kalman_alpha"] for c in calls] == [.41, .18]+[(.18, .25, .41)]*4
+    assert [c["position_feedback_ramp"] for c in calls] == [.0026]*3+[.0028]*3
+    assert [c["com_tracking_rate"] for c in calls] == [48.]*4+[(32., 48., 48.), (50., 48., 48.)]
+    for r, c in zip(reports, calls):
+        assert r["case"] == offset+14 and ("loss_start_step" in r) == fixed
+        assert c["forward_amplitude"] == .015
+        assert c["joint_velocity_error"] == .018
+        assert c["encoder_filter"] is c["tracking_schedule"].stream
+        np.testing.assert_array_equal(c["tracking_schedule"].nominal, c["com_tracking_rate"])
+        for key in ("joint_velocity_noise", "joint_position_noise", "push"):
+            np.testing.assert_array_equal(c[key], calls[0][key])
+        np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)

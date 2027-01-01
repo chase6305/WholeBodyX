@@ -391,6 +391,11 @@ def _observer_gains(gain, kalman_alpha):
     if kalman_alpha is not None:
         if gain is not None:
             raise ValueError("choose only one of com_observer_gain and com_kalman_alpha")
+        if isinstance(kalman_alpha, np.ndarray):
+            # Independent scalar filters in X, Y, Z. Preserve the scalar
+            # formula (including its small-gain checks) on each axis.
+            axes = [_observer_gains(None, float(a)) for a in kalman_alpha]
+            return tuple(_immutable(row) for row in zip(*axes))
         if kalman_alpha >= 1.:
             raise ValueError("com_kalman_alpha must be in (0, 1)")
         # Steady-state discrete Kalman gain for [p, h*v, h²*b] and a
@@ -484,14 +489,16 @@ class RobustContactWBC(ContactWBC):
     solver. "crossed" instead repairs currently violated bounds. Both modes
     recheck feasibility and retry cold if the warm projection fails.
     com_tracking_rate sets a repeated discrete pole for the nominal CoM
-    tracking error in 1/s, with rate * dt <= 2. Omitting it preserves the
+    tracking error in 1/s, with rate * dt <= 2. A length-3 vector sets
+    separate rates in world X, Y, Z order. Omitting it preserves the
     original position and velocity gains of 60 and 16.
     com_bias_limit enables one-step CoM acceleration bias compensation,
     clipped per world axis in m/s². com_bias_alpha sets the fraction of
     the latest residual used in each update. Alternatively, com_observer_gain
     in (0, 1] places three equal observer poles, or com_kalman_alpha in
     (0, 1) specifies the steady-state Kalman position gain for random-walk
-    acceleration bias and white position noise at a fixed period. The same
+    acceleration bias and white position noise at a fixed period. A length-3
+    com_kalman_alpha selects independent gains for world X, Y and Z. The same
     limit caps the combined velocity and bias correction to the task.
     All modes require synchronized samples
     and the previous torque to have been applied for its full interval.
@@ -580,7 +587,7 @@ class RobustContactWBC(ContactWBC):
         self._com_observer_gain = (None if com_observer_gain is None
                                    else _rate(com_observer_gain, "com_observer_gain"))
         self._com_kalman_alpha = (None if com_kalman_alpha is None
-                                  else _rate(com_kalman_alpha, "com_kalman_alpha"))
+                                  else _rate(com_kalman_alpha, "com_kalman_alpha", 3))
         self._observer_gains = _observer_gains(self._com_observer_gain, self._com_kalman_alpha)
         if self._observer_gains is not None:
             if self._com_bias_limit is None or self._com_bias_alpha != 1.:
@@ -633,7 +640,7 @@ class RobustContactWBC(ContactWBC):
 
     @property
     def com_tracking_rate(self):
-        """Soft CoM tracking rate in inverse seconds, or None for the default gains.
+        """Soft CoM tracking rate (scalar or XYZ) in 1/s, or None for default gains.
 
         Assign between steps to schedule the soft response without clearing
         the observer or command history. As at construction, rate * dt must
@@ -643,7 +650,7 @@ class RobustContactWBC(ContactWBC):
 
     @com_tracking_rate.setter
     def com_tracking_rate(self, value):
-        self._com_tracking_rate = None if value is None else _rate(value, "com_tracking_rate")
+        self._com_tracking_rate = None if value is None else _rate(value, "com_tracking_rate", 3)
 
     def _com_task_gains(self, dt):
         if self.com_tracking_rate is None:

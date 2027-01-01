@@ -253,7 +253,7 @@ const period = Math.round(duration/dt);
 const seconds = i => (i*dt).toFixed(3);
 const clamp = (n,a,b) => Math.min(Math.max(n,a),b);
 const tubeAxis = {tubeX:0,tubeY:1,tubeZ:2};
-const unit = {clearance:"mrad", pairSum:"N·m", pairDiff:"N·m", tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
+const unit = {errorX:"mm", errorY:"mm", errorZ:"mm", clearance:"mrad", pairSum:"N·m", pairDiff:"N·m", tubeX:"mm", tubeY:"mm", tubeZ:"mm", error:"mm", shift:"mm", torque:"N·m", change:"N·m", curvature:"N·m", motion:"rad", age:"ms", reserve:"%",
   angleError:"mrad", rateError:"mrad/s", filtered:"rad", tracking:"s⁻¹", residual:"mm", jump:"µm"};
 // Only recorded samples are available when a long replay is decimated.
 if (runs.some(run=>run.report.scheduled_ticks!=null)) {
@@ -263,7 +263,10 @@ if (runs.some(run=>run.report.scheduled_ticks!=null)) {
     let minimum=Infinity;
     for (const f of run.frames) {
       if (!f.step) continue;
-      if (r.scheduled_ticks==null) f.tracking=r.com_tracking_rate_per_s;
+      if (r.scheduled_ticks==null) {
+        const rate=r.com_tracking_rate_per_s;
+        f.tracking=Array.isArray(rate)?Math.min(...rate):rate;
+      }
       if (f.tracking!=null && f.tracking<minimum) {
         minimum=f.tracking;
         r.peak_steps.tracking=f.step;
@@ -273,7 +276,8 @@ if (runs.some(run=>run.report.scheduled_ticks!=null)) {
 }
 {
   for (const [field,label] of [["age","角度样本时龄"],["reserve","接触裕量"],
-      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","质心响应速率"],
+      ["angleError","角度估计误差"],["rateError","测速估计误差"],["filtered","滤波姿态"],["tracking","最低轴响应速率"],
+      ["errorX","原始误差 X"],["errorY","原始误差 Y"],["errorZ","原始误差 Z"],
       ["clearance","关节限位余量"],["pairSum","力矩变化和"],["pairDiff","力矩变化差"],
       ["tubeX","滤波质心 X"],["tubeY","滤波质心 Y"],["tubeZ","滤波质心 Z"],
       ["residual","规划前水平误差"],["jump","重规划位置修正"]]) {
@@ -332,6 +336,7 @@ $("note").textContent = magnitude ? "骨盆推力 ["+push.map(v=>+v.toFixed(3)).
 $("time").max = end;
 $("cue").hidden = !magnitude || end <= pushStep;
 $("time").disabled = $("play").disabled = !end;
+if (parameters.forward_amplitude_m) $("scenario").textContent+=" · 前后幅度 "+ +(parameters.forward_amplitude_m*1000).toFixed(3)+" mm";
 function pressed(el, on) {el.setAttribute("aria-pressed",String(on))}
 function label(parent, value, className="") {
   const el = document.createElement("span");
@@ -641,7 +646,9 @@ function draw() {
     extra.push((reason[f.refresh]??f.refresh)+" · 位置修正 "+f.jump.toFixed(2)+" µm");
   }
   if (r.periodic_velocity_feedback!=null) extra.push("周期速度反馈 "+r.periodic_velocity_feedback);
-  if (r.scheduled_ticks!=null) extra.push("当前质心响应 "+(f.tracking??r.com_tracking_rate_per_s).toFixed(2)+" s⁻¹ · 调节 "+r.scheduled_ticks+" 步");
+  const rates=f.trackingAxes??f.tracking??r.com_tracking_rate_per_s;
+  if (Array.isArray(rates)) extra.push("质心响应 X / Y / Z　"+rates.map(v=>v.toFixed(2)).join(" / ")+" s⁻¹");
+  else if (r.scheduled_ticks!=null && rates!=null) extra.push("当前质心响应 "+rates.toFixed(2)+" s⁻¹ · 调节 "+r.scheduled_ticks+" 步");
   else if (r.com_tracking_rate_per_s!=null) extra.push("质心响应 "+r.com_tracking_rate_per_s+" s⁻¹");
   if (r.projection_start==="crossed") extra.push("按越界约束初始化");
   if (r.study==="tube_tracking" || r.encoder_fusion!=null) extra.push("周期 "+r.replan_period_s*1000+" ms · 位置反馈 "+
@@ -685,6 +692,7 @@ function draw() {
   $("hint").textContent=joint ? jointName(joint) :
     (key==="pairSum" || key==="pairDiff") && r.trace_pair ?
       r.trace_pair.map(jointName).join(" / ")+(key==="pairSum"?" · |Δτ₁ + Δτ₂| / √2":" · |Δτ₁ − Δτ₂| / √2") :
+    ["errorX","errorY","errorZ"].includes(key) ? "相对原始目标的单轴绝对误差" :
     key in tubeAxis ? "虚线为当前方案规划半径 "+Number(axisRadius(r).toFixed(4))+" mm" : key==="shift" ? "虚线为原始参考" :
     (magnitude && end>pushStep ? "浅橙色为推力时段" : "点击曲线定位");
   $("hint").title=joint;

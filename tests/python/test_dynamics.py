@@ -146,7 +146,7 @@ def test_viewer_continues_across_cycle_without_reset(demo_module, monkeypatch, t
     server = NS(gui=gui, scene=scene, atomic=nullcontext, on_client_connect=lambda cb: None, stop=stop)
     monkeypatch.setitem(sys.modules, "viser", NS(ViserServer=lambda **k: server))
     monkeypatch.setitem(sys.modules, "trimesh", NS())
-    monkeypatch.setattr(demo_module, "DynamicsDemo", lambda *a: demo)
+    monkeypatch.setattr(demo_module, "DynamicsDemo", lambda *a, forward_amplitude: demo)
     monkeypatch.setattr(demo_module.time, "sleep", sleep)
     demo_module.view(urdf, "shift", .035, "127.0.0.1", 8081, autoplay, loop)
     assert counts["steps"] == steps

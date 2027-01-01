@@ -36,6 +36,9 @@ def summarize(rows, baseline, candidate):
         raise ValueError("both profiles must cover the same nonempty set of cases")
     if len(studies) != 1 or len(lags) > 1:
         raise ValueError("use one study, duration, noise level, delay and loss pattern")
+    amplitudes = {row.get("forward_amplitude_m", 0.) for group in groups.values() for row in group.values()}
+    if len(amplitudes) != 1:
+        raise ValueError("use one forward_amplitude_m for both profiles and all cases")
     for case in left:
         for key in ("amplitude_m", "push_N", "push_start_s", "push_duration_s", "peak_velocity_noise_rad_s"):
             if left[case][key] != right[case][key]:
@@ -116,6 +119,13 @@ def summarize(rows, baseline, candidate):
         if common and all(key in group[i] for group in groups.values() for i in common):
             a, b = (mean(group[i][key] for i in common) for group in groups.values())
             paired[key] = _comparison(a, b)
+    axes = {}
+    if common and all("com_axis_rms_mm" in g[i] for g in groups.values() for i in common):
+        if any(len(g[i]["com_axis_rms_mm"]) != 3 for g in groups.values() for i in common):
+            raise ValueError("com_axis_rms_mm must have three world-axis values")
+        for j, axis in enumerate("xyz"):
+            a, b = (mean(g[i]["com_axis_rms_mm"][j] for i in common) for g in groups.values())
+            axes[axis] = _comparison(a, b)
     # Never average different actuator sets or mix new telemetry with
     # legacy records over a smaller subset than the main comparison.
     joint_key = "rms_joint_torque_change_Nm"
@@ -136,6 +146,7 @@ def summarize(rows, baseline, candidate):
         timing["loss_block_steps"] = block
     return dict(study=study, requested_steps=steps, position_sigma_rad=noise,
                 **timing, baseline=baseline, candidate=candidate,
+                forward_amplitude_m=amplitudes.pop(), paired_com_axes_mm=axes,
                 cases=len(left), profiles=profiles, within_bounds_pairs=outcomes,
                 common_completed=sorted(common), paired_means=paired, paired_joint_changes_Nm=joints)
 

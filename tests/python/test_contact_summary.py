@@ -172,3 +172,18 @@ def test_clearance_and_joint_acceptance_ignore_stops_and_flag_incomplete_legacy_
     assert profiles["b"]["within_bounds_and_rate_budget"] is None
     rows[1]["max_torque_change_Nm"] = .6
     assert summarize(rows, "a", "b")["profiles"]["a"]["within_bounds_and_rate_budget"] == 1
+
+
+def test_axis_means_pair_complete_matches_only_and_reject_different_paths():
+    x = sample("x", 1, com_axis_rms_mm=[1., 0., 3.], forward_amplitude_m=.01)
+    y = dict(x, profile="y", com_axis_rms_mm=[.9, .2, 3.])
+    d = summarize([x, y, dict(x, case=2), dict(y, case=2, status="stopped")], "x", "y")
+    assert d["forward_amplitude_m"] == .01
+    assert d["paired_com_axes_mm"]["x"]["change_percent"] == pytest.approx(-10.)
+    assert d["paired_com_axes_mm"]["y"]["change_percent"] is None
+    with pytest.raises(ValueError, match="forward_amplitude"):
+        summarize([x, dict(y, forward_amplitude_m=.015)], "x", "y")
+    with pytest.raises(ValueError, match="three"):
+        summarize([x, dict(y, com_axis_rms_mm=[.1])], "x", "y")
+    del y["com_axis_rms_mm"]
+    assert summarize([x, y], "x", "y")["paired_com_axes_mm"] == {}

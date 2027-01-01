@@ -121,21 +121,29 @@ class AgeReserve:
 class AgeTrackingRate:
     """Adjust only the soft CoM response when the newest angle is stale.
 
-    At 200 Hz, decrease the rate from 48 to 44 over 200 ms after the
+    At 200 Hz, decrease each nominal rate by 4/s over 200 ms after the
     usual 50 ms delay, and restore it over 400 ms once packets return.
     A late packet older than the freshest sample cannot change its timestamp.
     """
 
-    def __init__(self, stream):
+    def __init__(self, stream, nominal=48.):
         self.stream = stream
         self.level = 0
         self.active_ticks = 0
-        self.minimum = 48.
+        rates = np.asarray(nominal)
+        if (rates.shape not in ((), (3,)) or rates.dtype.kind not in "iuf"
+                or not np.isfinite(rates).all() or np.any(rates <= 4.)):
+            raise ValueError("nominal must be a finite scalar or XYZ rates above 4")
+        self.nominal = float(rates) if not rates.ndim else rates.astype(float)
+        self.minimum = np.asarray(self.nominal).tolist()
 
     def __call__(self):
         increment = 2 if self.stream.age_steps > MAX_DELAY else -1
         self.level = min(80, max(0, self.level+increment))
-        rate = 48.-4.*(self.level/80)
-        self.minimum = min(self.minimum, rate)
+        rate = self.nominal-4.*(self.level/80)
+        if isinstance(rate, np.ndarray):
+            self.minimum = np.minimum(self.minimum, rate).tolist()
+        else:
+            self.minimum = min(self.minimum, rate)
         self.active_ticks += int(self.level > 0)
         return rate
