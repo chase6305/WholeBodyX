@@ -3062,3 +3062,13 @@ def test_speed_sweep_preserves_disturbances_and_damping(mode, offset, monkeypatc
         for key in ("joint_velocity_noise", "joint_position_noise", "push"):
             np.testing.assert_array_equal(c[key], calls[0][key])
         np.testing.assert_array_equal(c["encoder_filter"].schedule, calls[0]["encoder_filter"].schedule)
+
+
+def test_speed_holdout_can_recheck_d285_without_altering_original_sweep(monkeypatch):
+    import compare_contact_tube as study
+    calls = []
+    monkeypatch.setattr(study, "trial", lambda backend, **kw: calls.append(kw) or {})
+    report, = study.compare(2, recovery="speed_holdout", selected=["d285"], forward_amplitude=.025)
+    assert report["case"] == 4802 and report["profile"] == "d285"
+    assert calls[0]["joint_speed_damping"] == (.45, 8.)
+    assert calls[0]["position_feedback_ramp"] == .00285

@@ -562,6 +562,8 @@ def compare(index, *, clean=False, validation=False, tracking=False, sensors=Non
             profiles = {**profiles, **AXIS_PROFILES, **PAIR_PROFILES}
         if selected is not None and (profiles is PAIR_PROFILES or profiles is LIMIT_PROFILES or recovery == "axis_check"):
             profiles = {**profiles, **LIMIT_PROFILES, **RESPONSE_PROFILES}
+        if selected is not None and recovery == "speed_holdout":
+            profiles = {**profiles, "d285": SPEED_CHECK["d285"]}
         if selected is not None and recovery in ("axis_check", "response_validation"):
             profiles = {**profiles, **SPEED_PROFILES, **SPEED_HOLDOUT, **SPEED_CHECK,
                         "x50d": replace(RESPONSE_PROFILES["x50"], joint_speed_damping=(.8, 10.)),
